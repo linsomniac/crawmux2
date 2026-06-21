@@ -199,7 +199,9 @@ exist and drive M6 tests.
 - Implement the snapshot→neutral-cell mapping (RGB/Default resolution via the active palette + the
   effective `default_fg`/`default_bg`/`cursor_color` from OSC 10/11/12, §7.3) and the per-viewer `diff`
   fed by the backend's **render-state dirty rows** (§7.2(d), not a full-grid rescan) producing
-  `PutCells`/`ClearRegion`/`Scroll` (with the verify-or-fallback rule, §7.4).
+  `PutCells`/`ClearRegion`/`Scroll` (with the verify-or-fallback rule, §7.4). **`Scroll.count` sign
+  convention (so the diff-producer and the viewer reconstructor agree): `count > 0` moves content UP
+  (toward row `top`); `count < 0` moves it DOWN.** (Implemented as `DeltaOp::Scroll{top,bottom,count:i16}`.)
 **DoD:** golden `insta` snapshots of recorded streams reconstruct identically across backends; the real-
 Claude capture matches a raw-byte reference; a device-query gets the right response bytes; an **OSC 10/11/12
 default-color golden** carries effective RGB on the wire; scroll-heavy reconstructs bit-identically;

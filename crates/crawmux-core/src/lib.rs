@@ -7,7 +7,10 @@
 //! `SAFETY`-documented macOS sysctl FFI in [`process`].
 #![deny(unsafe_code)]
 
+pub mod grid;
 pub mod ids;
 pub mod process;
+pub mod redact;
 pub mod sanitize;
+pub mod screen;
 pub mod status;

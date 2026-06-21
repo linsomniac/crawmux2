@@ -643,9 +643,12 @@ the C-symbol audit above is what de-risks crawmux's specific binding (`loop/rese
   title?, seq }` — full grid, on attach, **on any authoritative size change (resize)**, and in response to
   `RequestSnapshot`; always carries the authoritative `cols,rows` + the effective default colors (§7.3) and
   resets the per-viewer baseline.
-- `ScreenDelta { ops: [DeltaOp], cursor, default_fg?, default_bg?, cursor_color?, title?, seq }` (**no
-  `cols,rows`** — a resize is communicated by a fresh `ScreenSnapshot`, never a delta; the default-color
-  fields appear only when an `OSC 10/11/12` change occurred), `DeltaOp` ∈ `PutCells { row, col, cells }`,
+- `ScreenDelta { ops: [DeltaOp], cursor, default_fg?, default_bg?, cursor_color?, title: TitleDelta, seq }`
+  (**no `cols,rows`** — a resize is communicated by a fresh `ScreenSnapshot`, never a delta; the default-color
+  fields appear only when an `OSC 10/11/12` change occurred). **`title` is a three-state `TitleDelta`
+  (`Unchanged` | `Set(Some text)` | `Set(None)`-cleared), NOT a plain `Option`** — so a *cleared* title is
+  distinguishable from *unchanged* and a viewer never shows a stale title (the default-color fields stay
+  optional because an effective default color is always concrete, never absent). `DeltaOp` ∈ `PutCells { row, col, cells }`,
   `ClearRegion { row, col, rows, cols }`, `Scroll { top, bottom, count }`. `Scroll` is an **optional**
   optimization the host derives from its own successive-grid diff and **must verify against that diff**
   (else emit `PutCells`/`ClearRegion`). Resize is not a delta op. If the dirty fraction exceeds a
