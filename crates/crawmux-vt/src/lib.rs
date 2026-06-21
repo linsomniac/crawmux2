@@ -3,7 +3,17 @@
 //! mode-tracker, the neutral-grid snapshot/diff, and the device-query response
 //! path (impl-guide §2; spec §7).
 //!
-//! P0: crate skeleton only.
+//! M1: the [`VtBackend`] trait + the backend-independent neutral-grid
+//! diff/apply + the [`ModeFlags`] the InputEncoder consumes. Concrete backends
+//! (`libghostty-vt`, `alacritty_terminal`, `vt100`) and the side mode-tracker
+//! land in subsequent M1 units.
+
+pub mod backend;
+pub mod mode;
+pub mod neutral;
+
+pub use backend::VtBackend;
+pub use mode::ModeFlags;
 
 // M0 de-risking harness: links + runs against the Zig-built libghostty-vt static
 // lib (feature-gated; see the module). This is the G2-gate evidence.

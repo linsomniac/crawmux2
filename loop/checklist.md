@@ -41,7 +41,7 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done (committed, tests green) �
 - [ ] **DoD:** pinning table filled; **a Rust harness actually links + runs against the Zig-built static lib on the pinned toolchain** (parses a cell + a device-query response — header-only inspection is NOT enough), OR the documented `alacritty_terminal` fallback is taken (flagged **G2-not-met**, a v1 blocker per §7.2/R1, escalated to operator — not a silent ship); **`--session-id` outcome recorded conditionally (§8.6): accepted+echoed → enforce; rejected/ignored/mismatch → degraded fixture + require the M6 relaunch→`hooks-degraded`(UNKNOWN) test, NOT an M0 failure** (only operator-supplied reuse conflict is a spawn error); fixtures committed.
 
 ## M1 — VtBackend + grid + fidelity gate — spec §7, §18
-- [ ] `VtBackend` trait (`feed_bytes -> Vec<u8>`, `resize`, `snapshot`/`diff`, `mode_flags`).
+- [x] `VtBackend` trait (`feed_bytes -> Vec<u8>`, `resize`, `snapshot`/`diff`, `mode_flags`). *(crawmux-vt: `backend::VtBackend` (default `diff` via neutral full-diff; libghostty overrides for dirty-rows) + `mode::ModeFlags` (cursor-key/keypad/mouse+encoding/bracketed-paste/keyboard-protocol) + `neutral::{full_diff, apply_delta, frame_for, Frame}` — backend-independent diff/reconstruct with diff→apply round-trip + wide-cell invariant guard. 9 tests; Codex+internal CLEAN.)*
 - [ ] `libghostty-vt` backend (default, feature-gated) consuming the M0-audited symbols (ID2).
 - [ ] `alacritty_terminal` + `vt100` fallback backends behind the trait.
 - [ ] Side mode-tracker for any mode flag a backend doesn't expose (DECSET/DECRST incl. 1049/RIS) (§7.1).
