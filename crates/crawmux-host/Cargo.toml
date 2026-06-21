@@ -16,6 +16,9 @@ nix.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# async test executor for the CoordinatorClient seam (the host's full tokio
+# runtime is wired in at M2 daemonize-first; the seam itself is runtime-agnostic).
+tokio = { workspace = true }
 
 [lints]
 workspace = true
