@@ -125,7 +125,9 @@ The §21 traceability summary states honestly which goals v1 fully delivers vs. 
   reuse** (a recycled pid with a different `start_time` is a different process).
 - **`boot_id`** — an **opaque per-boot identifier** that changes on every reboot, so a persisted `pid`/
   `start_time` recorded before a reboot is recognized as stale. Source by platform: **Linux**
-  `/proc/sys/kernel/random/boot_id`; **macOS/BSD** a hash of `kern.boottime` (`sysctl`); **fallback**
+  `/proc/sys/kernel/random/boot_id`; **macOS/BSD** an opaque token derived from `kern.boottime` (`sysctl`) —
+  the boot time is not secret and the token is compared only for equality, so a plain string form is used
+  (no hash needed); **fallback**
   (neither available) a hash of monotonic-vs-wall clock skew at boot, persisted for the session. Treated
   as an opaque equality token — never parsed.
 

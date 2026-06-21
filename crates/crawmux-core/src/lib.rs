@@ -3,5 +3,9 @@
 //! validation, process identity (`start_time`/`boot_id`), and the
 //! sanitize-to-printable helper (impl-guide §2; spec §7.3/§8/§13/§14).
 //!
-//! P0: crate skeleton only — types land in P1.
-#![forbid(unsafe_code)]
+//! Unsafe is denied crate-wide; the only exception is the localized,
+//! `SAFETY`-documented macOS sysctl FFI in [`process`].
+#![deny(unsafe_code)]
+
+pub mod ids;
+pub mod process;
