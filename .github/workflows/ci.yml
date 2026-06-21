@@ -1,9 +1,11 @@
-# crawmux CI — P0: lints only, over the pure-Rust path.
+# crawmux CI.
 #
-# The `ghostty-vt` Cargo feature is OFF in the workspace default until M1, so
-# fmt/clippy/nextest/deny run without Zig/Ghostty (impl-guide §3/§7). The
-# VtBackend backend-matrix job is added at M1 once the backends + the M0 pin
-# exist.
+# `lint` runs fmt/clippy/nextest/deny over the pure-Rust default path (no
+# Zig/Ghostty), which already exercises the vt100/alacritty backend-matrix
+# golden. `backend-matrix` (M1, §7/§18) additionally builds the `ghostty-vt`
+# feature (the Zig/Ghostty static lib at the M0-pinned commit) and runs the
+# libghostty-vt cross-check — it fails if the pinned-commit C-ABI / mode
+# introspection moves.
 name: ci
 
 on:
@@ -56,3 +58,32 @@ jobs:
         run: |
           cargo install cargo-deny --locked || true
           cargo deny check
+
+  backend-matrix:
+    name: VtBackend backend-matrix (libghostty-vt cross-check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The pinned Zig toolchain that builds the libghostty-vt static lib (§3).
+      - name: Install Zig 0.15.2
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.15.2
+
+      - name: Cache cargo + zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/zig
+            target
+          key: ${{ runner.os }}-cargo-ghostty-${{ hashFiles('**/Cargo.lock') }}
+
+      # Builds Ghostty (Zig) at the M0-pinned commit + runs the crawmux-vt suite
+      # incl. the backend-matrix golden that asserts libghostty-vt, alacritty, and
+      # vt100 reconstruct an identical neutral grid (§7.3/§18). The ghostty_backend
+      # mode/device-query tests fail if the pinned C-ABI moves.
+      - name: backend-matrix goldens (ghostty-vt feature on)
+        run: cargo test -p crawmux-vt --features ghostty-vt --locked

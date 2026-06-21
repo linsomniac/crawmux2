@@ -215,7 +215,7 @@ fn map_cell(cell: &AtCell, colors: &Colors) -> Cell {
         if let Some(zw) = cell.zerowidth() {
             g.extend(zw.iter().copied());
         }
-        g
+        crate::neutral::normalize_glyph(g)
     };
 
     Cell {

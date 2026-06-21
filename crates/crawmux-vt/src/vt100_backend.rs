@@ -93,7 +93,7 @@ fn map_cell(cell: &vt100::Cell) -> Cell {
     let glyph = if width == CellWidth::Continuation {
         String::new()
     } else {
-        cell.contents().to_string()
+        crate::neutral::normalize_glyph(cell.contents().to_string())
     };
     let mut attrs = CellAttrs::empty();
     attrs.set(CellAttrs::BOLD, cell.bold());

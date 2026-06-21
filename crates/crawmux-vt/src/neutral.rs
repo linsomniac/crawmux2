@@ -10,6 +10,21 @@
 use crawmux_core::grid::Cell;
 use crawmux_core::screen::{DeltaOp, ScreenDelta, ScreenSnapshot, TitleDelta};
 
+/// Canonicalize a cell glyph to the neutral blank convention: a lone space is
+/// visually identical to a blank cell, so it maps to the empty string
+/// ([`Cell::blank`](crawmux_core::grid::Cell::blank)'s glyph). Backends differ on
+/// how they report a blank (`vt100`/`libghostty` give `""`, `alacritty` gives
+/// `" "`); normalizing in every backend keeps the **wire output identical** across
+/// them (the bg/fg/attrs still carry any styling on a "blank" cell).
+#[must_use]
+pub fn normalize_glyph(glyph: String) -> String {
+    if glyph == " " {
+        String::new()
+    } else {
+        glyph
+    }
+}
+
 /// The §7.4 frame decision for sending a viewer from `baseline` to `current`: a
 /// dimension change is communicated by a **fresh snapshot**, never a delta.
 #[derive(Debug, Clone, PartialEq, Eq)]

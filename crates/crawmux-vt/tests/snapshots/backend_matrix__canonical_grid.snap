@@ -1,0 +1,9 @@
+---
+source: crates/crawmux-vt/tests/backend_matrix.rs
+expression: render(&al)
+---
+Hello, World!                           
+red green rgb                           
+CJK 世界 end                            
+inv ital dim                            
+BG here

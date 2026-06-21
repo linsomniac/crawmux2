@@ -21,6 +21,7 @@ use crawmux_core::screen::ScreenSnapshot;
 use crate::backend::VtBackend;
 use crate::mode::ModeFlags;
 use crate::mode_tracker::ModeTracker;
+use crate::palette;
 
 /// Nominal cell pixel size for `resize` (libghostty wants pixel dims for
 /// sixel/pixel-mouse reporting, which v1 does not model; the grid is unaffected).
@@ -49,6 +50,16 @@ impl GhosttyBackend {
             rows,
             max_scrollback: MAX_SCROLLBACK,
         })?;
+        // Resolve cell colors through the HOST's xterm-compatible palette (§7.3),
+        // not libghostty's built-in theme, so palette-indexed colors are identical
+        // across all backends (OSC 4 still overrides on top).
+        term.set_default_color_palette(Some(host_palette()))?;
+        // Likewise the effective DEFAULT fg/bg/cursor: use the host built-ins so a
+        // `Color::Default` cell renders the same under every backend, until the
+        // program sets OSC 10/11/12 (§7.3).
+        term.set_default_fg_color(Some(to_lg_rgb(palette::DEFAULT_FG)))?;
+        term.set_default_bg_color(Some(to_lg_rgb(palette::DEFAULT_BG)))?;
+        term.set_default_cursor_color(Some(to_lg_rgb(palette::DEFAULT_CURSOR)))?;
         let responses = Rc::new(RefCell::new(Vec::new()));
         let sink = responses.clone();
         term.on_pty_write(move |_t, data| sink.borrow_mut().extend_from_slice(data))?;
@@ -160,9 +171,11 @@ fn map_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>) -> Cell {
     let glyph = if width == CellWidth::Continuation {
         String::new()
     } else {
-        cell.graphemes()
-            .map(|g| g.into_iter().collect())
-            .unwrap_or_default()
+        crate::neutral::normalize_glyph(
+            cell.graphemes()
+                .map(|g| g.into_iter().collect())
+                .unwrap_or_default(),
+        )
     };
     let fg = cell
         .fg_color()
@@ -226,6 +239,29 @@ fn rgb(c: libghostty_vt::style::RgbColor) -> Rgb {
     Rgb::new(c.r, c.g, c.b)
 }
 
+fn to_lg_rgb(c: Rgb) -> libghostty_vt::style::RgbColor {
+    libghostty_vt::style::RgbColor {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    }
+}
+
+/// The host's xterm-compatible 256-color palette as libghostty colors (§7.3), so
+/// libghostty resolves palette indices identically to the pure-Rust backends.
+fn host_palette() -> [libghostty_vt::style::RgbColor; 256] {
+    let mut p = [libghostty_vt::style::RgbColor { r: 0, g: 0, b: 0 }; 256];
+    for (i, slot) in p.iter_mut().enumerate() {
+        let c = palette::xterm_256(i as u8);
+        *slot = libghostty_vt::style::RgbColor {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        };
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +317,17 @@ mod tests {
         let f = b.mode_flags();
         assert_eq!(f.mouse_encoding, crate::mode::MouseEncoding::Sgr);
         assert_eq!(f.mouse_tracking, crate::mode::MouseTracking::Normal);
+    }
+
+    #[test]
+    fn default_colors_are_host_builtins_until_osc() {
+        let mut b = GhosttyBackend::new(10, 1).unwrap();
+        let s0 = b.snapshot();
+        assert_eq!(s0.default_fg, palette::DEFAULT_FG);
+        assert_eq!(s0.default_bg, palette::DEFAULT_BG);
+        // OSC 11 overrides the effective default background.
+        b.feed_bytes(b"\x1b]11;rgb:ff/00/00\x07");
+        assert_eq!(b.snapshot().default_bg, Rgb::new(255, 0, 0));
     }
 
     #[test]
