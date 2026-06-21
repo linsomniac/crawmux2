@@ -26,13 +26,16 @@ pub trait VtBackend {
     /// configured caps (§7.3) before calling.
     fn resize(&mut self, cols: u16, rows: u16);
 
-    /// A full neutral-model snapshot of the current grid (§7.3/§7.4).
+    /// A full neutral-model snapshot of the current grid (§7.3/§7.4). Takes
+    /// `&mut self` because a backend may update internal render state to read the
+    /// grid (e.g. `libghostty-vt`'s render-state path resolves palette→RGB and the
+    /// effective default colors).
     ///
     /// The `seq` here is the engine's internal change counter — a **placeholder**.
     /// The per-connection monotonic `seq` (§7.4) is owned by the ViewerHub's
     /// per-viewer send loop, which re-stamps it before the frame goes on the wire;
     /// do not treat this value as a viewer-facing sequence.
-    fn snapshot(&self) -> ScreenSnapshot;
+    fn snapshot(&mut self) -> ScreenSnapshot;
 
     /// The current terminal mode flags for the InputEncoder (§7.1). Where the
     /// engine cannot surface a flag, the host's side mode-tracker supplies it.

@@ -17,6 +17,12 @@ pub use backend::VtBackend;
 pub use mode::ModeFlags;
 pub use mode_tracker::ModeTracker;
 
+// The libghostty-vt backend (runtime default, feature-gated behind the Zig build).
+#[cfg(feature = "ghostty-vt")]
+pub mod ghostty_backend;
+#[cfg(feature = "ghostty-vt")]
+pub use ghostty_backend::GhosttyBackend;
+
 // M0 de-risking harness: links + runs against the Zig-built libghostty-vt static
 // lib (feature-gated; see the module). This is the G2-gate evidence.
 #[cfg(feature = "ghostty-vt")]
