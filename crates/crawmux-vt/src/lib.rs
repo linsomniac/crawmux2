@@ -8,6 +8,7 @@
 //! (`libghostty-vt`, `alacritty_terminal`, `vt100`) and the side mode-tracker
 //! land in subsequent M1 units.
 
+pub mod alacritty_backend;
 pub mod backend;
 pub mod mode;
 pub mod mode_tracker;
@@ -15,6 +16,7 @@ pub mod neutral;
 pub mod palette;
 pub mod vt100_backend;
 
+pub use alacritty_backend::AlacrittyBackend;
 pub use backend::VtBackend;
 pub use mode::ModeFlags;
 pub use mode_tracker::ModeTracker;

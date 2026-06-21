@@ -12,6 +12,7 @@ crawmux-core.workspace = true
 libghostty-vt = { workspace = true, optional = true }
 vte.workspace = true
 vt100.workspace = true
+alacritty_terminal.workspace = true
 
 [dev-dependencies]
 
