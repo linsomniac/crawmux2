@@ -12,6 +12,7 @@ rand.workspace = true
 serde.workspace = true
 bitflags.workspace = true
 uuid.workspace = true
+figment.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -20,6 +21,8 @@ nix.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 postcard.workspace = true
+# Jail (figment's test sandbox for env/file isolation) needs the `test` feature.
+figment = { workspace = true, features = ["test"] }
 
 [lints]
 workspace = true

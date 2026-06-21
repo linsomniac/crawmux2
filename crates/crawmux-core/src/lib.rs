@@ -7,6 +7,7 @@
 //! `SAFETY`-documented macOS sysctl FFI in [`process`].
 #![deny(unsafe_code)]
 
+pub mod config;
 pub mod fsval;
 pub mod grid;
 pub mod hook;
