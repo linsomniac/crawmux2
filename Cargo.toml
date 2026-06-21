@@ -117,6 +117,7 @@ bitflags = "2"
 insta = "1"
 proptest = "1"
 tempfile = "3"
+criterion = "0.5"
 
 # internal crates (path deps)
 crawmux-core = { path = "crates/crawmux-core" }

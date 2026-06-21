@@ -6,7 +6,8 @@
 //! cursor (its effective default colors are its own, not the host built-ins).
 
 use crawmux_core::grid::{Cell, CellWidth};
-use crawmux_core::screen::ScreenSnapshot;
+use crawmux_core::screen::{DeltaOp, ScreenSnapshot};
+use crawmux_vt::neutral::{apply_delta, frame_for, Frame};
 use crawmux_vt::{AlacrittyBackend, Vt100Backend, VtBackend};
 
 const COLS: u16 = 40;
@@ -69,6 +70,61 @@ fn canonical_grid_golden() {
     insta::assert_snapshot!("canonical_grid", render(&al));
     // The other pure-Rust backend renders identically.
     assert_eq!(render(&run(Vt100Backend::new(COLS, ROWS))), render(&al));
+}
+
+/// Scroll-heavy reconstruction (§7.4/§18): feed many lines so the terminal scrolls
+/// repeatedly; reconstruct the grid purely from per-frame deltas and assert it
+/// stays **bit-identical** to a fresh snapshot at every step — and that the
+/// `Scroll` optimization actually fires.
+fn scroll_heavy_bit_identical<B: VtBackend>(mut b: B) -> bool {
+    let mut recon = b.snapshot();
+    let mut saw_scroll = false;
+    for i in 0u8..40 {
+        // Each line is a distinct repeated character, so a scrolled row differs
+        // from its neighbour in EVERY cell — making the Scroll encoding cheaper
+        // than a per-row diff (which is what exercises the Scroll path).
+        let ch = (b'A' + (i % 26)) as char;
+        let line: String = std::iter::repeat_n(ch, 28).collect();
+        b.feed_bytes(format!("{line}\r\n").as_bytes());
+        let cur = b.snapshot();
+        match frame_for(&recon, &cur) {
+            Frame::Snapshot(s) => recon = s,
+            Frame::Delta(d) => {
+                if d.ops.iter().any(|o| matches!(o, DeltaOp::Scroll { .. })) {
+                    saw_scroll = true;
+                }
+                apply_delta(&mut recon, &d);
+            }
+        }
+        assert_eq!(
+            recon.cells, cur.cells,
+            "step {i}: delta reconstruction is bit-identical to the snapshot"
+        );
+    }
+    saw_scroll
+}
+
+#[test]
+fn scroll_heavy_reconstruction_bit_identical_vt100() {
+    // 5-row grid → the terminal scrolls on nearly every line.
+    assert!(
+        scroll_heavy_bit_identical(Vt100Backend::new(30, 5)),
+        "the Scroll op fires during a scroll-heavy stream"
+    );
+}
+
+#[test]
+fn scroll_heavy_reconstruction_bit_identical_alacritty() {
+    assert!(scroll_heavy_bit_identical(AlacrittyBackend::new(30, 5)));
+}
+
+#[cfg(feature = "ghostty-vt")]
+#[test]
+fn scroll_heavy_reconstruction_bit_identical_libghostty() {
+    use crawmux_vt::GhosttyBackend;
+    assert!(scroll_heavy_bit_identical(
+        GhosttyBackend::new(30, 5).expect("ghostty backend")
+    ));
 }
 
 #[cfg(feature = "ghostty-vt")]

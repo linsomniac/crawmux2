@@ -99,7 +99,7 @@ impl CellWidth {
 
 /// One grid cell (§7.3). `glyph` is a grapheme-cluster string (empty for a
 /// [`CellWidth::Continuation`] slot).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Cell {
     /// The grapheme cluster rendered in this cell (capped at `max_glyph_bytes`).
     pub glyph: String,

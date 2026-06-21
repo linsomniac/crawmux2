@@ -17,6 +17,11 @@ alacritty_terminal.workspace = true
 [dev-dependencies]
 crawmux-core.workspace = true
 insta.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "vt_diff"
+harness = false
 
 [features]
 # libghostty-vt is the runtime default (D29) but its build is feature-gated and
