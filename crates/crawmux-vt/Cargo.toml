@@ -9,17 +9,16 @@ repository.workspace = true
 
 [dependencies]
 crawmux-core.workspace = true
+libghostty-vt = { workspace = true, optional = true }
 
 [dev-dependencies]
 
 [features]
 # libghostty-vt is the runtime default (D29) but its build is feature-gated and
-# OFF by default until M1, so P0/P1 build the pure-Rust path with no Zig.
+# OFF by default, so the pure-Rust path (alacritty_terminal/vt100) builds with no
+# Zig. Enabling `ghostty-vt` pulls libghostty-vt (which builds its Zig static lib).
 default = []
-# M1 placeholder: when the `libghostty-vt` optional dependency is added at M1
-# this becomes `ghostty-vt = ["dep:libghostty-vt"]`. Empty for now so P0 needs no
-# Zig and enabling it is intentionally a no-op (it proves nothing yet).
-ghostty-vt = []
+ghostty-vt = ["dep:libghostty-vt"]
 
 [lints]
 workspace = true

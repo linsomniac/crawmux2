@@ -97,11 +97,11 @@ libc = "0.2"
 # unicode width / grapheme handling for the neutral cell model
 unicode-width = "0.2"
 unicode-segmentation = "1"
-# VT backends (impl-guide §3): libghostty-vt is the runtime default but added at
-# M1 (optional, ghostty-vt feature); alacritty_terminal is the M1 CI cross-check
-# + fallback, vt100 the dev/test backend. Exact versions verified when first
-# consumed at M1 (Cargo.lock locks the patch).
-alacritty_terminal = "0.25"
+# VT backends (impl-guide §3): libghostty-vt is the runtime default (M1, optional
+# ghostty-vt feature; builds its Zig static lib); alacritty_terminal is the M1 CI
+# cross-check + fallback, vt100 the dev/test backend.
+libghostty-vt = "0.2"
+alacritty_terminal = "0.26"
 vt100 = "0.16"
 # hashing (machine fingerprint, token fingerprint)
 sha2 = "0.10"

@@ -120,4 +120,36 @@ redundant. **Rejected alternative:** big-bang exact `=` pinning of all ~25 crate
 [[impl-concerns-rejected]] IRC-2. This satisfies §3's *intent* (reproducible, pinned builds) the boring,
 maintainable way.
 
+## ID7 — M0 libghostty-vt audit: G2 capability gate MET (crate-first path A confirmed)
+**Status:** chosen / **resolved at M0** (reconciles [[ID2]], [[ID4]])
+
+**Decision / finding:** the **crate-first** acquisition path (ID2 path A) is taken — the published
+`libghostty-vt` 0.2.0 crate (safe API over `libghostty-vt-sys` 0.2.0). Its `build.rs` git-clones
+`ghostty-org/ghostty` at the **pinned commit `fdbf9ff3a31d7531b691cb49c98fc465a1a503a0`** and `zig build`s the
+static lib (Zig **0.15.2**). The **M0 C-ABI audit is build+run-verified** (not header-only) by the harness
+`crates/crawmux-vt/src/m0_ghostty_smoke.rs` (`--features ghostty-vt`), which links + runs the real Zig lib and
+proves all four §7.2 capabilities:
+- (a) **full-grid read** — `Terminal::grid_ref(Point::Active(..))` → `GridRef::graphemes` returns written cells.
+- (b) **mode flags** — `vt_write(ESC [ ? 7 $ p)` (DECRQM) introspects mode state, replying via (c).
+- (c) **device-query round-trip** — `Terminal::on_pty_write(cb)` delivers the DECRPM response bytes.
+- (d) **render-state dirty-row deltas** — `RenderState::update` + `RowIterator`/`RowIteration::dirty` +
+  `set_dirty(false)`: a localized write dirties only its rows (not all 24); after a render pass marks them
+  clean, an idle update reports **0** dirty rows; a fresh write re-dirties. This is the delta path §7.4 needs
+  (NOT a full-grid rescan).
+
+**Consequence:** the §7.2/R1 **G2 gate is MET** — the libghostty fallback to `alacritty_terminal` (the
+"G2-not-met" v1 blocker of checklist line 37) is **NOT** triggered. The DIY-bindgen fallback (ID2 path B) is
+not needed.
+
+**Why / how to apply:** the M1 `libghostty-vt` backend (checklist line 45) consumes exactly these audited
+symbols. The render-state **consumer-clears-dirty** contract (the consumer calls `set_dirty(false)` after
+rendering a row; `update` re-dirties only terminal-changed rows) is the model the M1 per-viewer `diff` builds
+on — a render pass must mark rendered rows clean or every row stays dirty forever.
+
+**Repro note (this env only):** the Zig build fetches 15 deps from `deps.files.ghostty.org`, which is
+IPv6-first; on a host with broken IPv6, Zig's fetcher fails `NetworkUnreachable` (curl's happy-eyeballs masks
+it). Worked around **non-invasively** by pre-fetching each dep over IPv4 (`curl -4`) and `zig fetch <local
+file>` into `~/.cache/zig/p/<hash>` (the cache dir name is the `.hash` in `build.zig.zon`) — no `/etc/hosts`
+or IPv6 system change. A normal-IPv6 CI host needs none of this.
+
 ## (further impl decisions appended as the guide is authored)

@@ -102,13 +102,13 @@ purely so P0 "lints only, no Zig" holds.)
 implementer build the *same* ABI):** record exact values in `Cargo.toml` + `crawmux-vt/build.rs` and copy
 them here:
 
-| Pin | Value (record at M0) |
+| Pin | Value (recorded at M0) |
 |---|---|
-| Rust toolchain | `rust-version` = `<pin>` (rust-toolchain.toml) |
+| Rust toolchain | `1.94.1` (rust-toolchain.toml) |
 | Each crate above | **two-level pinning (ID6):** caret/semver requirement in `[workspace.dependencies]` + committed **`Cargo.lock`** for exact reproducibility; tightened to `=x.y.z` per-crate at first consumption (P1+), once `cargo build` verifies it resolves — pinning exact patches for not-yet-used crates can't be build-verified |
-| **Ghostty commit SHA** | `<40-char SHA>` — the libghostty-vt source commit the C ABI is audited against |
-| **Zig version** | `<x.y.z>` — the tested toolchain that builds the static lib |
-| **libghostty-vt acquisition** | EITHER the `libghostty-vt` crate at `rev = <git-rev>` OR the DIY `build.rs` (bindgen `include/ghostty/vt.h` + `zig build-lib`) — pick ONE |
+| **Ghostty commit SHA** | `fdbf9ff3a31d7531b691cb49c98fc465a1a503a0` — pinned by `libghostty-vt-sys` 0.2.0's `build.rs` (`ghostty-org/ghostty.git`); the C ABI is audited against this commit |
+| **Zig version** | `0.15.2` (the installed toolchain that builds the static lib) |
+| **libghostty-vt acquisition** | **Crate-first (ID2 path A), CHOSEN:** the `libghostty-vt` 0.2.0 crate (safe API over `libghostty-vt-sys` 0.2.0, whose `build.rs` git-clones + `zig build`s the static lib at the pinned commit). The M0 audit (below) confirmed it exposes all four §7.2 capabilities, so the DIY-bindgen fallback is **not** needed. |
 
 **Crate-first → DIY-bindgen fallback trigger (explicit):** start with the `libghostty-vt` crate; switch to
 the DIY `build.rs` **iff** the crate (a) does not expose a symbol the M0 C-ABI audit requires
