@@ -11,11 +11,11 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done (committed, tests green) �
 ---
 
 ## P0 — Project scaffolding
-- [ ] **Toolchain pinned + reproducible:** `rust-toolchain.toml` committed (pin per §3 table); Zig 0.15.x prerequisite documented; a clean checkout builds the **pure-Rust path with no Zig** (the lints-only / `ghostty-vt`-off-until-M1 invariant, §3).
-- [ ] Cargo **workspace** with the **6 library crates** (core, proto, vt, host, coord, viewer) + `crawmux` bin + `xtask` (ID1; impl-guide §2).
-- [ ] `[workspace.dependencies]` pinned per impl-guide §3; `cargo deny` config.
-- [ ] CI **lints only** at P0: `fmt --check`, `clippy -D warnings`, `nextest`, `deny` — over the **pure-Rust path** (the `ghostty-vt` Cargo feature is **off in the default build until M1**, so lints need no Zig/Ghostty; impl-guide §3). The VtBackend **backend matrix** CI job is added at **M1**, once the backends + M0 pin exist (impl-guide §7).
-- [ ] Initial git commit of `loop/` planning docs + workspace skeleton (if operator approves committing).
+- [x] **Toolchain pinned + reproducible:** `rust-toolchain.toml` committed (pin per §3 table); Zig 0.15.x prerequisite documented (README.md); a clean checkout builds the **pure-Rust path with no Zig** (the lints-only / `ghostty-vt`-off-until-M1 invariant, §3).
+- [x] Cargo **workspace** with the **6 library crates** (core, proto, vt, host, coord, viewer) + `crawmux` bin + `xtask` (ID1; impl-guide §2).
+- [x] `[workspace.dependencies]` pinned per impl-guide §3 (two-level pinning ID6: caret/semver reqs + committed `Cargo.lock` + CI `--locked`; exact `=` at first consumption); `cargo deny` config (`deny.toml`).
+- [x] CI **lints only** at P0: `fmt --check`, `clippy -D warnings`, `nextest`, `deny` — over the **pure-Rust path** (the `ghostty-vt` Cargo feature is **off in the default build until M1**, so lints need no Zig/Ghostty; impl-guide §3). The VtBackend **backend matrix** CI job is added at **M1**, once the backends + M0 pin exist (impl-guide §7).
+- [x] Initial git commit of `loop/` planning docs (done: master `072c96b`) + workspace skeleton (operator authorized commits; on branch `build`).
 
 ## P1 — Cross-cutting foundations (`crawmux-core`, `crawmux-proto`) — spec §7.3, §8, §13, §14, §16
 - [ ] `instance_id` (8-char Crockford base32 CSPRNG) + collision-resample helper; AF_UNIX path-length check (§10/D14).

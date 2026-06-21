@@ -1,0 +1,23 @@
+[package]
+name = "crawmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "crawmux"
+path = "src/main.rs"
+
+[dependencies]
+crawmux-core.workspace = true
+crawmux-proto.workspace = true
+crawmux-vt.workspace = true
+crawmux-host.workspace = true
+crawmux-coord.workspace = true
+crawmux-viewer.workspace = true
+
+[lints]
+workspace = true

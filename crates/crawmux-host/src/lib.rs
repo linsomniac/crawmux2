@@ -1,0 +1,5 @@
+//! `crawmux-host` — the Session Host: Supervisor, PtyIo, VtEngine, InputEncoder,
+//! ViewerHub, StatusEngine, CoordinatorClient, and daemonization (impl-guide §2;
+//! spec §4). Compiles against `core`+`vt` at M2; adds `proto` at M4/M5/M6.
+//!
+//! P0: crate skeleton only.

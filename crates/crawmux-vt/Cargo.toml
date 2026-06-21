@@ -1,0 +1,25 @@
+[package]
+name = "crawmux-vt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+crawmux-core.workspace = true
+
+[dev-dependencies]
+
+[features]
+# libghostty-vt is the runtime default (D29) but its build is feature-gated and
+# OFF by default until M1, so P0/P1 build the pure-Rust path with no Zig.
+default = []
+# M1 placeholder: when the `libghostty-vt` optional dependency is added at M1
+# this becomes `ghostty-vt = ["dep:libghostty-vt"]`. Empty for now so P0 needs no
+# Zig and enabling it is intentionally a no-op (it proves nothing yet).
+ghostty-vt = []
+
+[lints]
+workspace = true

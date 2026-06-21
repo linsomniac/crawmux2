@@ -1,0 +1,58 @@
+# crawmux CI — P0: lints only, over the pure-Rust path.
+#
+# The `ghostty-vt` Cargo feature is OFF in the workspace default until M1, so
+# fmt/clippy/nextest/deny run without Zig/Ghostty (impl-guide §3/§7). The
+# VtBackend backend-matrix job is added at M1 once the backends + the M0 pin
+# exist.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  lint:
+    name: fmt + clippy + test + deny (pure-Rust path)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the toolchain + components (rustfmt, clippy).
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: tests
+        run: |
+          cargo install cargo-nextest --locked || true
+          # Use nextest when present; otherwise fall back to cargo test. Gate on
+          # presence so a genuine nextest *failure* is not masked by the fallback.
+          # --locked: CI must honor the committed Cargo.lock, never silently update.
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            cargo nextest run --workspace --locked
+          else
+            cargo test --workspace --locked
+          fi
+
+      - name: cargo-deny
+        run: |
+          cargo install cargo-deny --locked || true
+          cargo deny check

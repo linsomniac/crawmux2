@@ -1,0 +1,6 @@
+# Pinned Rust toolchain for reproducible builds (impl-guide §3 / ID4; checklist P0).
+# The Rust toolchain + pure-Rust crate versions are pinnable at P0; the Ghostty
+# commit SHA / Zig version / libghostty-vt acquisition path are filled at M0.
+[toolchain]
+channel = "1.94.1"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,124 @@
+# crawmux Cargo workspace (impl-guide §2 / ID1).
+#
+# Crate dependency direction (no cycles; "X -> Y" = X depends on Y):
+#   proto -> core; vt -> core; host -> {core, vt} (+proto when its framing
+#   modules land @M4/M5/M6); coord -> {core, proto}; viewer -> {core, proto};
+#   crawmux (bin) -> all.
+#
+# Build-default vs runtime-default: libghostty-vt is the v1 *runtime* default
+# (D29) but its `ghostty-vt` Cargo feature is OFF in the workspace default until
+# M1, so P0/P1 build + lint over the pure-Rust alacritty_terminal/vt100 path
+# with no Zig/Ghostty (impl-guide §3).
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/crawmux-core",
+    "crates/crawmux-proto",
+    "crates/crawmux-vt",
+    "crates/crawmux-host",
+    "crates/crawmux-coord",
+    "crates/crawmux-viewer",
+    "crawmux",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "MIT OR Apache-2.0"
+authors = ["Sean Reifschneider <jafo00@gmail.com>"]
+repository = "https://github.com/jafo/crawmux"
+
+# Pinned shared dependencies (impl-guide §3, pinning policy ID6). Declared here
+# for the whole workspace; each member opts in with `<dep>.workspace = true`.
+#
+# Two-level pinning (ID6): these are caret/semver-compatible version requirements
+# (the human contract) and the committed **Cargo.lock** is the exact-reproducibility
+# mechanism (it locks every transitive patch). A requirement is tightened to an
+# exact `=x.y.z` at the point a crate is first *consumed* (P1+), once `cargo
+# build` has verified that version resolves and compiles — pinning exact patches
+# for not-yet-used crates can't be build-verified and risks an unresolvable pin.
+# The libghostty-vt crate + its Zig/Ghostty commit pins are recorded at M0.
+[workspace.dependencies]
+# async runtime + IPC framing (tokio feature set per impl-guide §3)
+tokio = { version = "1.43", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "macros",
+    "sync",
+    "time",
+    "process",
+    "signal",
+] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+# serialization / wire codecs (the only two: postcard | serde_json json-debug)
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+serde_json = "1"
+# CLI
+clap = { version = "4", features = ["derive"] }
+# config (figment: toml + env)
+figment = { version = "0.10", features = ["toml", "env"] }
+# logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# persistence
+rusqlite = { version = "0.32", features = ["bundled"] }
+# PTY
+portable-pty = "0.8"
+# TUI
+ratatui = "0.29"
+crossterm = "0.28"
+# unix syscalls (pty/signal/peercred/setsid/getpgid) — feature set per the host's
+# needs (openpty/termios, fork/setsid, signals, SO_PEERCRED, getpwuid); validated
+# when first consumed at M2.
+nix = { version = "0.29", default-features = false, features = [
+    "fs",
+    "process",
+    "signal",
+    "socket",
+    "term",
+    "user",
+    "poll",
+] }
+# ids / uuids
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+# unicode width / grapheme handling for the neutral cell model
+unicode-width = "0.2"
+unicode-segmentation = "1"
+# VT backends (impl-guide §3): libghostty-vt is the runtime default but added at
+# M1 (optional, ghostty-vt feature); alacritty_terminal is the M1 CI cross-check
+# + fallback, vt100 the dev/test backend. Exact versions verified when first
+# consumed at M1 (Cargo.lock locks the patch).
+alacritty_terminal = "0.25"
+vt100 = "0.16"
+# errors
+anyhow = "1"
+thiserror = "2"
+# bit flags for cell attrs
+bitflags = "2"
+# dev / test
+insta = "1"
+proptest = "1"
+tempfile = "3"
+
+# internal crates (path deps)
+crawmux-core = { path = "crates/crawmux-core" }
+crawmux-proto = { path = "crates/crawmux-proto" }
+crawmux-vt = { path = "crates/crawmux-vt" }
+crawmux-host = { path = "crates/crawmux-host" }
+crawmux-coord = { path = "crates/crawmux-coord" }
+crawmux-viewer = { path = "crates/crawmux-viewer" }
+
+[workspace.lints.clippy]
+# Treat clippy warnings as errors in CI (the operator's mypy-equivalent gate).
+# Set at the workspace level so every crate inherits it.
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = 1

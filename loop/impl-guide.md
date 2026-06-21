@@ -105,7 +105,7 @@ them here:
 | Pin | Value (record at M0) |
 |---|---|
 | Rust toolchain | `rust-version` = `<pin>` (rust-toolchain.toml) |
-| Each crate above | exact `=x.y.z` in `[workspace.dependencies]` (no caret ranges) |
+| Each crate above | **two-level pinning (ID6):** caret/semver requirement in `[workspace.dependencies]` + committed **`Cargo.lock`** for exact reproducibility; tightened to `=x.y.z` per-crate at first consumption (P1+), once `cargo build` verifies it resolves — pinning exact patches for not-yet-used crates can't be build-verified |
 | **Ghostty commit SHA** | `<40-char SHA>` — the libghostty-vt source commit the C ABI is audited against |
 | **Zig version** | `<x.y.z>` — the tested toolchain that builds the static lib |
 | **libghostty-vt acquisition** | EITHER the `libghostty-vt` crate at `rev = <git-rev>` OR the DIY `build.rs` (bindgen `include/ghostty/vt.h` + `zig build-lib`) — pick ONE |

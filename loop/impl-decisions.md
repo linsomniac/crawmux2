@@ -103,4 +103,21 @@ deny-rule paths (no `PermissionDenied` → `Stop` clears, D35), and **every allo
 saving all as M6 fixtures. **Why:** per-invocation injection is the default status path; discovering these
 in M6 would invalidate earlier host/status assumptions, violating the "gate everything at M0" premise.
 
+## ID6 — Two-level dependency pinning: minor requirement + committed Cargo.lock, exact `=` at consumption (P0 build review, Codex+internal MED)
+**Status:** chosen
+
+**Decision:** `[workspace.dependencies]` carries **caret/semver-compatible** version requirements (e.g.
+`"1.43"`, `"0.7"`) as the human-readable contract, and the committed **`Cargo.lock`** is the
+exact-reproducibility mechanism (it locks every
+transitive patch — the standard mechanism for an application/bin workspace). A requirement is tightened to
+an exact `=x.y.z` **per-crate at the point it is first consumed** (P1+), once `cargo build` has verified
+that exact version resolves and compiles. The Ghostty commit SHA + Zig version stay M0 (ID4). **Why:** the
+original §3 wording ("exact `=x.y.z`, no caret ranges") is unachievable *and unsafe* to apply at P0 because
+the deps are not yet consumed — an exact patch pin on an unused crate can't be `cargo build`-verified and
+risks an unresolvable manifest. A committed `Cargo.lock` already delivers exact, reproducible builds (CI
+runs `--locked`), so manifest-level exact pins on unconsumed crates would be brittle (manual bumps) and
+redundant. **Rejected alternative:** big-bang exact `=` pinning of all ~25 crates at P0/M0 — see
+[[impl-concerns-rejected]] IRC-2. This satisfies §3's *intent* (reproducible, pinned builds) the boring,
+maintainable way.
+
 ## (further impl decisions appended as the guide is authored)
