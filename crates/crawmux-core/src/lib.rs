@@ -8,7 +8,9 @@
 #![deny(unsafe_code)]
 
 pub mod grid;
+pub mod hook;
 pub mod ids;
+pub mod input;
 pub mod process;
 pub mod redact;
 pub mod sanitize;

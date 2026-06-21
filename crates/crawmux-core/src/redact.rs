@@ -8,12 +8,50 @@
 //! place. A type that can appear in a log implements [`Redact`]; logging code
 //! calls `.redact()` instead of using `{:?}`.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
+use crate::hook::HookEvent;
+use crate::input::InputEvent;
+use crate::sanitize::sanitize_to_printable;
 use crate::screen::{DeltaOp, ScreenDelta, ScreenSnapshot, TitleDelta};
+
+/// Max chars of a (non-secret, sanitized) category label we let into a redacted
+/// log line — enough to identify it, capped so a hostile field can't bloat logs.
+const LABEL_CAP: usize = 64;
 
 /// A body-free, log-safe summary of a payload.
 pub trait Redact {
     /// Render only sizes / counts / metadata — never the sensitive body.
     fn redact(&self) -> String;
+}
+
+/// Redact an `argv` vector to its program **basename + argument count** only —
+/// never the argument VALUES, regardless of `persist-argv` (a command-line secret
+/// must never reach a log, §9.1/§13).
+///
+/// Generic over `AsRef<OsStr>` so a raw, possibly non-UTF8 Unix `argv`
+/// (`OsString`) is handled without a prior lossy conversion; the basename is
+/// extracted on the `OsStr`, then rendered lossily + sanitized for the log line.
+#[must_use]
+pub fn redact_argv<S: AsRef<OsStr>>(argv: &[S]) -> String {
+    let basename = argv.first().map_or_else(
+        || "<none>".to_string(),
+        |p0| {
+            let p = Path::new(p0.as_ref());
+            // `file_name()` is None for a path like `/` or one ending in `..`;
+            // fall back to the whole arg so we still render something.
+            p.file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        },
+    );
+    format!(
+        "argv{{basename={}, argc={}}}",
+        sanitize_to_printable(&basename, LABEL_CAP),
+        argv.len(),
+    )
 }
 
 /// Helper: `"present"`/`"absent"` for an optional field whose *value* must not be
@@ -79,6 +117,48 @@ impl Redact for ScreenDelta {
             title_change(&self.title),
             self.seq,
         )
+    }
+}
+
+impl Redact for HookEvent {
+    fn redact(&self) -> String {
+        // event_name/subtype are non-secret category labels but come from the
+        // hook JSON, so sanitize them before they enter a log line. The token is
+        // never shown; detail is reduced to a byte count; session_id to presence.
+        let subtype = self.subtype.as_deref().map_or_else(
+            || "absent".to_string(),
+            |s| sanitize_to_printable(s, LABEL_CAP),
+        );
+        let detail = self
+            .detail
+            .as_ref()
+            .map_or_else(|| "absent".to_string(), |d| format!("{} bytes", d.len()));
+        format!(
+            "HookEvent{{instance_id={}, event={}, subtype={}, session_id={}, detail={}, ts={}}}",
+            self.instance_id,
+            sanitize_to_printable(&self.event_name, LABEL_CAP),
+            subtype,
+            presence(&self.session_id),
+            detail,
+            self.ts,
+        )
+    }
+}
+
+impl Redact for InputEvent {
+    fn redact(&self) -> String {
+        match self {
+            // The key CODE is omitted: a `Char` could be one character of a typed
+            // secret. Modifiers/kind are not sensitive.
+            InputEvent::Key { mods, kind, .. } => {
+                format!("Input::Key{{mods={mods:?}, kind={kind:?}}}")
+            }
+            InputEvent::PasteBegin => "Input::PasteBegin".to_string(),
+            InputEvent::PasteChunk { text } => {
+                format!("Input::PasteChunk{{{} bytes}}", text.len())
+            }
+            InputEvent::PasteEnd => "Input::PasteEnd".to_string(),
+        }
     }
 }
 
@@ -159,5 +239,99 @@ mod tests {
         assert!(r.contains("put_cells=1(5 cells)"));
         assert!(r.contains("clear_region=1"));
         assert!(r.contains("title=set"));
+    }
+
+    #[test]
+    fn hook_event_redaction_omits_secrets() {
+        use crate::hook::{HookEvent, StatusToken};
+        use crate::ids::InstanceId;
+        let ev = HookEvent {
+            instance_id: InstanceId::parse("ABCDEFGH").unwrap(),
+            token: StatusToken::new("supersecret-token"),
+            session_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            event_name: "Notification".into(),
+            subtype: Some("permission_prompt".into()),
+            detail: Some("Bash: rm -rf /secret/path".into()),
+            ts: 1_700_000_000_000,
+        };
+        let r = ev.redact();
+        assert!(!r.contains("supersecret"), "no token");
+        assert!(!r.contains("rm -rf"), "no detail text");
+        assert!(!r.contains("11111111"), "no session_id value");
+        assert!(r.contains("event=Notification"));
+        assert!(r.contains("subtype=permission_prompt"));
+        assert!(r.contains("session_id=present"));
+        assert!(r.contains("detail=25 bytes"));
+    }
+
+    #[test]
+    fn hook_event_redaction_sanitizes_event_name() {
+        use crate::hook::{HookEvent, StatusToken};
+        use crate::ids::InstanceId;
+        // A hostile event_name with an escape sequence must not reach the log raw.
+        let ev = HookEvent {
+            instance_id: InstanceId::parse("ABCDEFGH").unwrap(),
+            token: StatusToken::new("t"),
+            session_id: None,
+            event_name: "evil\u{1b}[2Jname".into(),
+            subtype: None,
+            detail: None,
+            ts: 0,
+        };
+        let r = ev.redact();
+        assert!(!r.contains('\u{1b}'), "escape stripped from event_name");
+        assert!(r.contains("session_id=absent"));
+        assert!(r.contains("detail=absent"));
+    }
+
+    #[test]
+    fn input_event_redaction_omits_keystroke_and_paste_text() {
+        use crate::input::{InputEvent, KeyCode, KeyKind, Modifiers};
+        // A typed secret character must not appear.
+        let k = InputEvent::Key {
+            code: KeyCode::Char("p".into()),
+            mods: Modifiers::CTRL,
+            kind: KeyKind::Press,
+        };
+        let rk = k.redact();
+        assert!(!rk.contains("\"p\""), "the typed char must be omitted");
+        assert!(rk.contains("kind=Press"));
+        // Pasted text (could be a password) is reduced to a byte count.
+        let p = InputEvent::PasteChunk {
+            text: "hunter2-the-password".into(),
+        };
+        let rp = p.redact();
+        assert!(!rp.contains("hunter2"));
+        assert!(rp.contains("20 bytes"));
+    }
+
+    #[test]
+    fn argv_redaction_keeps_only_basename_and_count() {
+        let argv = vec![
+            "/usr/bin/claude".to_string(),
+            "--api-key".to_string(),
+            "AKIASECRETVALUE".to_string(),
+        ];
+        let r = redact_argv(&argv);
+        assert!(!r.contains("AKIASECRETVALUE"), "no argument values");
+        assert!(!r.contains("--api-key"), "no argument names");
+        assert!(r.contains("basename=claude"));
+        assert!(r.contains("argc=3"));
+        // Empty argv is handled.
+        assert!(redact_argv::<String>(&[]).contains("basename=<none>"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn argv_redaction_handles_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        // argv[0] = "/bin/\xFF\xFEbad" — invalid UTF-8 bytes in the basename.
+        let argv0 = OsString::from_vec(b"/bin/\xff\xfebad".to_vec());
+        let r = redact_argv(&[argv0]);
+        // No panic; the basename is rendered lossily (no raw bytes leak) + argc.
+        assert!(r.contains("argc=1"));
+        assert!(r.contains("basename="));
+        assert!(r.contains("bad"));
     }
 }

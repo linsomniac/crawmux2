@@ -349,8 +349,10 @@ milestone deliberately deferred):
   | F5 | `CSI 15~` · F6 `CSI 17~` · F7 `CSI 18~` · F8 `CSI 19~` |
   | F9 | `CSI 20~` · F10 `CSI 21~` · F11 `CSI 23~` · F12 `CSI 24~` |
 
-  **Keypad:** numeric mode (DECKPNM) → the literal digit/`.`/`Enter`=`0x0d`; application mode (DECKPAM) →
-  `SS3 p..y` (0–9), `SS3 M` (Enter), `SS3 l/m/n/o/j/k` (`,-./*+`); the encoder follows the live keypad flag.
+  **Keypad** (every `core::input::KeypadKey` variant maps here): numeric mode (DECKPNM) → the literal
+  digit/`.`/`,`/`=`, `Enter`=`0x0d`; application mode (DECKPAM) → `SS3 p..y` (`Num0..Num9`), `SS3 M`
+  (`Enter`), `SS3 l` (`Comma`), `SS3 m` (`Subtract`), `SS3 n` (`Decimal`), `SS3 o` (`Divide`), `SS3 j`
+  (`Multiply`), `SS3 k` (`Add`), `SS3 X` (`Equal`); the encoder follows the live keypad flag.
 
   **crossterm normalization (capture → `InputEvent`):** map `KeyEvent{code,modifiers,kind}` →
   `KeyCode::Char`→`Char`; `Enter/Tab/BackTab/Backspace/Esc/Delete/Insert/Home/End/PageUp/PageDown/Up/Down/

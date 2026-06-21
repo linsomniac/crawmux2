@@ -7,6 +7,7 @@
 //! truncate `sun_path`).
 
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Crockford base32 alphabet (RFC-free; excludes I, L, O, U to avoid ambiguity).
@@ -33,8 +34,26 @@ pub const SUN_PATH_CAPACITY: usize = 104;
 pub const SUN_PATH_MAX: usize = SUN_PATH_CAPACITY - 1;
 
 /// An instance identifier: 8 canonical-uppercase Crockford base32 characters.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serialized as its string form; **deserialization re-validates** (via
+/// [`InstanceId::parse`]) so a malformed id on the wire is rejected, not trusted.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct InstanceId(String);
+
+impl TryFrom<String> for InstanceId {
+    type Error = InvalidInstanceId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<InstanceId> for String {
+    fn from(id: InstanceId) -> Self {
+        id.0
+    }
+}
 
 impl InstanceId {
     /// Generate a fresh `InstanceId` from the OS CSPRNG.
