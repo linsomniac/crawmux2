@@ -16,6 +16,8 @@ pub mod hook;
 pub mod host_identity;
 pub mod ids;
 pub mod input;
+#[cfg(unix)]
+pub mod logging;
 pub mod process;
 pub mod redact;
 pub mod sanitize;

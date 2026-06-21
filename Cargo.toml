@@ -66,6 +66,7 @@ figment = { version = "0.10", features = ["toml", "env"] }
 # logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 # persistence
 rusqlite = { version = "0.32", features = ["bundled"] }
 # PTY
