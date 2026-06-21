@@ -7,10 +7,12 @@
 //! test, like the §7/§8/§9.3 types).
 //!
 //! - [`host_coord`] — Session Host ↔ Coordinator (§9.1)
-//! - `viewer_coord` — Coordinator ↔ Viewer / dashboard (§9.2) — added next unit
-//! - `viewer_host` — Viewer ↔ Session Host / attach (§9.3) — added next unit
+//! - [`viewer_coord`] — Coordinator ↔ Viewer / dashboard (§9.2)
+//! - [`viewer_host`] — Viewer ↔ Session Host / attach (§9.3)
 
 pub mod host_coord;
+pub mod viewer_coord;
+pub mod viewer_host;
 
 use std::fmt;
 
@@ -86,8 +88,9 @@ pub enum StallHint {
 /// Why a session exited (§13). A **closed, sanitized enum** — never free text —
 /// because a free-form exec/error message could echo the command line or
 /// environment; the detailed text stays host-local in the PTY ring buffer (§13)
-/// and never reaches this wire. Carried on a `StatusUpdate`/`InstanceInfo` when
-/// `status = EXITED`.
+/// and never reaches this wire. Carried on a `StatusUpdate` when `status = EXITED`
+/// (in-memory/diagnostic per §12); it is **not** on the `InstanceInfo` dashboard
+/// row (which carries only `exit_code`).
 ///
 /// AIDEV-NOTE: wire-significant variant order (postcard); append only. The serde
 /// labels are `snake_case` to match the §13 spelling (`exec_failed`, …).
