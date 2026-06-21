@@ -16,3 +16,4 @@ pub mod redact;
 pub mod sanitize;
 pub mod screen;
 pub mod status;
+pub mod wire;
