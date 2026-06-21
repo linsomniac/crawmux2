@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 crawmux-core.workspace = true
 libghostty-vt = { workspace = true, optional = true }
+vte.workspace = true
 
 [dev-dependencies]
 

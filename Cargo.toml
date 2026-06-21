@@ -103,6 +103,9 @@ unicode-segmentation = "1"
 libghostty-vt = "0.2"
 alacritty_terminal = "0.26"
 vt100 = "0.16"
+# raw VT parser for the side mode-tracker (§7.1): robust ESC/CSI tokenization so
+# the tracker doesn't hand-roll a bug-prone state machine.
+vte = "0.15"
 # hashing (machine fingerprint, token fingerprint)
 sha2 = "0.10"
 # errors

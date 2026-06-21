@@ -89,6 +89,43 @@ mod tests {
         );
     }
 
+    /// Query DECRQM for a private `mode`, returning the DECRPM value
+    /// (1 = set, 2 = reset, 0 = unknown/unparsed).
+    fn query_private_mode(term: &mut Terminal, mode: u16) -> u8 {
+        let resp = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let sink = resp.clone();
+        term.on_pty_write(move |_t, d| sink.borrow_mut().extend_from_slice(d))
+            .expect("on_pty_write");
+        let q = format!("\x1b[?{mode}$p");
+        term.vt_write(q.as_bytes());
+        // DECRPM: ESC [ ? <mode> ; <value> $ y — read the value after the ';'.
+        let got = resp.borrow().clone();
+        let after_semi = got.split(|&b| b == b';').nth(1);
+        after_semi
+            .and_then(|tail| tail.iter().find(|b| b.is_ascii_digit()))
+            .map(|d| d - b'0')
+            .unwrap_or(0)
+    }
+
+    /// Resolves the spec §7.1 vs review question EMPIRICALLY: does the real
+    /// backend scope input modes to the alt screen (DECSET 1049)? If a mode set
+    /// inside the alt screen reverts on leave, 1049 scopes modes; if it persists,
+    /// it does not. The side mode-tracker's "1049 does not scope modes" decision
+    /// must match whatever this proves.
+    #[test]
+    fn ghostty_1049_does_not_scope_input_modes() {
+        let mut term = Terminal::new(opts()).expect("Terminal::new");
+        term.vt_write(b"\x1b[?1049h"); // enter alt screen
+        term.vt_write(b"\x1b[?1h"); // set DECCKM (cursor-keys app) inside alt
+        term.vt_write(b"\x1b[?1049l"); // leave alt screen
+        assert_eq!(
+            query_private_mode(&mut term, 1),
+            1,
+            "DECCKM set inside the alt screen persists after 1049l — input modes \
+             are NOT screen-scoped, so the side mode-tracker must not restore on 1049",
+        );
+    }
+
     /// §7.2(d) — render-state **dirty-row tracking** (the delta path crawmux uses
     /// instead of a full-grid rescan): writes mark rows dirty; a no-write update
     /// consumes that state (zero dirty); a fresh write re-dirties.

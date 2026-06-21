@@ -10,10 +10,12 @@
 
 pub mod backend;
 pub mod mode;
+pub mod mode_tracker;
 pub mod neutral;
 
 pub use backend::VtBackend;
 pub use mode::ModeFlags;
+pub use mode_tracker::ModeTracker;
 
 // M0 de-risking harness: links + runs against the Zig-built libghostty-vt static
 // lib (feature-gated; see the module). This is the G2-gate evidence.

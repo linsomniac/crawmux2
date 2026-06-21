@@ -152,4 +152,25 @@ it). Worked around **non-invasively** by pre-fetching each dep over IPv4 (`curl 
 file>` into `~/.cache/zig/p/<hash>` (the cache dir name is the `.hash` in `build.zig.zon`) — no `/etc/hosts`
 or IPv6 system change. A normal-IPv6 CI host needs none of this.
 
+## ID8 — Side mode-tracker: `DECSET 1049` does NOT scope input modes (empirical, supersedes spec wording)
+**Status:** chosen / **empirically validated at M1b** (Codex+internal review)
+
+**Decision:** the side mode-tracker (§7.1, `crawmux-vt::mode_tracker`) drives `ModeFlags` purely from explicit
+mode SET/RESET sequences + `RIS`. It does **not** save/restore any input mode (DECCKM, mouse, bracketed paste,
+keypad, keyboard protocol) on alt-screen enter/leave (`DECSET 1049`).
+
+**Why:** the spec §7.1 names "alt-screen save/restore `DECSET 1049`", but both reviewers flagged that real
+terminals scope only the **cursor + screen buffer** to 1049, not the input modes (which persist across the
+switch; a TUI resets its own modes explicitly on exit). The spec's *stated goal* for tracking 1049 is "so it
+**does not diverge from the backend**" — and a save/restore would itself diverge. Resolved **empirically**
+against the actual backend: `crawmux-vt/src/m0_ghostty_smoke.rs::ghostty_1049_does_not_scope_input_modes` runs
+the real Zig-built libghostty and confirms DECCKM set inside the alt screen still reads **set** (DECRQM value
+1) after `?1049l`. So 1049-as-mode-save/restore would make the tracker *wrong*; omitting it is what keeps it in
+sync. The literal "save/restore" wording is superseded by the backend's verified behavior; the spec's goal is
+met. **How to apply:** if a future pinned backend is shown to scope modes to 1049, revisit — but gate any such
+change on a repro test like the one above, never on the spec wording alone.
+
+(Also at M1b: the kitty `CSI = flags ; mode u` form honors the `mode` selector — 1 replace / 2 OR / 3 AND-NOT;
+the vte `ignore` overflow flag short-circuits `csi_dispatch`.)
+
 ## (further impl decisions appended as the guide is authored)
