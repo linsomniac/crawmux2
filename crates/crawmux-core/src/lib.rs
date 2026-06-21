@@ -10,7 +10,10 @@
 pub mod config;
 pub mod fsval;
 pub mod grid;
+pub mod hash;
 pub mod hook;
+#[cfg(unix)]
+pub mod host_identity;
 pub mod ids;
 pub mod input;
 pub mod process;

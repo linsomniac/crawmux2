@@ -17,12 +17,9 @@ use crate::ids::InstanceId;
 /// A per-spawn status-reporting secret (`CRAWMUX_STATUS_TOKEN`). High-entropy;
 /// the StatusEngine drops any hook event whose token does not match the live
 /// spawn token (§8.6). Its `Debug` is **redacting** so the secret never lands in
-/// a log via `{:?}`.
-///
-/// AIDEV-TODO: when the StatusEngine lands (M6), add a
-/// `StatusToken::fingerprint()` (a non-reversible short hash, e.g. first 8 hex of
-/// SHA-256) for the §8.6 token-mismatch log line, so the consumer never hashes
-/// `as_str()` ad hoc. Deferred to the unit that adds the `sha2` dependency.
+/// a log via `{:?}`; [`StatusToken::fingerprint`] gives a non-reversible short
+/// hash for a token-mismatch log line (so the StatusEngine never hashes
+/// `as_str()` ad hoc).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StatusToken(String);
@@ -53,6 +50,13 @@ impl StatusToken {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// A non-reversible short fingerprint (first 8 hex of SHA-256) — safe to log
+    /// for a §8.6 token-mismatch diagnostic without revealing the secret.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        crate::hash::short_sha256_hex(self.0.as_bytes(), 8)
     }
 }
 
@@ -116,6 +120,18 @@ mod tests {
         assert_eq!(a.as_str().len(), 64); // 32 bytes hex
         assert!(a.as_str().bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn status_token_fingerprint_is_short_stable_and_non_revealing() {
+        let t = StatusToken::new("supersecret-token");
+        let fp = t.fingerprint();
+        assert_eq!(fp.len(), 8);
+        assert!(fp.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(!fp.contains("supersecret"));
+        // Stable for the same token; different across tokens.
+        assert_eq!(fp, StatusToken::new("supersecret-token").fingerprint());
+        assert_ne!(fp, StatusToken::new("other-token").fingerprint());
     }
 
     #[test]

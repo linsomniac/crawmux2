@@ -13,6 +13,7 @@ serde.workspace = true
 bitflags.workspace = true
 uuid.workspace = true
 figment.workspace = true
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
