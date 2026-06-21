@@ -29,7 +29,7 @@ thin binary crate that wires the `clap` subcommands to them:
 - `crawmux-vt` — the `VtBackend` trait + the `libghostty-vt` backend (default), `alacritty_terminal` and
   `vt100` fallback backends, the side mode-tracker, the neutral-grid snapshot/diff, the device-query
   response path.
-- `crawmux-host` — Session Host: Supervisor, PtyIo (`portable-pty`), VtEngine, InputEncoder, ViewerHub,
+- `crawmux-host` — Session Host: Supervisor, PtyIo (raw `nix` `openpty`, ID9), VtEngine, InputEncoder, ViewerHub,
   StatusEngine, CoordinatorClient, daemonization.
 - `crawmux-coord` — Coordinator: Registry, Store (`rusqlite`), Host/Viewer handlers, AttentionModel,
   Reconciler, election.
@@ -172,5 +172,38 @@ change on a repro test like the one above, never on the spec wording alone.
 
 (Also at M1b: the kitty `CSI = flags ; mode u` form honors the `mode` selector — 1 replace / 2 OR / 3 AND-NOT;
 the vte `ignore` overflow flag short-circuits `csi_dispatch`.)
+
+## ID9 — M2 PTY backend: raw-`nix` async-signal-safe spawn (`portable-pty` rejected)
+**Status:** chosen / **empirically validated at the M2 PTY spike** (Codex+internal review)
+
+**Decision:** the Supervisor spawns the PTY child via a **raw-`nix` primitive** (`crawmux-host::pty`), **not**
+`portable-pty` — matching the §4.5/§3.3 fallback that an unsafe pre-exec mandates. `pty::spawn_pty_child`:
+`nix::pty::openpty` (before fork) → resolve the program to an **absolute path in the parent** (so the child's
+`execvp` skips the PATH search — the async-signal-unsafe part) → `std::process::Command` with the slave wired to
+the child's stdio and a `pre_exec` hook doing **only** `setsid()` + `ioctl(0, TIOCSCTTY)` → the master fd is
+`FD_CLOEXEC` (all host fds are, §13). It is spawned **after** the `tokio` runtime exists (§4.5), which is safe
+**because** the pre-exec is async-signal-safe.
+
+**Why portable-pty was rejected (spike findings):** portable-pty 0.8.1's unix `pre_exec` calls
+`close_random_fds()`, which (a) does `read_dir`/`Vec`/`String` allocation — **not** async-signal-safe (a
+post-`fork` malloc deadlock if a sibling thread held the allocator lock), and (b) **closes Rust's private
+CLOEXEC exec-error pipe**, so an `exec` failure is misreported as a *successful* spawn + instant exit. Its
+spawn also does a PATH search in the child (`execvp`). §4.5 forbids all of these in the post-fork window.
+**Initial mis-step (corrected here):** an earlier draft kept portable-pty and proposed spawning *single-threaded
+before the runtime*; both reviewers flagged that §4.5's single-threaded invariant scopes the **daemonization**
+(double-fork/descriptor/pipe), NOT the PTY child, and reversing it contradicts the spec. The raw primitive needs
+no such reversal.
+
+**Verification (`crawmux-host/tests/pty_spike.rs` + `src/bin/pty_probe.rs`):** an in-child probe (run via the
+spawn) asserts, from *inside* the child, `isatty(0)`, `getsid==pid` (session leader), `getpgrp==pid` (group
+leader), `tcgetsid(0)==getsid(0)` (the slave is the controlling tty), `tcgetpgrp(0)==getpgrp()` (the child is
+the foreground group) → `PTY_OK`. Separate tests prove group isolation (`getpgid(child)!=host`), that
+`killpg(SIGTERM)` terminates the child with `status.signal()==SIGTERM` while the host survives, and that a
+missing program / unresolvable PATH name returns `Err` (the error pipe is preserved). The tests run from the
+multithreaded harness precisely because the pre-exec is AS-safe.
+
+**How to apply:** the PtyIo/Supervisor (M2) builds on `pty::spawn_pty_child`. Keep the pre-exec hook
+**async-signal-safe** (no allocation, no locks, no PATH search) and keep all host fds `FD_CLOEXEC` (so no
+post-fork close loop is ever needed). This is a load-bearing invariant; `pty.rs`'s `// SAFETY:` note records it.
 
 ## (further impl decisions appended as the guide is authored)

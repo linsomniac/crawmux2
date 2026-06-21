@@ -87,7 +87,7 @@ In `[workspace.dependencies]` (pin exact minors; `cargo update` deliberately):
 `tokio-util` (codec), `serde`, `postcard`, `serde_json` (the only two wire codecs — `Hello.codec` =
 `postcard|json-debug`, §9), `clap` (derive),
 `figment` (toml+env), `tracing` + `tracing-subscriber` (env-filter), `rusqlite` (bundled),
-`portable-pty`, `ratatui`, `crossterm`, `nix` (pty/signal/peercred/setsid/getpgid), `rand`
+`ratatui`, `crossterm`, `nix` (openpty/pty/signal/peercred/setsid/getpgid; ID9), `rand`
 (CSPRNG for instance_id), `uuid` (host_uuid), `insta`, `proptest`, `tempfile`, `anyhow`/`thiserror`.
 VT backends: `libghostty-vt` (**`optional = true`**, enabled only by the `ghostty-vt` feature — **the v1
 runtime default**, D29), `alacritty_terminal`, `vt100`. **Build-default vs runtime-default:** because
@@ -217,12 +217,12 @@ silent alacritty ship)**.
 
 ### M2 — Session Host supervisor (headless) (spec §4, §15)
 **Goal:** spawn a program in a PTY as a detached daemon, drive the VtEngine, reap correctly.
-- **PTY backend spike (spec §19 M2 — do first):** prove `portable-pty` gives child-as-session-leader +
-  controlling TTY + `getpgid(child)` ≠ daemon pgid + Supervisor-owns-`wait()` + `killpg` doesn't hit the
-  host **+ its Unix spawn uses `posix_spawn`/a vetted async-signal-safe pre-exec** (the child fork→exec runs
-  in the multithreaded daemon — only async-signal-safe work between fork and exec, §4.5); **else switch to
-  raw `nix` `openpty`/`fork`/`setsid`+`TIOCSCTTY`** with an async-signal-safe-only pre-exec closure (ID2)
-  before hardening around the wrong abstraction.
+- **PTY backend spike (spec §19 M2 — DONE, ID9):** the spike **rejected `portable-pty`** — its pre-exec is
+  not async-signal-safe (`close_random_fds` allocates *and* closes Rust's exec-error pipe) and PATH-searches in
+  the child. **Outcome: raw `nix` `openpty` + `Command` with an async-signal-safe-only pre-exec**
+  (`setsid`+`ioctl(TIOCSCTTY)`), program resolved to an absolute path pre-fork, all pty fds `FD_CLOEXEC`
+  (`crawmux-host::pty::spawn_pty_child`). The spike proved child-as-session-leader + controlling TTY +
+  `getpgid(child)` ≠ daemon pgid + Supervisor-owns-`wait()` + `killpg` isolation + exec-failure→`Err`.
 - **CoordinatorClient SEAM:** M2 builds the host against a `CoordinatorClient` **trait** whose M2
   implementation is an in-process **fake** that returns a §4.4-conformant (CSPRNG, path-length-checked)
   `instance_id` and accepts register/heartbeat no-ops — so M2 runs the real §4.4 ordering
@@ -233,7 +233,8 @@ silent alacritty ship)**.
 - **Daemonize-first, single-threaded (§4.5 invariant): the `setsid` double-fork + descriptor pre-write +
   readiness-pipe setup run with NO `tokio` runtime and NO threads; build the runtime ONLY in the final
   post-fork daemon** (a pre-fork runtime = broken reactor/dead workers/held locks in the child). Then bind
-  sockets and spawn the child as its **own** session leader (`portable-pty` default; child_pgid via `getpgid`).
+  sockets and spawn the child as its **own** session leader (`crawmux-host::pty`, raw `nix` openpty + AS-safe
+  pre-exec, ID9; child_pgid via `getpgid`).
 - PtyIo read/write loops; route VtEngine response bytes back to the PTY master.
 - Teardown: signal `child_pgid` SIGTERM→grace→SIGKILL, `wait()` the direct child; `exit_reason` closed
   enum; PTY ring buffer stays host-local. Descriptor two-phase write (host fields, then child fields).

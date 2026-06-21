@@ -205,7 +205,7 @@ The §21 traceability summary states honestly which goals v1 fully delivers vs. 
 | Concern | Choice (v1) | Rationale |
 |---------|-------------|-----------|
 | Language | Rust (D1) | C FFI for libghostty-vt, performance on the PTY→VT→serialize path, mature TUI + async |
-| PTY | `portable-pty` (wezterm) behind a thin trait | Cross-platform (Unix now, Windows ConPTY later). The Unix backend uses portable-pty's **default** session-leader-with-controlling-tty spawn; `child_pid` via `Child::process_id()`, `child_pgid` via `getpgid(child_pid)`, teardown via `killpg` (crate-independent). A raw `nix` `openpty`/`fork`/`setsid`+`TIOCSCTTY` backend is the documented fallback if a pinned portable-pty version proves insufficient (milestone-2 spike). |
+| PTY | Raw `nix` `openpty` + `Command` with an async-signal-safe pre-exec, behind a thin trait (D-PTY/ID9) | Cross-platform seam (Unix now, Windows ConPTY later). The **milestone-2 spike rejected `portable-pty`** — its pre-exec is not async-signal-safe (allocates in `close_random_fds`, which also closes Rust's exec-error pipe) and PATH-searches in the child. crawmux's Unix backend: `openpty` → resolve the program to an absolute path *before* fork → `Command` whose `pre_exec` does only `setsid()`+`ioctl(TIOCSCTTY)` (new session leader + controlling tty) with all pty fds `FD_CLOEXEC`. `child_pid` via `Child::id()`, `child_pgid` via `getpgid(child_pid)`, teardown via `killpg` (crate-independent). |
 | VT engine | **`libghostty-vt` default** behind `VtBackend` (D29, operator-chosen); `alacritty_terminal`/`vt100` fallback/test backends | The operator hard-committed the named engine; v1 accepts a **Zig 0.15.x build toolchain + a pinned Ghostty commit + an unstable C ABI** (bindgen FFI, CI-gated). The trait keeps the pure-Rust fallbacks if libghostty-vt breaks/regresses. |
 | Async + IPC | `tokio` + `tokio::net::UnixListener` + `tokio-util` `LengthDelimitedCodec` (bounded `max_frame_length`) | Standard framed messaging, backpressure via bounded channels |
 | Serialization | `serde` + `postcard` (binary); `serde_json` debug mode on the connection-oriented channels (D8) | Compact streaming frames; inspectable when needed |
@@ -330,13 +330,20 @@ as above.
   builds the `tokio` runtime and does **any** async I/O (socket binds, PtyIo, etc.). A runtime or thread
   created *before* the fork would leave the child with a broken/duplicated reactor, dead worker threads, and
   locks held by threads that no longer exist (random hangs/panics only on the daemonized path). The
-  milestone-2 PTY spike daemonizes exactly as production to surface this.
+  milestone-2 **daemonize-first** work (checklist M2) must daemonize exactly as production to surface this;
+  the separate PTY-**spawn** spike validates only the `openpty`/`setsid`/`TIOCSCTTY` spawn primitive (ID9).
 - **Child-spawn fork safety (the *other* dangerous fork — it runs in the now-multithreaded daemon):** the
   PTY child is spawned *after* the runtime exists, so its `fork()`→`exec()` window is in a multi-threaded
   process. Between fork and exec **only async-signal-safe work** may run (`setsid`, `TIOCSCTTY`, `dup2`,
-  `execvp`) — no allocation, no mutex. crawmux pins a `portable-pty` version whose Unix spawn is confirmed
-  to use `posix_spawn`/a vetted minimal pre-exec hook (the milestone-2 spike verifies this); the raw `nix`
-  `openpty`/`fork`/`setsid`+`TIOCSCTTY` fallback (§3.3) **must** keep its pre-exec closure async-signal-safe.
+  `execvp` of an absolute path) — no allocation, no mutex, and **no PATH search** (the program is resolved to
+  an absolute path in the parent *before* fork; `std`'s `Command` calls `execvp`, but an absolute path makes it
+  skip the PATH search — the search is the only async-signal-unsafe part). **Milestone-2
+  finding (D-PTY/ID9):** the audited `portable-pty` Unix spawn is **not** async-signal-safe — its pre-exec
+  allocates (`close_random_fds` → `read_dir`/`Vec`) and *also* closes Rust's CLOEXEC exec-error pipe (an `exec`
+  failure would be misreported as a successful spawn). So crawmux uses the raw `nix`
+  `openpty` + `Command`-with-AS-safe-pre-exec (`setsid`+`TIOCSCTTY` only) primitive of §3.3 — the milestone-2
+  spike verifies it. All host fds are `FD_CLOEXEC` (§13), so the pre-exec needs **no** fd-close loop and the
+  exec-error pipe survives (a missing/unexecutable program is a clean spawn `Err`).
 - **Detach + signal isolation:** the Host runs in its own session/process group (`setsid`-style
   double-fork on POSIX), established **before** the PTY child is spawned. The child is then created as
   its **own** session leader, so neither the daemon's nor the launcher's signals reach it.
@@ -1208,6 +1215,14 @@ endpoints are Unix-domain sockets confined to the operator's own private runtime
 **same-uid** process (including a tool Claude spawns) are **out of scope** (RC-1). v1 opens **no network
 listeners**. The protections below defend against **other local users** (different uid).
 
+**Descriptor hygiene — all host fds are `CLOEXEC` (normative; SEC/§4.5 spawn-safety invariant):** every
+host-internal file descriptor — listening + accepted sockets, the SQLite handle, descriptor/lock files, log
+files, pipes, and the pty **master** — is opened/created close-on-exec (`O_CLOEXEC`/`SOCK_CLOEXEC`/`pipe2`/
+`accept4`, or `FD_CLOEXEC` set immediately after creation). This is what lets the PTY child spawn (§4.5/ID9)
+omit an async-signal-unsafe post-`fork` fd-close loop: the only descriptors the execed program inherits are
+the three it should (stdin/stdout/stderr → the pty slave). A non-`CLOEXEC` host fd would leak into the child
+and (if it is the pty slave) defeat the master-EOF teardown — so new fd-creation sites must uphold this.
+
 **Runtime-dir validation & creation (D22/D25/D26; SEC-1/SEC-R3):** resolution order `--runtime-dir` >
 `CRAWMUX_RUNTIME_DIR` > config > `$XDG_RUNTIME_DIR` > a private `${XDG_STATE_HOME:-~/.local/state}/crawmux/
 run` (never silently `/run/user/$uid`). The `crawmux` leaf is **created with `mkdir(0700)`
@@ -1468,8 +1483,9 @@ Suggested v1 internal milestones (detailed in the implementation guide):
 1. `VtBackend` trait + **`libghostty-vt` backend** (Zig build of a pinned Ghostty commit + bindgen FFI,
    CI-gated) with `alacritty_terminal`/`vt100` fallbacks + per-version mode-flag conformance + **real-Claude
    raw-byte fidelity gate (D20/D29)** + golden snapshots (scroll-heavy + RGB/Default + query-response).
-2. PTY backend spike (portable-pty session-leader/pgid vs raw openpty fallback) + Session Host supervisor
-   (daemonize-first / readiness pipe / process-group teardown / direct-child reap / orphan-reap) — headless.
+2. PTY backend spike (**outcome: raw `nix` `openpty` + async-signal-safe pre-exec — `portable-pty` rejected,
+   ID9**) + Session Host supervisor (daemonize-first / readiness pipe / process-group teardown / direct-child
+   reap / orphan-reap) — headless.
 3. Wire protocol + codec + `Hello` (postcard-prelude) on the three connection channels + §9.4 STATUS
    (postcard + version byte + token), `InputEvent`, paste framing, delta ops, `max_frame_length`,
    AF_UNIX path-length validation.

@@ -69,8 +69,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 # persistence
 rusqlite = { version = "0.32", features = ["bundled"] }
-# PTY
-portable-pty = "0.8"
+# PTY: the Session Host uses a raw `nix` openpty + async-signal-safe pre-exec
+# spawn (crawmux-host::pty, ID9) — portable-pty was rejected (non-AS-safe
+# pre-exec). `nix` (above) provides openpty.
 # TUI
 ratatui = "0.29"
 crossterm = "0.28"

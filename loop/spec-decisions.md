@@ -593,11 +593,14 @@ Applied in spec revision 6:
   parsing). Hook-JSON extraction uses concrete field names (`hook_event_name`, `notification_type`,
   tool/permission fields, `session_id`), with R3 as regression coverage; `StopFailure` is confirmed
   present in Claude 2.1.185. (Codex H1/M4, internal COMP-7, FEAS-3.)
-- **PTY backend contract (Codex H2 resolved).** The Unix backend uses `portable-pty`'s default
-  session-leader-with-controlling-tty spawn; `child_pid` via `Child::process_id()`, `child_pgid` via
-  `getpgid(child_pid)` (== pid for a session leader), teardown via `killpg` (crate-independent); a raw
-  `nix` `openpty`/`fork`/`setsid`+`TIOCSCTTY` backend is the documented fallback if a pinned
-  `portable-pty` version proves insufficient. (Codex H2, internal FEAS-1 verified false-positive.)
+- **PTY backend contract (Codex H2 resolved; SUPERSEDED at M2 → ID9).** The Unix backend was specced to use
+  `portable-pty`'s default session-leader-with-controlling-tty spawn, with a raw `nix`
+  `openpty`/`fork`/`setsid`+`TIOCSCTTY` fallback if a pinned `portable-pty` proved insufficient. **The
+  milestone-2 PTY spike took that fallback:** `portable-pty` 0.8.1's pre-exec is not async-signal-safe
+  (`close_random_fds` allocates and closes Rust's exec-error pipe) and PATH-searches in the child, so crawmux
+  ships the raw-`nix` primitive (`crawmux-host::pty`, ID9). The contract is otherwise unchanged: `child_pid`
+  via `Child::id()`, `child_pgid` via `getpgid` (== pid for a session leader), teardown via `killpg`. (Codex
+  H2, internal FEAS-1; ID9.)
 - **Cleanups:** "captures stderr" → "captures spawn errors + a bounded initial PTY-output ring buffer"
   (PTY merges streams); AF_UNIX **path-length validation** of every derived socket path at startup;
   `run`/`attach` controller sends one **initial `Resize`** to its terminal size after `Attached`;
