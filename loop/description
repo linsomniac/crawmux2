@@ -1,0 +1,37 @@
+I'd like to create a terminal muxer but with a twist: A client-server design with
+tight integration with claude code.  I'm imagining there will be three components:
+A coordination server, An operator client and A client.  Unlike most terminal muxes
+The typical use case of this would not be running and then opening many Windows panes
+and sessions. Instead this would be more about Coordinating many sessions Potentially
+from multiple hosts and environments like Linux and Windows and MacOS.
+
+Here is the basic idea:
+
+You would start a Client and give it a program to run (let's say it defaults to
+"claude").  This client instance would use libghostty-vt to run the program in a
+background "tmux"-like environment, and report in to the coordination server.  It would
+probably be desireable if it then drops you into a TUI viewer that is connected to
+that instance so you can immediately begin interacting with it.  There would also be
+viewers, we probably immediately need a TUI viewer, but eventually would like to have
+native viewers for Linux, Windows, and Mac.  These viewers could connect to specific
+instances, but also could show the information from the coordination server so the user
+could easily see a visualization of all instances, their names/descriptions, and their
+status, so the user could easily swap between instances, and quickly find instances that
+are needing their attention, including description information about what that session is.
+
+The coordination server would track a all the clients that are currently active,
+including information on: host, information on how to connect to that instance, a
+"name" and "description", and a status.  The status would largely mimic the states
+that claude code might be in, so you can see at a glance if an instance is: working,
+waiting for user input, done.
+
+The viewers would have some secure way to connect to the instances and use libghostty
+to display the session to the user.  It could also trigger an instance to start a
+new window in the same context so that the operator could interact with that session
+via another command-line.  I could imagine this being done over ssh connections
+(ideally taking advantage of SSHs connection multiplexing so that one SSH connection
+could interact with many instances on a single host), possibly using named sockets so
+existing user permissions and authentication could be used.
+
+The core idea is having a way of running many claude code processes and making it easy
+for an operator to control, interact, and remember what they are doing on those processes.

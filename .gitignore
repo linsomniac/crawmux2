@@ -1,0 +1,12 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# crawmux build/runtime scratch
+/.remember
+/loop/.remember
+
+# editor / OS
+.DS_Store
+*.swp
