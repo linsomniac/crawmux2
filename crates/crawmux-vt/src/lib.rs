@@ -12,10 +12,13 @@ pub mod backend;
 pub mod mode;
 pub mod mode_tracker;
 pub mod neutral;
+pub mod palette;
+pub mod vt100_backend;
 
 pub use backend::VtBackend;
 pub use mode::ModeFlags;
 pub use mode_tracker::ModeTracker;
+pub use vt100_backend::Vt100Backend;
 
 // The libghostty-vt backend (runtime default, feature-gated behind the Zig build).
 #[cfg(feature = "ghostty-vt")]
