@@ -205,6 +205,11 @@ mod tests {
         fn is_alive(&mut self) -> bool {
             matches!(self.child.try_wait(), Ok(None))
         }
+        /// Kill + reap immediately (stands in for the host process dying).
+        fn kill_and_reap(&mut self) {
+            let _ = killpg(Pid::from_raw(self.pgid as i32), Signal::SIGKILL);
+            let _ = self.child.wait();
+        }
     }
     impl Drop for Orphan {
         fn drop(&mut self) {
@@ -249,6 +254,47 @@ mod tests {
         reconcile_own_orphan(dir, id, host_id, Duration::from_millis(300))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dead_host_leaves_a_descriptor_with_a_dead_host_pid() {
+        // §18 DoD: when a host dies (crash / kill -9, no teardown runs), its descriptor
+        // must PERSIST with a now-dead host_pid, so the Reconciler can later detect +
+        // clean it up.
+        let dir = tempfile::tempdir().unwrap();
+        let id = InstanceId::generate();
+        let host_id = HostId::generate();
+        let current_boot = process::boot_id().unwrap();
+        let mut host = Orphan::spawn(); // a real process standing in for the host
+        let descriptor_path = dir.path().join(format!("{id}.json"));
+        let desc = Descriptor::new_host_phase(
+            host.pid,
+            host.start_time,
+            current_boot.clone(),
+            host_id,
+            id.clone(),
+            &["claude".to_string()],
+            "/tmp".into(),
+            false,
+        );
+        descriptor::write_new(&descriptor_path, &desc).unwrap();
+        assert!(
+            host_is_alive(&desc, &current_boot),
+            "the host is alive before it dies"
+        );
+
+        host.kill_and_reap(); // the host crashes — no teardown, so no unlink
+
+        assert!(
+            descriptor_path.exists(),
+            "a dead host's descriptor must persist (for the Reconciler)"
+        );
+        let read_back = descriptor::read(&descriptor_path).unwrap();
+        assert_eq!(read_back.host_pid, host.pid);
+        assert!(
+            !host_is_alive(&read_back, &current_boot),
+            "the recorded host_pid must be detectably dead"
+        );
     }
 
     #[tokio::test]

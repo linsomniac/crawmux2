@@ -210,6 +210,108 @@ mod tests {
         false
     }
 
+    /// Read a pid written into `path`, waiting for the file to appear + be non-empty.
+    async fn read_pid(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                if let Ok(pid) = s.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no pid written to {path:?}");
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        kill(Pid::from_raw(pid), None).is_ok()
+    }
+
+    /// Whether `pid` has terminated — gone entirely (reaped by init, the normal case)
+    /// OR a zombie (state `Z`). Reading the zombie state means the check does not
+    /// depend on WHO reaps the orphan: in a container where the test process is the
+    /// subreaper, the killed grandchild lingers as a zombie that `kill(pid,0)` still
+    /// reports as alive, so a plain ESRCH poll would false-fail.
+    fn pid_terminated(pid: i32) -> bool {
+        if !pid_alive(pid) {
+            return true; // gone (reaped)
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state char is the field after the last ')'.
+            if stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                == Some("Z")
+            {
+                return true; // a zombie — dead, just not yet reaped
+            }
+        }
+        false
+    }
+
+    async fn wait_until_terminated(pid: i32, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if pid_terminated(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn group_teardown_kills_a_grandchild_in_the_group() {
+        // §18 DoD: SIGTERM->grace->SIGKILL on the child's group must reach a GRANDCHILD
+        // in that group, not just the direct child. To genuinely exercise the SIGKILL
+        // ESCALATION (not just the initial SIGTERM), BOTH the direct child (sh) and the
+        // grandchild ignore TERM, so only the post-grace group SIGKILL can stop them.
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = FakeCoordinatorClient::new();
+        let pid_marker = dir.path().join("gc.pid");
+        let ready_marker = dir.path().join("gc.ready");
+        // sh ignores TERM and backgrounds a grandchild SUBSHELL that also ignores TERM
+        // and signals readiness AFTER installing its trap; sh records the subshell pid.
+        let script = format!(
+            "trap '' TERM; ( trap '' TERM; echo r > '{}'; sleep 300 ) & echo $! > '{}'; wait",
+            ready_marker.display(),
+            pid_marker.display()
+        );
+        let mut session = launch_sh(dir.path(), &script, &mut client).await;
+
+        assert!(
+            wait_for_file(&ready_marker, Duration::from_secs(5)).await,
+            "grandchild did not install its TERM trap"
+        );
+        let gc = read_pid(&pid_marker).await;
+        assert!(pid_alive(gc), "grandchild must be alive before teardown");
+        // The grandchild really is in the direct child's process group (so a group
+        // signal — not an accident — is what must reach it).
+        let gc_pgid = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(gc)))
+            .expect("getpgid(grandchild)")
+            .as_raw() as u32;
+        assert_eq!(
+            gc_pgid, session.child_pgid,
+            "grandchild must be in the child's process group"
+        );
+
+        // Both ignore SIGTERM, so terminate must wait the grace then SIGKILL the group.
+        let start = Instant::now();
+        terminate(&mut session, Duration::from_millis(300)).await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(250),
+            "must escalate to SIGKILL after the grace (both ignore SIGTERM)"
+        );
+        assert!(
+            wait_until_terminated(gc, Duration::from_secs(5)).await,
+            "the group SIGKILL must reach the grandchild too"
+        );
+        finalize(session);
+    }
+
     #[test]
     fn classify_exit_maps_status_to_reason() {
         assert_eq!(

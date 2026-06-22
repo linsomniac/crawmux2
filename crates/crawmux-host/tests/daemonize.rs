@@ -41,9 +41,15 @@ fn daemon_signals_ready_and_is_detached() {
     assert!(out.contains("READY"), "launcher should see READY: {out}");
     let kv = parse_kv(&out);
     // The daemon's pid/sid/pgid/ppid all round-tripped through the pipe payload.
-    for key in ["lpid", "lsid", "dpid", "dsid", "dpgid", "dppid"] {
+    for key in ["lpid", "lsid", "dpid", "dsid", "dpgid", "dppid", "dtty"] {
         assert!(kv.contains_key(key), "payload missing {key}: {out}");
     }
+    // §18 "terminal close kills only the viewer": the daemon has NO controlling
+    // terminal, so a SIGHUP from a closing terminal can never reach it.
+    assert_eq!(
+        kv["dtty"], 0,
+        "daemon must have no controlling terminal: {out}"
+    );
     let lsid = kv["lsid"];
     let dpid = kv["dpid"];
     let dsid = kv["dsid"];
@@ -90,4 +96,24 @@ fn launcher_times_out_on_a_hung_daemon() {
     // fires first → TIMEOUT (then the daemon self-exits, no leak).
     let out = run_harness("hang", Some("2"), Some(300));
     assert!(out.contains("TIMEOUT"), "{out}");
+}
+
+#[test]
+fn detached_daemon_spawns_the_child() {
+    // §18 DoD "detach before spawn": the child is spawned by the ALREADY-DETACHED
+    // daemon, so the daemon is in a new session AND the child's parent is the daemon.
+    let out = run_harness("spawn", None, None);
+    assert!(out.contains("READY"), "{out}");
+    let kv = parse_kv(&out);
+    for key in ["lsid", "dpid", "dsid", "cpid", "cppid"] {
+        assert!(kv.contains_key(key), "payload missing {key}: {out}");
+    }
+    // The daemon detached (new session) BEFORE spawning.
+    assert_ne!(kv["dsid"], kv["lsid"], "daemon must be detached: {out}");
+    // A child was spawned, and its parent is the detached daemon.
+    assert!(kv["cpid"] > 0, "a child must have been spawned: {out}");
+    assert_eq!(
+        kv["cppid"], kv["dpid"],
+        "the child's parent must be the detached daemon: {out}"
+    );
 }
