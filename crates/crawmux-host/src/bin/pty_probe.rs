@@ -32,18 +32,24 @@ fn main() {
         fails.push("not-foreground-group"); // we are the tty's foreground group
     }
     // No extra handle to the pty SLAVE may leak past 0/1/2 — that would hold the
-    // slave open and defeat the master-EOF teardown (§4.5). We flag a leaked *tty*
-    // fd specifically (an open fd >2 that is a tty); unrelated fds the test harness
-    // leaves open (e.g. cargo's non-CLOEXEC pipes) are not a spawn bug, since the
-    // production daemon keeps all host fds CLOEXEC.
-    let mut leaked_tty = false;
+    // slave open and defeat the master-EOF teardown (§4.5). Flag a leaked fd >2 only
+    // if it is a tty pointing at the **same device as fd 0** (i.e. a stray dup of
+    // our slave). Unrelated fds the test harness leaves open — cargo's pipes, or an
+    // inherited *different* controlling tty — are not a spawn bug (the production
+    // daemon keeps all host fds CLOEXEC); comparing the device avoids that false
+    // positive.
+    let slave_rdev = fstat_rdev(0);
+    let mut leaked_slave = false;
     for fd in 3..=64 {
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1 && unsafe { libc::isatty(fd) } == 1 {
-            leaked_tty = true;
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1
+            && unsafe { libc::isatty(fd) } == 1
+            && fstat_rdev(fd) == slave_rdev
+        {
+            leaked_slave = true;
         }
     }
-    if leaked_tty {
-        fails.push("leaked-tty-fd");
+    if leaked_slave {
+        fails.push("leaked-slave-fd");
     }
 
     let line = if fails.is_empty() {
@@ -54,6 +60,20 @@ fn main() {
     let mut out = std::io::stdout();
     let _ = out.write_all(line.as_bytes());
     let _ = out.flush();
+}
+
+/// The device id (`st_rdev`) backing `fd`, or 0 if `fstat` fails. For a tty fd this
+/// identifies the specific terminal device, so two fds with the same `st_rdev` are
+/// handles on the same pty.
+#[cfg(unix)]
+fn fstat_rdev(fd: i32) -> libc::dev_t {
+    // SAFETY: `fstat` into a zeroed `stat`; reads only `st_rdev` on success.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        st.st_rdev
+    } else {
+        0
+    }
 }
 
 #[cfg(not(unix))]

@@ -7,6 +7,10 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// §4.5 daemonization: setsid double-fork + readiness pipe (M2 line 55).
+#[cfg(unix)]
+pub mod daemonize;
+
 // The PTY spawn primitive (raw-nix, async-signal-safe pre-exec; M2 / ID9).
 #[cfg(unix)]
 pub mod pty;
