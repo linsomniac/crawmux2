@@ -144,6 +144,40 @@ pub enum ArgvRepr {
     Redacted { program_basename: String, argc: u32 },
 }
 
+/// The program **basename** of an `argv` (`argv[0]`'s final path component). The
+/// basename — never the full path, which can itself carry sensitive directory
+/// names — is what is persisted/sent (§9.1/§13). Returns `""` for an empty `argv`
+/// **or** a degenerate `argv[0]` with no final component (e.g. `/`, `.`, `foo/..`),
+/// so the full path is never leaked via the fallback.
+#[must_use]
+pub fn program_basename(argv: &[String]) -> String {
+    argv.first()
+        .and_then(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
+impl ArgvRepr {
+    /// Build the argv representation from the full `argv` (with `argv[0]` the
+    /// program) and the `persist-argv` setting (§9.1/§13). With `persist_argv =
+    /// false` (the default) only the program **basename** + argument **count**
+    /// survive — never the argument values (which may be secrets).
+    #[must_use]
+    pub fn build(argv: &[String], persist_argv: bool) -> Self {
+        if persist_argv {
+            Self::Full(argv.to_vec())
+        } else {
+            Self::Redacted {
+                program_basename: program_basename(argv),
+                argc: argv.len() as u32,
+            }
+        }
+    }
+}
+
 impl fmt::Debug for ArgvRepr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -164,6 +198,44 @@ impl fmt::Debug for ArgvRepr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn program_basename_extracts_the_final_component() {
+        assert_eq!(program_basename(&argv(&["claude"])), "claude");
+        assert_eq!(program_basename(&argv(&["/usr/bin/claude"])), "claude");
+        assert_eq!(program_basename(&argv(&["./claude", "--flag"])), "claude");
+        assert_eq!(program_basename(&argv(&["bin/claude/"])), "claude");
+    }
+
+    #[test]
+    fn program_basename_never_falls_back_to_a_full_path() {
+        // Degenerate argv[0] with no final component must NOT leak the path.
+        assert_eq!(program_basename(&argv(&["/"])), "");
+        assert_eq!(program_basename(&argv(&["."])), "");
+        assert_eq!(program_basename(&argv(&["/secret/path/.."])), "");
+        assert_eq!(program_basename(&argv(&["foo/.."])), "");
+        assert_eq!(program_basename(&[]), "");
+    }
+
+    #[test]
+    fn argv_repr_build_redacts_off_keeps_full_on() {
+        let a = argv(&["/usr/bin/claude", "--api-key", "SECRET"]);
+        match ArgvRepr::build(&a, false) {
+            ArgvRepr::Redacted {
+                program_basename: b,
+                argc,
+            } => {
+                assert_eq!(b, "claude");
+                assert_eq!(argc, 3);
+            }
+            ArgvRepr::Full(_) => panic!("off must redact"),
+        }
+        assert_eq!(ArgvRepr::build(&a, true), ArgvRepr::Full(a));
+    }
 
     #[test]
     fn host_id_roundtrips_and_displays() {

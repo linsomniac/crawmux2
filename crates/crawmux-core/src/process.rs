@@ -14,11 +14,14 @@
 use std::fmt;
 use std::io;
 
+use serde::{Deserialize, Serialize};
+
 /// A process start-time token (opaque; compare for equality only).
 ///
 /// Linux: the `starttime` field (clock ticks since boot) from
 /// `/proc/<pid>/stat`. macOS: the process start `timeval` as microseconds.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct StartTime(u64);
 
 impl fmt::Debug for StartTime {
@@ -31,7 +34,8 @@ impl fmt::Debug for StartTime {
 ///
 /// Linux: the contents of `/proc/sys/kernel/random/boot_id`. macOS: a string
 /// derived from the `kern.boottime` `timeval`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BootId(String);
 
 impl fmt::Debug for BootId {

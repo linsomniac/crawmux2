@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 pub mod config;
+pub mod descriptor;
 pub mod fsval;
 pub mod grid;
 pub mod hash;
