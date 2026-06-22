@@ -10,15 +10,15 @@ repository.workspace = true
 [dependencies]
 crawmux-core.workspace = true
 crawmux-vt.workspace = true
+# The host's async runtime — the PtyIo read/write loop wraps the PTY master in an
+# AsyncFd (M2 line 57). Built only in the final post-fork daemon (§4.5).
+tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-# async test executor for the CoordinatorClient seam (the host's full tokio
-# runtime is wired in at M2 daemonize-first; the seam itself is runtime-agnostic).
-tokio = { workspace = true }
 tempfile.workspace = true
 
 [lints]

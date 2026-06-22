@@ -26,3 +26,7 @@ pub mod daemonize;
 // The PTY spawn primitive (raw-nix, async-signal-safe pre-exec; M2 / ID9).
 #[cfg(unix)]
 pub mod pty;
+
+// The PtyIo read/write loop: master <-> VT engine + input (M2 line 57 / §4.2/§7.1).
+#[cfg(unix)]
+pub mod pty_io;
