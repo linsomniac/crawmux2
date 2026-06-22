@@ -7,6 +7,10 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// The §4.4 post-fork launch flow (Supervisor; M2 line 56).
+#[cfg(unix)]
+pub mod supervisor;
+
 // Child spawn configuration: program kind, env, size (M2 line 56 / §4.4).
 #[cfg(unix)]
 pub mod launch;

@@ -13,6 +13,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -103,7 +104,8 @@ fn child_satisfies_all_pty_invariants_from_inside() {
     // the controlling terminal with the child as the foreground group — all from
     // INSIDE the child (authoritative) — and prints PTY_OK / PTY_FAIL.
     let probe = OsString::from(env!("CARGO_BIN_EXE_pty_probe"));
-    let PtyChild { master, child } = spawn_pty_child(&probe, &[], 80, 24).expect("spawn probe");
+    let PtyChild { master, child } =
+        spawn_pty_child(&probe, &[], Path::new("/tmp"), 80, 24, &[], &[]).expect("spawn probe");
     let mut guard = Guard::new(child.id() as i32, child);
 
     // Read the whole result line (through the newline) so we never sample a partial
@@ -121,8 +123,16 @@ fn child_satisfies_all_pty_invariants_from_inside() {
 #[test]
 fn child_group_is_isolated_and_killpg_terminates_it() {
     let sleep = OsString::from("sleep");
-    let PtyChild { master: _m, child } =
-        spawn_pty_child(&sleep, &[OsString::from("30")], 80, 24).expect("spawn sleep");
+    let PtyChild { master: _m, child } = spawn_pty_child(
+        &sleep,
+        &[OsString::from("30")],
+        Path::new("/tmp"),
+        80,
+        24,
+        &[],
+        &[],
+    )
+    .expect("spawn sleep");
     let pid = child.id() as i32;
     let child_pid = Pid::from_raw(pid);
     let mut guard = Guard::new(pid, child);
@@ -152,18 +162,39 @@ fn child_group_is_isolated_and_killpg_terminates_it() {
 }
 
 #[test]
+fn child_runs_in_the_requested_cwd() {
+    // `pwd -P` prints the child's *physical* working directory — proving
+    // `current_dir` placed it there (independent of any inherited $PWD).
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    let pwd = OsString::from("pwd");
+    let PtyChild { master, child } =
+        spawn_pty_child(&pwd, &[OsString::from("-P")], &canonical, 80, 24, &[], &[])
+            .expect("spawn pwd");
+    let mut guard = Guard::new(child.id() as i32, child);
+    let out = read_until(&master, b"\n", Duration::from_secs(5));
+    guard.terminate_and_wait(Signal::SIGKILL);
+    let printed = String::from_utf8_lossy(&out);
+    assert_eq!(
+        printed.trim(),
+        canonical.to_string_lossy(),
+        "child should run in the requested cwd"
+    );
+}
+
+#[test]
 fn exec_failure_is_reported_as_err_not_a_silent_spawn() {
     // The raw spawn preserves Rust's CLOEXEC exec-error pipe (unlike portable-pty's
     // close_random_fds), so a missing program is an Err, never a "successful spawn
     // then instant exit".
     let bogus = OsString::from("/nonexistent/crawmux-no-such-program");
-    let err =
-        spawn_pty_child(&bogus, &[], 80, 24).expect_err("spawning a nonexistent program must fail");
+    let err = spawn_pty_child(&bogus, &[], Path::new("/tmp"), 80, 24, &[], &[])
+        .expect_err("spawning a nonexistent program must fail");
     let _ = err;
 }
 
 #[test]
 fn bare_name_not_on_path_is_resolved_to_err_before_fork() {
     let bogus = OsString::from("crawmux-definitely-not-on-path-xyz");
-    assert!(spawn_pty_child(&bogus, &[], 80, 24).is_err());
+    assert!(spawn_pty_child(&bogus, &[], Path::new("/tmp"), 80, 24, &[], &[]).is_err());
 }

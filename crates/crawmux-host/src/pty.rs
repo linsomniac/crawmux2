@@ -66,11 +66,22 @@ impl PtyChild {
 /// child's `execvp` does no PATH search), so a missing program is an `Err` here,
 /// and an `exec` failure after fork surfaces as an `Err` from the underlying spawn
 /// (Rust's CLOEXEC error pipe is preserved).
+///
+/// The child runs in `cwd` (its working directory, §4.4) — relative programs and
+/// PATH entries resolve against it, and `Command::current_dir` makes the child
+/// actually start there.
+///
+/// `env_set` adds/overrides environment variables and `env_unset` removes inherited
+/// ones (the §4.4-step-5 child environment); these are ordinary pre-fork `Command`
+/// builder calls — the post-fork `pre_exec` stays async-signal-safe and untouched.
 pub fn spawn_pty_child(
     program: &OsStr,
     args: &[OsString],
+    cwd: &Path,
     cols: u16,
     rows: u16,
+    env_set: &[(String, String)],
+    env_unset: &[String],
 ) -> io::Result<PtyChild> {
     let ws = Winsize {
         ws_row: rows,
@@ -87,12 +98,21 @@ pub fn spawn_pty_child(
     set_cloexec(&pty.master)?;
     set_cloexec(&pty.slave)?;
 
-    // Resolve to an ABSOLUTE path in the PARENT (pre-fork); the child's `execvp`
-    // then does no PATH search (the async-signal-unsafe part of `execvp`).
-    let resolved = resolve_program(program)?;
+    // Resolve to an ABSOLUTE path in the PARENT (pre-fork), against the child's cwd;
+    // the child's `execvp` then does no PATH search (the async-signal-unsafe part).
+    let resolved = resolve_program(program, cwd)?;
 
     let mut cmd = Command::new(&resolved);
     cmd.args(args);
+    cmd.current_dir(cwd); // the child runs in its working directory (§4.4)
+    cmd.env("PWD", cwd); // keep $PWD consistent with the actual cwd (overridable below)
+                         // Environment — pre-fork builder calls (std bakes the envp before `execvp`).
+    for name in env_unset {
+        cmd.env_remove(name);
+    }
+    for (k, v) in env_set {
+        cmd.env(k, v);
+    }
     // Wire the slave to the child's stdio; std `dup2`s these onto 0/1/2
     // (async-signal-safe) before running our pre_exec, so fd 0 is the slave when
     // TIOCSCTTY runs. The clones inherit CLOEXEC (F_DUPFD_CLOEXEC) from the
@@ -139,10 +159,12 @@ fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
 
 /// Resolve `program` to an **absolute** path the child can exec without a PATH
 /// search: an absolute path is used as-is; a relative path containing a separator
-/// (`./foo`, `a/b`) is joined to the parent cwd; a bare name is searched on `PATH`
-/// **in the parent**. Always returns an absolute path (or `Err`), so the child's
-/// `execvp` never PATH-searches (which is not async-signal-safe).
-fn resolve_program(program: &OsStr) -> io::Result<PathBuf> {
+/// (`./foo`, `a/b`) is joined to `cwd` (the **child's** working directory); a bare
+/// name is searched on `PATH`, anchoring relative/empty entries to `cwd`. Always
+/// returns an absolute path (or `Err`), so the child's `execvp` never PATH-searches
+/// (which is not async-signal-safe). Resolving against `cwd` (not the daemon's cwd)
+/// matches where the child will actually run.
+fn resolve_program(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     if program.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty program"));
     }
@@ -150,9 +172,9 @@ fn resolve_program(program: &OsStr) -> io::Result<PathBuf> {
     let candidate = if p.is_absolute() {
         p.to_path_buf()
     } else if p.components().count() > 1 {
-        std::env::current_dir()?.join(p)
+        cwd.join(p)
     } else {
-        search_path(program)?
+        search_path(program, cwd)?
     };
     if !candidate.is_absolute() {
         return Err(io::Error::new(
@@ -168,12 +190,11 @@ fn resolve_program(program: &OsStr) -> io::Result<PathBuf> {
 
 /// Search `PATH` for a bare program name, returning an **absolute** executable
 /// path. An empty `PATH` entry means the current directory (POSIX); a relative
-/// entry is anchored to the cwd — both so the result is always absolute.
-fn search_path(program: &OsStr) -> io::Result<PathBuf> {
+/// entry is anchored to `cwd` — both so the result is always absolute.
+fn search_path(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let cwd = std::env::current_dir().ok();
     for dir in std::env::split_paths(&path) {
-        let Some(base) = path_entry_base(&dir, cwd.as_deref()) else {
+        let Some(base) = path_entry_base(&dir, Some(cwd)) else {
             continue;
         };
         let candidate = base.join(program);
@@ -215,7 +236,7 @@ mod tests {
 
     #[test]
     fn absolute_path_is_returned_unchanged() {
-        let r = resolve_program(OsStr::new("/usr/bin/env")).unwrap();
+        let r = resolve_program(OsStr::new("/usr/bin/env"), Path::new("/tmp")).unwrap();
         assert_eq!(r, PathBuf::from("/usr/bin/env"));
         assert!(r.is_absolute());
     }
@@ -223,26 +244,30 @@ mod tests {
     #[test]
     fn bare_name_resolves_to_an_absolute_path() {
         // `sh` is on PATH in any sane test environment.
-        let r = resolve_program(OsStr::new("sh")).unwrap();
+        let r = resolve_program(OsStr::new("sh"), Path::new("/tmp")).unwrap();
         assert!(r.is_absolute(), "bare name must resolve to absolute: {r:?}");
         assert!(r.ends_with("sh"));
     }
 
     #[test]
     fn relative_path_with_separator_is_anchored_to_cwd_and_absolute() {
-        let r = resolve_program(OsStr::new("./some-prog")).unwrap();
+        let r = resolve_program(OsStr::new("./some-prog"), Path::new("/tmp")).unwrap();
         assert!(r.is_absolute(), "{r:?}");
         assert!(r.ends_with("some-prog"));
     }
 
     #[test]
     fn empty_program_is_err() {
-        assert!(resolve_program(OsStr::new("")).is_err());
+        assert!(resolve_program(OsStr::new(""), Path::new("/tmp")).is_err());
     }
 
     #[test]
     fn unresolvable_bare_name_is_err() {
-        assert!(resolve_program(OsStr::new("crawmux-no-such-prog-xyz-987")).is_err());
+        assert!(resolve_program(
+            OsStr::new("crawmux-no-such-prog-xyz-987"),
+            Path::new("/tmp")
+        )
+        .is_err());
     }
 
     #[test]

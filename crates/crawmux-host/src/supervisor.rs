@@ -1,0 +1,470 @@
+//! The §4.4 post-fork **launch flow** — the Supervisor's ordering that ties the M2
+//! building blocks together (run in the final daemon, after [`crate::daemonize`]):
+//!
+//! reserve id (the [`CoordinatorClient`] seam) → bind the instance socket (+ a
+//! Claude-only status socket) → write the descriptor (host phase) → spawn the child
+//! on a PTY with the §4.4 environment → fill the descriptor (child phase) → register
+//! with the Coordinator. On success the caller signals `READY`; a failure after the
+//! spawn tears the child down (a fuller grace/exit-reason teardown is M2 line 58).
+
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crawmux_core::config::Size;
+use crawmux_core::descriptor::{self, Descriptor};
+use crawmux_core::hook::StatusToken;
+use crawmux_core::ids::InstanceId;
+use crawmux_core::process::{boot_id, self_start_time, start_time};
+use crawmux_core::wire::{program_basename, AttachEndpoint, HostId};
+
+use crate::coordinator::{reserve_instance_id, CoordinatorClient, CoordinatorError, Registration};
+use crate::launch::{child_env, ProgramKind, StatusEnv};
+use crate::pty::{spawn_pty_child, PtyChild};
+use crate::socket::safe_bind;
+
+/// Everything the launch flow needs (validated/resolved upstream).
+///
+/// `Debug` **redacts the program path + argument values** (operator argv may carry
+/// secrets, §13) — it shows only the program basename + argument count.
+#[derive(Clone)]
+pub struct LaunchSpec {
+    /// The validated runtime root (`$RT`).
+    pub runtime_dir: PathBuf,
+    /// Persisted host identity + label.
+    pub host_id: HostId,
+    pub host_label: String,
+    /// The program to spawn and its args (`argv[1..]`).
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    /// The child's working directory.
+    pub cwd: String,
+    /// Operator-facing name + description.
+    pub name: String,
+    pub description: String,
+    /// The resolved PTY size.
+    pub size: Size,
+    /// Whether to persist the full argv (§9.1/§13; default off).
+    pub persist_argv: bool,
+    /// The recognized Claude program name (default `"claude"`).
+    pub claude_program: String,
+    /// Bounded id-reservation resamples (§4.4 step 3).
+    pub reserve_max_attempts: u32,
+}
+
+impl fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("runtime_dir", &self.runtime_dir)
+            .field("host_id", &self.host_id)
+            .field("host_label", &self.host_label)
+            // Redact the program path + argument values (§13) — basename + argc only.
+            .field(
+                "program",
+                &program_basename(&[self.program.to_string_lossy().into_owned()]),
+            )
+            .field("argc", &self.args.len())
+            .field("cwd", &self.cwd)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("size", &self.size)
+            .field("persist_argv", &self.persist_argv)
+            .field("claude_program", &self.claude_program)
+            .field("reserve_max_attempts", &self.reserve_max_attempts)
+            .finish()
+    }
+}
+
+/// The handles of a successfully-launched session.
+#[derive(Debug)]
+pub struct RunningSession {
+    pub instance_id: InstanceId,
+    /// The PTY master (the host's I/O end).
+    pub master: OwnedFd,
+    /// The child handle (the Supervisor owns `wait()`).
+    pub child: Child,
+    /// The bound instance (viewer-attach) socket.
+    pub instance_listener: UnixListener,
+    /// The bound status socket (Claude only).
+    pub status_listener: Option<UnixListener>,
+    /// The descriptor file path.
+    pub descriptor_path: PathBuf,
+    /// The instance socket path (the viewer attach endpoint).
+    pub attach_path: PathBuf,
+}
+
+/// Why a launch failed.
+#[derive(Debug)]
+pub enum LaunchError {
+    /// The Coordinator would not reserve an id.
+    Reserve(CoordinatorError),
+    /// The Coordinator rejected the registration (the child was spawned then torn
+    /// down).
+    Register(CoordinatorError),
+    /// A filesystem / spawn / OS error.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reserve(e) => write!(f, "id reservation failed: {e}"),
+            Self::Register(e) => write!(f, "registration failed: {e}"),
+            Self::Io(e) => write!(f, "launch i/o error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reserve(e) | Self::Register(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<std::io::Error> for LaunchError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// The full argv (`argv[0]` = program, then args) — for ProgramKind detection and
+/// the descriptor.
+fn build_argv(program: &OsString, args: &[OsString]) -> Vec<String> {
+    let mut v = Vec::with_capacity(1 + args.len());
+    v.push(program.to_string_lossy().into_owned());
+    v.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
+    v
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Run the §4.4 post-fork launch ordering, returning the running session's handles.
+///
+/// **All-or-nothing:** if any step after a socket/descriptor/child is created fails,
+/// a [`LaunchCleanup`] drop-guard tears it back down — the just-spawned child is
+/// killed and reaped (never orphaned) and the descriptor/socket files are unlinked —
+/// before the error is returned. (A fuller grace/exit-reason teardown is M2 line 58.)
+pub async fn launch<C: CoordinatorClient>(
+    spec: &LaunchSpec,
+    client: &mut C,
+) -> Result<RunningSession, LaunchError> {
+    // Step 3: reserve the final id (resampling on collision). Nothing is created yet,
+    // so a reserve failure needs no cleanup (the reservation is connection-bound and
+    // released when the host disconnects, §5.2).
+    let instance_id = reserve_instance_id(
+        client,
+        spec.host_id,
+        InstanceId::generate,
+        spec.reserve_max_attempts,
+    )
+    .await
+    .map_err(LaunchError::Reserve)?;
+
+    let instance_path = spec.runtime_dir.join(format!("{instance_id}.sock"));
+    let status_path = spec.runtime_dir.join(format!("{instance_id}.status.sock"));
+    let descriptor_path = spec.runtime_dir.join(format!("{instance_id}.json"));
+
+    let full_argv = build_argv(&spec.program, &spec.args);
+    let kind = ProgramKind::detect(&full_argv, &spec.claude_program);
+
+    // Everything created from here is unwound by `cleanup` on any early return.
+    let mut cleanup = LaunchCleanup::new();
+
+    // Step 4: bind the instance socket, and the status socket for a recognized Claude.
+    let instance_listener = safe_bind(&instance_path)?;
+    cleanup.track_path(instance_path.clone());
+    let (status_listener, status_env) = if kind == ProgramKind::Claude {
+        let listener = safe_bind(&status_path)?;
+        cleanup.track_path(status_path.clone());
+        let env = StatusEnv {
+            sock_path: status_path.to_string_lossy().into_owned(),
+            instance_id: instance_id.clone(),
+            token: StatusToken::generate(),
+        };
+        (Some(listener), Some(env))
+    } else {
+        (None, None)
+    };
+
+    // Step 4 (cont.): descriptor host phase (before the spawn, for crash recovery).
+    let host_pid = std::process::id();
+    let mut desc = Descriptor::new_host_phase(
+        host_pid,
+        self_start_time()?,
+        boot_id()?,
+        spec.host_id,
+        instance_id.clone(),
+        &full_argv,
+        spec.cwd.clone(),
+        spec.persist_argv,
+    );
+    descriptor::write_new(&descriptor_path, &desc)?;
+    cleanup.track_path(descriptor_path.clone());
+
+    // Step 5: spawn the child on the PTY with the §4.4 environment. From the moment
+    // the child exists it is tracked for teardown — the child `setsid`'d, so its pgid
+    // equals its pid, which is enough to `killpg` it even if `getpgid` later fails.
+    let env = child_env(kind, status_env.as_ref());
+    let PtyChild { master, child } = spawn_pty_child(
+        &spec.program,
+        &spec.args,
+        Path::new(&spec.cwd),
+        spec.size.cols,
+        spec.size.rows,
+        &env.set,
+        &env.unset,
+    )?;
+    let child_pid = child.id();
+    cleanup.track_child(child, child_pid as i32);
+
+    // Step 5 (cont.): descriptor child phase (atomic update).
+    let child_pgid = child_process_group(child_pid)?;
+    desc.set_child(child_pid, child_pgid, start_time(child_pid)?);
+    descriptor::update(&descriptor_path, &desc)?;
+
+    // Step 6: register (promote the reservation to a live record).
+    let registration = Registration {
+        host_id: spec.host_id,
+        host_label: spec.host_label.clone(),
+        instance_id: instance_id.clone(),
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        host_pid,
+        program: program_basename(&full_argv),
+        argv_repr: desc.argv_repr.clone(),
+        cwd: spec.cwd.clone(),
+        started_at: now_ms(),
+        attach_endpoint: AttachEndpoint::LocalSocket(instance_path.to_string_lossy().into_owned()),
+    };
+    client
+        .register(registration)
+        .await
+        .map_err(LaunchError::Register)?;
+
+    // Success: disarm the cleanup and reclaim the child.
+    let child = cleanup.commit().expect("child was tracked before register");
+    Ok(RunningSession {
+        instance_id,
+        master,
+        child,
+        instance_listener,
+        status_listener,
+        descriptor_path,
+        attach_path: instance_path,
+    })
+}
+
+/// The child's process group (`getpgid`; == its pid since it `setsid`'d).
+fn child_process_group(child_pid: u32) -> Result<u32, LaunchError> {
+    use nix::unistd::{getpgid, Pid};
+    getpgid(Some(Pid::from_raw(child_pid as i32)))
+        .map(|p| p.as_raw() as u32)
+        .map_err(|e| LaunchError::Io(std::io::Error::from_raw_os_error(e as i32)))
+}
+
+/// Unwinds a partially-completed launch on any failure: kills + reaps the spawned
+/// child (so it is never orphaned) and unlinks the created descriptor/socket files.
+/// [`commit`](Self::commit) disarms it on success.
+struct LaunchCleanup {
+    paths: Vec<PathBuf>,
+    /// `(child, pgid)` — the child setsid'd so `pgid == child.id()`.
+    child: Option<(Child, i32)>,
+    armed: bool,
+}
+
+impl LaunchCleanup {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            child: None,
+            armed: true,
+        }
+    }
+
+    fn track_path(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn track_child(&mut self, child: Child, pgid: i32) {
+        self.child = Some((child, pgid));
+    }
+
+    /// Disarm (success) and hand back the child.
+    fn commit(mut self) -> Option<Child> {
+        self.armed = false;
+        self.child.take().map(|(child, _)| child)
+    }
+}
+
+impl Drop for LaunchCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some((mut child, pgid)) = self.child.take() {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            let _ = child.wait();
+        }
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::FakeCoordinatorClient;
+
+    fn spec(runtime_dir: &Path, program: &str, args: &[&str]) -> LaunchSpec {
+        LaunchSpec {
+            runtime_dir: runtime_dir.to_path_buf(),
+            host_id: HostId::generate(),
+            host_label: "laptop".into(),
+            program: program.into(),
+            args: args.iter().map(OsString::from).collect(),
+            cwd: "/tmp".into(),
+            name: "session".into(),
+            description: String::new(),
+            size: Size { cols: 80, rows: 24 },
+            persist_argv: false,
+            claude_program: "claude".into(),
+            reserve_max_attempts: 16,
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_program_launch_writes_descriptor_binds_socket_no_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = FakeCoordinatorClient::new();
+        // `sleep 60` is a generic program — no status socket, no status env.
+        let mut session = launch(&spec(dir.path(), "sleep", &["60"]), &mut client)
+            .await
+            .expect("launch");
+
+        // Registered with the (fake) Coordinator.
+        assert_eq!(client.registered(), &[session.instance_id.clone()]);
+
+        // Descriptor exists with host AND child fields.
+        let desc = descriptor::read(&session.descriptor_path).unwrap();
+        assert_eq!(desc.instance_id, session.instance_id);
+        assert_eq!(desc.program, "sleep");
+        assert_eq!(desc.child_pid, Some(session.child.id()));
+        assert!(desc.child_pgid.is_some());
+
+        // The instance socket exists (0600); NO status socket (generic program).
+        assert!(session.attach_path.exists());
+        assert!(session.status_listener.is_none());
+        assert!(!dir
+            .path()
+            .join(format!("{}.status.sock", session.instance_id))
+            .exists());
+
+        // Clean up the spawned child.
+        teardown_session(&mut session);
+    }
+
+    #[tokio::test]
+    async fn each_launch_reserves_a_distinct_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = FakeCoordinatorClient::new();
+        let mut a = launch(&spec(dir.path(), "sleep", &["60"]), &mut client)
+            .await
+            .unwrap();
+        let mut b = launch(&spec(dir.path(), "sleep", &["60"]), &mut client)
+            .await
+            .unwrap();
+        assert_ne!(a.instance_id, b.instance_id, "ids must be distinct");
+        teardown_session(&mut a);
+        teardown_session(&mut b);
+    }
+
+    /// A client that accepts reservations but rejects registration — to exercise the
+    /// post-spawn cleanup path.
+    struct RejectRegister;
+    impl CoordinatorClient for RejectRegister {
+        async fn reserve_id(
+            &mut self,
+            _host_id: HostId,
+            _instance_id: InstanceId,
+        ) -> Result<crate::coordinator::ReserveOutcome, CoordinatorError> {
+            Ok(crate::coordinator::ReserveOutcome::Accepted)
+        }
+        async fn register(&mut self, _r: Registration) -> Result<(), CoordinatorError> {
+            Err(CoordinatorError::Rejected("nope".into()))
+        }
+        async fn heartbeat(
+            &mut self,
+            _instance_id: InstanceId,
+            _ts: u64,
+        ) -> Result<(), CoordinatorError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_register_failure_tears_down_the_child_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = RejectRegister;
+        let err = launch(&spec(dir.path(), "sleep", &["60"]), &mut client)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LaunchError::Register(_)), "{err}");
+        // The descriptor + instance socket were unlinked, and the just-spawned child
+        // was killed + reaped (the cleanup guard ran fully) — so the runtime dir is
+        // empty.
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "a failed launch must leave no artifacts: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn launch_spec_debug_redacts_argv_values() {
+        let s = spec(
+            Path::new("/tmp"),
+            "/usr/bin/claude",
+            &["--api-key", "SECRETVALUE"],
+        );
+        let dbg = format!("{s:?}");
+        assert!(
+            !dbg.contains("SECRETVALUE"),
+            "argv values must not leak: {dbg}"
+        );
+        assert!(
+            !dbg.contains("--api-key"),
+            "argv values must not leak: {dbg}"
+        );
+        assert!(dbg.contains("claude"), "program basename shown: {dbg}");
+        assert!(dbg.contains("argc: 2"), "arg count shown: {dbg}");
+    }
+
+    fn teardown_session(session: &mut RunningSession) {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::unistd::Pid;
+        let pid = session.child.id() as i32;
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        let _ = session.child.wait();
+    }
+}

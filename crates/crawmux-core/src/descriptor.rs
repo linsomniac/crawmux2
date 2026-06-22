@@ -122,12 +122,13 @@ fn write_temp(tmp: &Path, descriptor: &Descriptor) -> io::Result<()> {
 pub fn write_new(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
     let tmp = temp_sibling(path);
     let _ = std::fs::remove_file(&tmp); // clear any stale temp from a prior crash
-    write_temp(&tmp, descriptor)?;
-    // hard_link fails `AlreadyExists` if `path` exists (collision) and never
-    // follows a symlink at `path`; on success `path` is the complete descriptor.
-    let published = std::fs::hard_link(&tmp, path);
+                                        // hard_link fails `AlreadyExists` if `path` exists (collision) and never
+                                        // follows a symlink at `path`; on success `path` is the complete descriptor.
+    let result = write_temp(&tmp, descriptor).and_then(|()| std::fs::hard_link(&tmp, path));
+    // Always remove the temp — hard_link leaves it (it created a *link* at `path`),
+    // and a write_temp/hard_link failure must not litter a scratch descriptor.
     let _ = std::fs::remove_file(&tmp);
-    published
+    result
 }
 
 /// Atomically replace the descriptor at `path` (e.g. to fill the child fields
@@ -136,8 +137,11 @@ pub fn write_new(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
 pub fn update(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
     let tmp = temp_sibling(path);
     let _ = std::fs::remove_file(&tmp);
-    write_temp(&tmp, descriptor)?;
-    std::fs::rename(&tmp, path)
+    let result = write_temp(&tmp, descriptor).and_then(|()| std::fs::rename(&tmp, path));
+    // A successful rename consumed the temp (no-op here); a write_temp/rename failure
+    // leaves it behind, so clean it up.
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// Read and parse a descriptor (`O_NOFOLLOW`).
