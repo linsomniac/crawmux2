@@ -20,6 +20,8 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Construct the opaque process-identity tokens (StartTime/BootId) in reconcile tests.
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -15,6 +15,10 @@ pub mod supervisor;
 #[cfg(unix)]
 pub mod teardown;
 
+// Startup reconciliation of the host's own prior orphan (M2 line 59 / §4.2).
+#[cfg(unix)]
+pub mod reconcile;
+
 // Child spawn configuration: program kind, env, size (M2 line 56 / §4.4).
 #[cfg(unix)]
 pub mod launch;

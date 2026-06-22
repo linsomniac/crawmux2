@@ -288,6 +288,7 @@ dependencies = [
  "crawmux-vt",
  "libc",
  "nix",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

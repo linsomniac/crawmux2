@@ -55,6 +55,14 @@ pub fn start_time(pid: u32) -> io::Result<StartTime> {
     imp::start_time(pid)
 }
 
+/// The (real) owner uid of process `pid`. Used to confirm a recorded orphan pid is
+/// still owned by us before signaling it (§13), so a recycled pid now belonging to
+/// another user is never touched. `Err` if the process is gone or its uid can't be
+/// read.
+pub fn pid_uid(pid: u32) -> io::Result<u32> {
+    imp::pid_uid(pid)
+}
+
 /// The opaque per-boot token for the running system.
 pub fn boot_id() -> io::Result<BootId> {
     imp::boot_id()
@@ -91,6 +99,12 @@ mod imp {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "empty boot_id"));
         }
         Ok(BootId(trimmed.to_owned()))
+    }
+
+    pub fn pid_uid(pid: u32) -> io::Result<u32> {
+        // The `/proc/<pid>` directory is owned by the process's real uid.
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}")).map(|m| m.uid())
     }
 
     #[cfg(test)]
@@ -209,6 +223,34 @@ mod imp {
         }
         Ok(BootId(format!("{}.{}", tv.tv_sec, tv.tv_usec)))
     }
+
+    pub fn pid_uid(pid: u32) -> io::Result<u32> {
+        // proc_pidinfo(PROC_PIDTBSDINFO) -> proc_bsdinfo.pbi_uid (same call as
+        // `start_time`; see its SAFETY note).
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        #[allow(unsafe_code)]
+        let (n, info) = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let n = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            );
+            (n, info)
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short proc_bsdinfo from proc_pidinfo",
+            ));
+        }
+        Ok(info.pbi_uid)
+    }
 }
 
 // Fallback for other Unixes / unknown targets: a per-boot/start token cannot be
@@ -234,6 +276,10 @@ mod imp {
         let _ = BootId;
         unsupported()
     }
+
+    pub fn pid_uid(_pid: u32) -> io::Result<u32> {
+        unsupported()
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
@@ -247,6 +293,17 @@ mod linux_integration_tests {
         assert_eq!(a, b, "start time of a live process must not change");
         let by_pid = start_time(std::process::id()).expect("start_time(self pid)");
         assert_eq!(a, by_pid);
+    }
+
+    #[test]
+    fn pid_uid_reads_self_and_errs_on_a_missing_pid() {
+        // Our own uid is readable (exact-value equality to geteuid is covered by the
+        // host reconcile tests); a nonexistent pid has no uid.
+        assert!(
+            pid_uid(std::process::id()).is_ok(),
+            "our own uid must be readable"
+        );
+        assert!(pid_uid(u32::MAX).is_err(), "a nonexistent pid has no uid");
     }
 
     #[test]

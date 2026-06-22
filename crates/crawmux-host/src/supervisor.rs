@@ -27,7 +27,11 @@ use crawmux_core::wire::{program_basename, AttachEndpoint, HostId};
 use crate::coordinator::{reserve_instance_id, CoordinatorClient, CoordinatorError, Registration};
 use crate::launch::{child_env, ProgramKind, StatusEnv};
 use crate::pty::{spawn_pty_child, PtyChild};
+use crate::reconcile::{reconcile_own_orphan, ReconcileOutcome};
 use crate::socket::safe_bind;
+
+/// Grace before the startup-reconcile force-kills an orphaned child group (§14).
+const RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Everything the launch flow needs (validated/resolved upstream).
 ///
@@ -185,6 +189,27 @@ pub async fn launch<C: CoordinatorClient>(
 
     let full_argv = build_argv(&spec.program, &spec.args);
     let kind = ProgramKind::detect(&full_argv, &spec.claude_program);
+
+    // Reconcile our own prior orphan at this id (a prior crashed host of ours): reap
+    // the orphaned child + unlink stale files so the bind/write below can proceed. A
+    // descriptor whose host is still alive — or a foreign one — is left intact, and we
+    // refuse to bind/launch over it (§4.2). Cross-instance cleanup is the Coordinator's.
+    match reconcile_own_orphan(
+        &spec.runtime_dir,
+        &instance_id,
+        spec.host_id,
+        RECONCILE_GRACE,
+    )
+    .await?
+    {
+        ReconcileOutcome::Clean | ReconcileOutcome::Reconciled => {}
+        ReconcileOutcome::HostAlive | ReconcileOutcome::Foreign => {
+            return Err(LaunchError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "reserved instance id already holds a live or foreign descriptor",
+            )));
+        }
+    }
 
     // Everything created from here is unwound by `cleanup` on any early return.
     let mut cleanup = LaunchCleanup::new();
