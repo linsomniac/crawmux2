@@ -11,7 +11,6 @@
 #![cfg(unix)]
 
 use std::io;
-use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -48,76 +47,10 @@ pub fn safe_bind(path: &Path) -> io::Result<UnixListener> {
     published.map(|()| listener)
 }
 
-/// The peer's effective uid on a **connected** AF_UNIX socket — `SO_PEERCRED` on
-/// Linux, `getpeereid` (`LOCAL_PEERCRED`) on the BSDs/macOS.
-///
-/// Call only on an accepted connection / connected stream, never a listener (a
-/// listener has no peer; the credential would be meaningless).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn peer_uid<F: AsFd>(conn: &F) -> io::Result<u32> {
-    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-    getsockopt(conn, PeerCredentials)
-        .map(|cred| cred.uid())
-        .map_err(|e| io::Error::from_raw_os_error(e as i32))
-}
-
-/// The peer's effective uid on a connected AF_UNIX socket — `getpeereid`
-/// (`LOCAL_PEERCRED`) on the BSDs/macOS.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-pub fn peer_uid<F: AsFd>(conn: &F) -> io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: a valid connected socket fd; out-params are initialized.
-    if unsafe { libc::getpeereid(conn.as_fd().as_raw_fd(), &mut uid, &mut gid) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(uid)
-}
-
-// Any other Unix needs an explicit peer-credential implementation (SO_PEERCRED /
-// LOCAL_PEERCRED / getpeereid) — fail the build loudly rather than silently miss
-// the §13 SEC-2 gate.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!(
-    "crawmux-host::socket::peer_uid: no peer-credential implementation for this target; \
-     add an SO_PEERCRED/LOCAL_PEERCRED/getpeereid path (§13 SEC-2)"
-);
-
-/// Reject a connection whose peer is **not the same OS user** (§13 SEC-2). Call this
-/// at `accept()` before allocating any framing/protocol state — a different-uid peer
-/// (a different local user) is refused, fail-closed.
-pub fn reject_foreign_peer<F: AsFd>(conn: &F) -> io::Result<()> {
-    let peer = peer_uid(conn)?;
-    // SAFETY: `geteuid` is always-succeeds and argument-free.
-    let me = unsafe { libc::geteuid() };
-    if peer != me {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("peer uid {peer} is not the owner ({me})"),
-        ));
-    }
-    Ok(())
-}
+// The §13 SEC-2 peer-credential gate (peer_uid + reject_foreign_peer) now lives in the
+// shared wire layer (`crawmux-proto::handshake`) so the Coordinator/viewer accept loops
+// use the same implementation; re-exported here for the host's own sockets.
+pub use crawmux_proto::handshake::{peer_uid, reject_foreign_peer};
 
 fn temp_sibling(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();

@@ -2,9 +2,13 @@
 //! handshake, `LengthDelimitedCodec` framing with a per-channel `max_frame_length`,
 //! and body-codec selection (postcard / json-debug). It adds only the framing and
 //! handshake; the message *bodies* are defined in `crawmux-core::wire`.
-#![forbid(unsafe_code)]
+//!
+//! `deny(unsafe_code)` (not `forbid`) so the §13 peer-credential check can use a
+//! single scoped `unsafe` for the BSD/macOS `getpeereid` (Linux + the rest are safe).
+#![deny(unsafe_code)]
 
 pub mod codec;
+pub mod handshake;
 pub mod hello;
 pub mod status;
 

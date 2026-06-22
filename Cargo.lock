@@ -285,6 +285,7 @@ name = "crawmux-host"
 version = "0.0.0"
 dependencies = [
  "crawmux-core",
+ "crawmux-proto",
  "crawmux-vt",
  "libc",
  "nix",
@@ -298,9 +299,12 @@ name = "crawmux-proto"
 version = "0.0.0"
 dependencies = [
  "crawmux-core",
+ "libc",
+ "nix",
  "postcard",
  "serde",
  "serde_json",
+ "tokio",
  "tokio-util",
 ]
 

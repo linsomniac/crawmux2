@@ -10,6 +10,9 @@ repository.workspace = true
 [dependencies]
 crawmux-core.workspace = true
 crawmux-vt.workspace = true
+# The shared wire layer — re-exports the §13 peer-credential gate (M3 line 66); the
+# real CoordinatorClient/ViewerHub/StatusEngine that frame over it land at M4/M5/M6.
+crawmux-proto.workspace = true
 # The host's async runtime — the PtyIo read/write loop wraps the PTY master in an
 # AsyncFd (M2 line 57). Built only in the final post-fork daemon (§4.5).
 tokio = { workspace = true }

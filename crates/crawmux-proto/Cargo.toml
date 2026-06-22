@@ -15,6 +15,13 @@ postcard.workspace = true
 serde_json.workspace = true
 # u32-BE length-delimited framing for the connection-oriented channels (§9).
 tokio-util.workspace = true
+# The Hello-deadline read (timeout + async I/O) at accept(), before framing (§9).
+tokio.workspace = true
+
+# Peer-credential check at accept() (§13 SEC-2) — the shared same-uid trust gate.
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 
