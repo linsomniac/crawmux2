@@ -7,6 +7,10 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// Child spawn configuration: program kind, env, size (M2 line 56 / §4.4).
+#[cfg(unix)]
+pub mod launch;
+
 // Safe AF_UNIX socket binding + peer-cred (M2 line 56 / §13).
 #[cfg(unix)]
 pub mod socket;
