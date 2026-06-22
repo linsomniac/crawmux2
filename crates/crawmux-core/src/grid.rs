@@ -113,6 +113,39 @@ pub struct Cell {
     pub width: CellWidth,
 }
 
+/// Truncate a cell's grapheme-cluster `glyph` to at most `max_bytes` bytes on a
+/// UTF-8 char boundary (never splitting a scalar), returning the (possibly
+/// shortened) glyph unchanged when it already fits.
+///
+/// A program can emit a pathological grapheme cluster (a long combining/ZWJ
+/// sequence) whose UTF-8 encoding exceeds `max_glyph_bytes`. Left uncapped a
+/// single such cell would let a [`ScreenSnapshot`](crate::screen::ScreenSnapshot)
+/// blow past the per-frame budget and break the "a full `ScreenSnapshot` always
+/// fits `VIEWER_HOST`" guarantee (§7.3/§7.4): the budget
+/// ([`Config::derived_max_frame_bytes`](crate::config::Config::derived_max_frame_bytes))
+/// assumes every cell glyph is `<= max_glyph_bytes`. Each VT backend therefore
+/// applies this cap at the point a cell glyph enters a snapshot, using the same
+/// `max_glyph_bytes` the budget is derived from, so the bound holds analytically.
+///
+/// This is purely a length bound (mirrors
+/// [`cap_title`](crate::screen::cap_title)); it may truncate within a grapheme
+/// cluster (only at a scalar boundary) — acceptable for a pathological glyph that
+/// no realistic font would render as one cluster anyway.
+#[must_use]
+pub fn cap_glyph(mut glyph: String, max_bytes: usize) -> String {
+    if glyph.len() > max_bytes {
+        // Floor to the largest char boundary <= max_bytes so we never split a
+        // multi-byte scalar (which would yield invalid UTF-8 / a panic on a
+        // non-boundary `truncate`).
+        let mut end = max_bytes;
+        while end > 0 && !glyph.is_char_boundary(end) {
+            end -= 1;
+        }
+        glyph.truncate(end);
+    }
+    glyph
+}
+
 impl Cell {
     /// A blank single-width cell with default colors and no attributes — the
     /// neutral "empty space" cell.
@@ -241,6 +274,46 @@ mod tests {
         assert_eq!(Cell::default(), Cell::blank());
         assert!(Cell::blank().glyph.is_empty());
         assert_eq!(Cell::continuation().width, CellWidth::Continuation);
+    }
+
+    #[test]
+    fn cap_glyph_passes_through_within_cap() {
+        // An empty glyph and a glyph already within the cap are unchanged.
+        assert_eq!(cap_glyph(String::new(), 64), "");
+        assert_eq!(cap_glyph("a".into(), 64), "a");
+        // A glyph exactly at the cap is unchanged.
+        let exact = "a".repeat(64);
+        assert_eq!(cap_glyph(exact.clone(), 64), exact);
+        // A multi-scalar grapheme that fits passes through whole (e.g. 'e' + acute).
+        assert_eq!(cap_glyph("e\u{0301}".into(), 64), "e\u{0301}");
+    }
+
+    #[test]
+    fn cap_glyph_truncates_on_char_boundary() {
+        // An over-long ASCII glyph is truncated to exactly max_bytes.
+        let long = "x".repeat(200);
+        let capped = cap_glyph(long, 64);
+        assert_eq!(capped.len(), 64);
+
+        // A multi-byte scalar straddling the cap is never split: '€' is 3 bytes,
+        // so with a cap not divisible by 3 the result floors to a char boundary,
+        // stays valid UTF-8, and has length <= max_bytes.
+        let euros = "€".repeat(64); // 192 bytes
+        let capped = cap_glyph(euros, 64);
+        assert!(capped.len() <= 64);
+        assert_eq!(capped.len() % 3, 0, "no split '€' (whole-scalar invariant)");
+        assert!(capped.chars().all(|c| c == '€'));
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
+
+        // A pathological long combining sequence (ZWJ-style) is bounded by bytes.
+        // 'a' + many combining acute accents (each 2 bytes) far exceeding the cap.
+        let pathological: String = std::iter::once('a')
+            .chain(std::iter::repeat_n('\u{0301}', 100))
+            .collect();
+        assert!(pathological.len() > 64);
+        let capped = cap_glyph(pathological, 64);
+        assert!(capped.len() <= 64);
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
     }
 
     #[test]

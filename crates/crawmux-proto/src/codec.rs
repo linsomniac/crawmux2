@@ -12,12 +12,19 @@ use crate::CodecId;
 
 /// The hard frame ceiling (§7.3/§14): no channel's `max_frame_length` may exceed
 /// this, and a config whose derived worst-case frame would exceed it is rejected at
-/// startup.
-pub const FRAME_CEILING: usize = 16 * 1024 * 1024; // 16 MiB
+/// startup. Single source of truth with the core config validation (which rejects an
+/// operator `hard_frame_ceiling_bytes` above it).
+pub const FRAME_CEILING: usize = crawmux_core::config::ABSOLUTE_FRAME_CEILING_BYTES; // 16 MiB
 
 /// Default `max_frame_length` for the coordinator-socket channels (HOST_COORD /
 /// VIEWER_COORD) — their messages are small control/dashboard frames (§9).
 pub const COORD_MAX_FRAME: usize = 4 * 1024 * 1024; // 4 MiB
+
+// The VIEWER_HOST `max_frame_length` is **derived from the grid caps** so a full
+// max-grid `ScreenSnapshot` always fits (§7.3/§9). The derivation is the canonical
+// `crawmux_core::config::Config::derived_max_frame_bytes()` (it now also accounts for
+// the capped title); the ViewerHub (M5) clamps it to [`FRAME_CEILING`] via
+// `length_delimited`. Do not duplicate that formula here.
 
 /// Build a `LengthDelimitedCodec` with a u32 big-endian length prefix and the given
 /// `max_frame_length` (an over-sized frame is reported as an error / dropped, never

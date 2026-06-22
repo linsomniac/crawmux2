@@ -5,8 +5,8 @@
 //! [`ModeTracker`]; OSC 10/11/12 default-color tracking is not modeled (the
 //! built-in defaults are used), so this backend is not for color-fidelity goldens.
 
-use crawmux_core::grid::{Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
-use crawmux_core::screen::ScreenSnapshot;
+use crawmux_core::grid::{cap_glyph, Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
+use crawmux_core::screen::{cap_title, ScreenSnapshot};
 
 use crate::backend::VtBackend;
 use crate::mode::ModeFlags;
@@ -18,16 +18,22 @@ pub struct Vt100Backend {
     parser: vt100::Parser,
     modes: ModeTracker,
     seq: u64,
+    /// Per-cell glyph byte cap (the config's `max_glyph_bytes`), applied when
+    /// building a snapshot so the wire bound (§7.3/§7.4) is enforced uniformly.
+    max_glyph_bytes: usize,
 }
 
 impl Vt100Backend {
-    /// Create a backend for a `cols`×`rows` grid.
+    /// Create a backend for a `cols`×`rows` grid. `max_glyph_bytes` is the config's
+    /// per-cell glyph byte cap (`config.max_glyph_bytes`), which the snapshot
+    /// applies to every cell glyph so the per-frame budget holds (§7.3/§7.4).
     #[must_use]
-    pub fn new(cols: u16, rows: u16) -> Self {
+    pub fn new(cols: u16, rows: u16, max_glyph_bytes: usize) -> Self {
         Self {
             parser: vt100::Parser::new(rows, cols, 0),
             modes: ModeTracker::new(),
             seq: 0,
+            max_glyph_bytes,
         }
     }
 }
@@ -57,7 +63,11 @@ impl VtBackend for Vt100Backend {
         let mut cells = Vec::with_capacity(cols as usize * rows as usize);
         for row in 0..rows {
             for col in 0..cols {
-                cells.push(screen.cell(row, col).map_or_else(Cell::blank, map_cell));
+                cells.push(
+                    screen
+                        .cell(row, col)
+                        .map_or_else(Cell::blank, |c| map_cell(c, self.max_glyph_bytes)),
+                );
             }
         }
         let (crow, ccol) = screen.cursor_position();
@@ -76,13 +86,16 @@ impl VtBackend for Vt100Backend {
             default_fg: palette::DEFAULT_FG,
             default_bg: palette::DEFAULT_BG,
             cursor_color: palette::DEFAULT_CURSOR,
-            title: None, // vt100 does not expose the window title
+            // vt100 does not expose the window title; route through the shared cap
+            // anyway so the wire bound (§7.3/§7.4) is enforced uniformly across all
+            // backends (and stays correct should vt100 ever surface a title).
+            title: cap_title(None),
             seq: self.seq,
         }
     }
 }
 
-fn map_cell(cell: &vt100::Cell) -> Cell {
+fn map_cell(cell: &vt100::Cell, max_glyph_bytes: usize) -> Cell {
     let width = if cell.is_wide() {
         CellWidth::Wide
     } else if cell.is_wide_continuation() {
@@ -93,7 +106,11 @@ fn map_cell(cell: &vt100::Cell) -> Cell {
     let glyph = if width == CellWidth::Continuation {
         String::new()
     } else {
-        crate::neutral::normalize_glyph(cell.contents().to_string())
+        // Cap the grapheme to the wire bound (§7.3/§7.4) before it enters a cell.
+        cap_glyph(
+            crate::neutral::normalize_glyph(cell.contents().to_string()),
+            max_glyph_bytes,
+        )
     };
     let mut attrs = CellAttrs::empty();
     attrs.set(CellAttrs::BOLD, cell.bold());
@@ -127,7 +144,7 @@ mod tests {
 
     #[test]
     fn writes_text_and_snapshots_neutral_cells() {
-        let mut b = Vt100Backend::new(20, 3);
+        let mut b = Vt100Backend::new(20, 3, 64);
         assert!(b.feed_bytes(b"Hi").is_empty(), "vt100 has no response API");
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (20, 3));
@@ -139,7 +156,7 @@ mod tests {
 
     #[test]
     fn sgr_bold_and_indexed_color_resolves_to_rgb() {
-        let mut b = Vt100Backend::new(20, 1);
+        let mut b = Vt100Backend::new(20, 1, 64);
         // bold + fg index 196 (pure red in the cube), then 'X'.
         b.feed_bytes(b"\x1b[1;38;5;196mX\x1b[0m");
         let snap = b.snapshot();
@@ -150,7 +167,7 @@ mod tests {
 
     #[test]
     fn wide_glyph_is_lead_plus_continuation() {
-        let mut b = Vt100Backend::new(20, 1);
+        let mut b = Vt100Backend::new(20, 1, 64);
         b.feed_bytes("世".as_bytes());
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].width, CellWidth::Wide);
@@ -161,7 +178,7 @@ mod tests {
 
     #[test]
     fn mode_flags_track_output() {
-        let mut b = Vt100Backend::new(20, 1);
+        let mut b = Vt100Backend::new(20, 1, 64);
         b.feed_bytes(b"\x1b[?1006h\x1b[?1000h");
         let f = b.mode_flags();
         assert_eq!(f.mouse_encoding, MouseEncoding::Sgr);
@@ -170,7 +187,7 @@ mod tests {
 
     #[test]
     fn resize_changes_dims() {
-        let mut b = Vt100Backend::new(20, 3);
+        let mut b = Vt100Backend::new(20, 3, 64);
         b.resize(10, 5);
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (10, 5));
@@ -181,7 +198,7 @@ mod tests {
     fn diff_default_round_trips() {
         // The trait's default diff() over two vt100 snapshots must round-trip.
         use crate::neutral::{apply_delta, frame_for, Frame};
-        let mut b = Vt100Backend::new(10, 2);
+        let mut b = Vt100Backend::new(10, 2, 64);
         b.feed_bytes(b"ab");
         let base = b.snapshot();
         b.feed_bytes(b"\r\ncd");

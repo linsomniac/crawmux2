@@ -21,8 +21,8 @@ use alacritty_terminal::vte::ansi::{
     Color as AtColor, CursorShape as AtCursorShape, NamedColor, Processor, Rgb as AtRgb,
 };
 
-use crawmux_core::grid::{Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
-use crawmux_core::screen::ScreenSnapshot;
+use crawmux_core::grid::{cap_glyph, Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
+use crawmux_core::screen::{cap_title, ScreenSnapshot};
 
 use crate::backend::VtBackend;
 use crate::mode::ModeFlags;
@@ -80,12 +80,17 @@ pub struct AlacrittyBackend {
     proxy: Proxy,
     modes: ModeTracker,
     seq: u64,
+    /// Per-cell glyph byte cap (the config's `max_glyph_bytes`), applied when
+    /// building a snapshot so the wire bound (§7.3/§7.4) is enforced uniformly.
+    max_glyph_bytes: usize,
 }
 
 impl AlacrittyBackend {
-    /// Create a backend for a `cols`×`rows` grid.
+    /// Create a backend for a `cols`×`rows` grid. `max_glyph_bytes` is the config's
+    /// per-cell glyph byte cap (`config.max_glyph_bytes`), which the snapshot
+    /// applies to every cell glyph so the per-frame budget holds (§7.3/§7.4).
     #[must_use]
-    pub fn new(cols: u16, rows: u16) -> Self {
+    pub fn new(cols: u16, rows: u16, max_glyph_bytes: usize) -> Self {
         let proxy = Proxy::default();
         let dims = Dims {
             cols: cols as usize,
@@ -98,6 +103,7 @@ impl AlacrittyBackend {
             proxy,
             modes: ModeTracker::new(),
             seq: 0,
+            max_glyph_bytes,
         }
     }
 }
@@ -131,7 +137,7 @@ impl VtBackend for AlacrittyBackend {
         for line in 0..rows {
             for col in 0..cols {
                 let point = Point::new(Line(line as i32), Column(col));
-                cells.push(map_cell(&grid[point], colors));
+                cells.push(map_cell(&grid[point], colors, self.max_glyph_bytes));
             }
         }
 
@@ -165,7 +171,9 @@ impl VtBackend for AlacrittyBackend {
             .map(at_rgb)
             .unwrap_or(palette::DEFAULT_CURSOR);
 
-        let title = self.proxy.title.lock().expect("proxy lock").clone();
+        // Cap the program-set title to the wire bound (§7.3/§7.4) as it enters the
+        // snapshot — a program can set an arbitrarily long OSC 0/2 title.
+        let title = cap_title(self.proxy.title.lock().expect("proxy lock").clone());
 
         ScreenSnapshot {
             cols: cols as u16,
@@ -181,7 +189,7 @@ impl VtBackend for AlacrittyBackend {
     }
 }
 
-fn map_cell(cell: &AtCell, colors: &Colors) -> Cell {
+fn map_cell(cell: &AtCell, colors: &Colors, max_glyph_bytes: usize) -> Cell {
     let flags = cell.flags;
     let width = if flags.contains(Flags::WIDE_CHAR) {
         CellWidth::Wide
@@ -215,7 +223,9 @@ fn map_cell(cell: &AtCell, colors: &Colors) -> Cell {
         if let Some(zw) = cell.zerowidth() {
             g.extend(zw.iter().copied());
         }
-        crate::neutral::normalize_glyph(g)
+        // Cap the (possibly long combining/ZWJ) grapheme to the wire bound
+        // (§7.3/§7.4) before it enters a cell.
+        cap_glyph(crate::neutral::normalize_glyph(g), max_glyph_bytes)
     };
 
     Cell {
@@ -267,7 +277,7 @@ mod tests {
 
     #[test]
     fn writes_text_and_snapshots_neutral_cells() {
-        let mut b = AlacrittyBackend::new(20, 3);
+        let mut b = AlacrittyBackend::new(20, 3, 64);
         b.feed_bytes(b"Hi");
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (20, 3));
@@ -279,7 +289,7 @@ mod tests {
 
     #[test]
     fn device_query_returns_response() {
-        let mut b = AlacrittyBackend::new(20, 3);
+        let mut b = AlacrittyBackend::new(20, 3, 64);
         let resp = b.feed_bytes(b"\x1b[c"); // Primary DA
         assert!(!resp.is_empty(), "DA produced a PTY response");
         assert!(resp.starts_with(b"\x1b["));
@@ -287,7 +297,7 @@ mod tests {
 
     #[test]
     fn sgr_bold_and_indexed_color() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes(b"\x1b[1;38;5;196mX\x1b[0m");
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].glyph, "X");
@@ -297,7 +307,7 @@ mod tests {
 
     #[test]
     fn named_ansi_color_resolves_to_rgb() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes(b"\x1b[31mR\x1b[0m"); // fg = ANSI red (NamedColor::Red)
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].glyph, "R");
@@ -310,15 +320,46 @@ mod tests {
 
     #[test]
     fn combining_marks_are_kept_in_the_glyph() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes("e\u{0301}".as_bytes()); // 'e' + combining acute accent
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].glyph, "e\u{0301}", "combining mark retained");
     }
 
     #[test]
+    fn oversized_grapheme_is_capped_to_max_glyph_bytes() {
+        // A program emits a pathological grapheme: a base char followed by a long
+        // run of combining marks alacritty stores out-of-band, whose concatenated
+        // UTF-8 exceeds the per-cell cap. With a small max_glyph_bytes the backend
+        // must truncate the cell glyph on a char boundary so the wire bound (§7.3/
+        // §7.4) holds — and EVERY cell glyph in the snapshot stays within the cap.
+        const CAP: usize = 4;
+        let mut b = AlacrittyBackend::new(20, 1, CAP);
+        // 'e' (1 byte) + many combining acute accents (2 bytes each) ≫ CAP.
+        let mut input = String::from("e");
+        for _ in 0..32 {
+            input.push('\u{0301}');
+        }
+        b.feed_bytes(input.as_bytes());
+        let snap = b.snapshot();
+        for cell in &snap.cells {
+            assert!(
+                cell.glyph.len() <= CAP,
+                "cell glyph {} B exceeds the cap {CAP} B",
+                cell.glyph.len()
+            );
+            // A String is always valid UTF-8; this documents the no-split guarantee.
+            assert!(std::str::from_utf8(cell.glyph.as_bytes()).is_ok());
+        }
+        // The lead cell actually carries a (truncated) non-empty glyph: the cap
+        // genuinely fired, it didn't merely pass an already-short glyph through.
+        assert!(!snap.cells[0].glyph.is_empty());
+        assert!(snap.cells[0].glyph.starts_with('e'));
+    }
+
+    #[test]
     fn default_colored_cell_is_color_default() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes(b"x"); // no SGR → terminal default fg/bg
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].fg, Color::Default);
@@ -327,7 +368,7 @@ mod tests {
 
     #[test]
     fn wide_glyph_is_lead_plus_continuation() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes("世".as_bytes());
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].width, CellWidth::Wide);
@@ -338,7 +379,7 @@ mod tests {
 
     #[test]
     fn mode_flags_track_output() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes(b"\x1b[?1006h\x1b[?1000h");
         let f = b.mode_flags();
         assert_eq!(f.mouse_encoding, MouseEncoding::Sgr);
@@ -347,14 +388,35 @@ mod tests {
 
     #[test]
     fn title_is_tracked() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         b.feed_bytes(b"\x1b]2;hello\x07");
         assert_eq!(b.snapshot().title.as_deref(), Some("hello"));
     }
 
     #[test]
+    fn oversized_title_is_capped_to_wire_bound() {
+        use crawmux_core::screen::MAX_TITLE_BYTES;
+        let mut b = AlacrittyBackend::new(20, 1, 64);
+        // A program sets a title far longer than the cap via OSC 2, ending in a
+        // multi-byte scalar so a naive byte-truncate could split it.
+        let huge = format!("{}€", "A".repeat(MAX_TITLE_BYTES * 4));
+        let osc = format!("\x1b]2;{huge}\x07");
+        b.feed_bytes(osc.as_bytes());
+        let title = b.snapshot().title.expect("title is set");
+        assert!(
+            title.len() <= MAX_TITLE_BYTES,
+            "capped title {} B must be within MAX_TITLE_BYTES {}",
+            title.len(),
+            MAX_TITLE_BYTES
+        );
+        // Valid UTF-8 (a String always is; the assert documents the no-split guarantee).
+        assert!(std::str::from_utf8(title.as_bytes()).is_ok());
+        assert!(title.starts_with("AAAA"));
+    }
+
+    #[test]
     fn osc_sets_effective_default_colors() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         // OSC 11: set the default background to pure red.
         b.feed_bytes(b"\x1b]11;rgb:ff/00/00\x07");
         let snap = b.snapshot();
@@ -369,7 +431,7 @@ mod tests {
 
     #[test]
     fn cursor_visibility_tracks_dectcem() {
-        let mut b = AlacrittyBackend::new(20, 1);
+        let mut b = AlacrittyBackend::new(20, 1, 64);
         assert!(b.snapshot().cursor.visible, "cursor visible by default");
         b.feed_bytes(b"\x1b[?25l"); // DECTCEM reset → hide cursor
         assert!(!b.snapshot().cursor.visible);
@@ -379,7 +441,7 @@ mod tests {
 
     #[test]
     fn resize_changes_dims() {
-        let mut b = AlacrittyBackend::new(20, 3);
+        let mut b = AlacrittyBackend::new(20, 3, 64);
         b.resize(10, 5);
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (10, 5));

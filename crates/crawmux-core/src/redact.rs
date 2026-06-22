@@ -39,12 +39,12 @@ pub fn redact_argv<S: AsRef<OsStr>>(argv: &[S]) -> String {
         || "<none>".to_string(),
         |p0| {
             let p = Path::new(p0.as_ref());
-            // `file_name()` is None for a path like `/` or one ending in `..`;
-            // fall back to the whole arg so we still render something.
+            // `file_name()` is None for a degenerate path (`/`, `.`, `foo/..`). Emit an
+            // empty basename rather than fall back to the whole arg — the full path
+            // must never leak (mirrors `wire::program_basename`, §9.1/§13).
             p.file_name()
-                .unwrap_or(p.as_os_str())
-                .to_string_lossy()
-                .into_owned()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default()
         },
     );
     format!(
@@ -319,6 +319,21 @@ mod tests {
         assert!(r.contains("argc=3"));
         // Empty argv is handled.
         assert!(redact_argv::<String>(&[]).contains("basename=<none>"));
+    }
+
+    #[test]
+    fn argv_redaction_never_leaks_a_degenerate_path() {
+        // A degenerate `argv[0]` with no final component (`file_name()` is None) must
+        // NOT fall back to the whole path — the directory text must never leak.
+        for argv0 in ["/secret/dir/path/..", "/", "."] {
+            let r = redact_argv(&[argv0.to_string()]);
+            assert!(
+                !r.contains("secret") && !r.contains("dir") && !r.contains("path"),
+                "degenerate path leaked into the redaction: {r}"
+            );
+            assert!(r.contains("basename="), "{r}");
+            assert!(r.contains("argc=1"), "{r}");
+        }
     }
 
     #[test]

@@ -15,8 +15,8 @@ use libghostty_vt::style::{Style, Underline};
 use libghostty_vt::terminal::Options;
 use libghostty_vt::Terminal;
 
-use crawmux_core::grid::{Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
-use crawmux_core::screen::ScreenSnapshot;
+use crawmux_core::grid::{cap_glyph, Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
+use crawmux_core::screen::{cap_title, ScreenSnapshot};
 
 use crate::backend::VtBackend;
 use crate::mode::ModeFlags;
@@ -40,11 +40,16 @@ pub struct GhosttyBackend {
     modes: ModeTracker,
     /// Internal change counter (re-stamped per-viewer by the ViewerHub).
     seq: u64,
+    /// Per-cell glyph byte cap (the config's `max_glyph_bytes`), applied when
+    /// building a snapshot so the wire bound (§7.3/§7.4) is enforced uniformly.
+    max_glyph_bytes: usize,
 }
 
 impl GhosttyBackend {
-    /// Create a backend for a `cols`×`rows` grid.
-    pub fn new(cols: u16, rows: u16) -> Result<Self, libghostty_vt::Error> {
+    /// Create a backend for a `cols`×`rows` grid. `max_glyph_bytes` is the config's
+    /// per-cell glyph byte cap (`config.max_glyph_bytes`), which the snapshot
+    /// applies to every cell glyph so the per-frame budget holds (§7.3/§7.4).
+    pub fn new(cols: u16, rows: u16, max_glyph_bytes: usize) -> Result<Self, libghostty_vt::Error> {
         let mut term = Terminal::new(Options {
             cols,
             rows,
@@ -68,6 +73,7 @@ impl GhosttyBackend {
             responses,
             modes: ModeTracker::new(),
             seq: 0,
+            max_glyph_bytes,
         })
     }
 }
@@ -98,13 +104,16 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn snapshot(&mut self) -> ScreenSnapshot {
-        // Disjoint field borrows: render (mut) + term (shared).
-        let title = self
-            .term
-            .title()
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // Disjoint field borrows: render (mut) + term (shared). Cap the program-set
+        // title to the wire bound (§7.3/§7.4) as it enters the snapshot — a program
+        // can set an arbitrarily long OSC 0/2 title.
+        let title = cap_title(
+            self.term
+                .title()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
 
         let mut render = RenderState::new().expect("RenderState::new");
         let snap = render.update(&self.term).expect("render_state update");
@@ -130,7 +139,7 @@ impl VtBackend for GhosttyBackend {
                 if n >= cols {
                     break; // defensive: never exceed cols per row
                 }
-                cells.push(map_cell(cell));
+                cells.push(map_cell(cell, self.max_glyph_bytes));
                 n += 1;
             }
             // Pad a short row to exactly `cols` (keeps the cells.len() == cols*rows
@@ -160,7 +169,7 @@ impl VtBackend for GhosttyBackend {
 /// unexpected cell-read error renders one blank/default cell instead of taking
 /// down the whole host's snapshot loop; `None` from the color APIs is the normal
 /// "unset → terminal default" signal, not an error.
-fn map_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>) -> Cell {
+fn map_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, max_glyph_bytes: usize) -> Cell {
     let width = match cell.raw_cell().and_then(|c| c.wide()) {
         Ok(libghostty_vt::screen::CellWide::Wide) => CellWidth::Wide,
         Ok(libghostty_vt::screen::CellWide::SpacerTail) => CellWidth::Continuation,
@@ -171,10 +180,15 @@ fn map_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>) -> Cell {
     let glyph = if width == CellWidth::Continuation {
         String::new()
     } else {
-        crate::neutral::normalize_glyph(
-            cell.graphemes()
-                .map(|g| g.into_iter().collect())
-                .unwrap_or_default(),
+        // Cap the (possibly long combining/ZWJ) grapheme to the wire bound
+        // (§7.3/§7.4) before it enters a cell.
+        cap_glyph(
+            crate::neutral::normalize_glyph(
+                cell.graphemes()
+                    .map(|g| g.into_iter().collect())
+                    .unwrap_or_default(),
+            ),
+            max_glyph_bytes,
         )
     };
     let fg = cell
@@ -268,7 +282,7 @@ mod tests {
 
     #[test]
     fn writes_text_and_snapshots_neutral_cells() {
-        let mut b = GhosttyBackend::new(20, 3).unwrap();
+        let mut b = GhosttyBackend::new(20, 3, 64).unwrap();
         assert!(b.feed_bytes(b"Hi").is_empty(), "plain text has no response");
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (20, 3));
@@ -282,7 +296,7 @@ mod tests {
 
     #[test]
     fn device_query_returns_response_bytes() {
-        let mut b = GhosttyBackend::new(20, 3).unwrap();
+        let mut b = GhosttyBackend::new(20, 3, 64).unwrap();
         let resp = b.feed_bytes(b"\x1b[?7$p"); // DECRQM mode 7
         assert!(!resp.is_empty(), "device query produced a PTY response");
         assert!(resp.starts_with(b"\x1b[?7"));
@@ -290,7 +304,7 @@ mod tests {
 
     #[test]
     fn sgr_attributes_and_colors_map() {
-        let mut b = GhosttyBackend::new(20, 1).unwrap();
+        let mut b = GhosttyBackend::new(20, 1, 64).unwrap();
         // bold + red fg (SGR 1;38;2;255;0;0), then 'X'.
         b.feed_bytes(b"\x1b[1;38;2;255;0;0mX\x1b[0m");
         let snap = b.snapshot();
@@ -301,7 +315,7 @@ mod tests {
 
     #[test]
     fn wide_glyph_is_lead_plus_continuation() {
-        let mut b = GhosttyBackend::new(20, 1).unwrap();
+        let mut b = GhosttyBackend::new(20, 1, 64).unwrap();
         b.feed_bytes("世".as_bytes()); // a double-width CJK glyph
         let snap = b.snapshot();
         assert_eq!(snap.cells[0].width, CellWidth::Wide);
@@ -312,7 +326,7 @@ mod tests {
 
     #[test]
     fn mode_flags_track_output() {
-        let mut b = GhosttyBackend::new(20, 1).unwrap();
+        let mut b = GhosttyBackend::new(20, 1, 64).unwrap();
         b.feed_bytes(b"\x1b[?1006h\x1b[?1000h"); // SGR mouse + normal tracking
         let f = b.mode_flags();
         assert_eq!(f.mouse_encoding, crate::mode::MouseEncoding::Sgr);
@@ -321,7 +335,7 @@ mod tests {
 
     #[test]
     fn default_colors_are_host_builtins_until_osc() {
-        let mut b = GhosttyBackend::new(10, 1).unwrap();
+        let mut b = GhosttyBackend::new(10, 1, 64).unwrap();
         let s0 = b.snapshot();
         assert_eq!(s0.default_fg, palette::DEFAULT_FG);
         assert_eq!(s0.default_bg, palette::DEFAULT_BG);
@@ -332,10 +346,42 @@ mod tests {
 
     #[test]
     fn resize_changes_snapshot_dims() {
-        let mut b = GhosttyBackend::new(20, 3).unwrap();
+        let mut b = GhosttyBackend::new(20, 3, 64).unwrap();
         b.resize(10, 5);
         let snap = b.snapshot();
         assert_eq!((snap.cols, snap.rows), (10, 5));
         assert_eq!(snap.cells.len(), 50);
+    }
+
+    #[test]
+    fn title_never_exceeds_wire_bound() {
+        use crawmux_core::screen::MAX_TITLE_BYTES;
+        // libghostty's own engine bounds a retained OSC 2 title well below our wire
+        // cap (its internal title buffer truncates/drops long titles), so the title
+        // coming OUT of the engine is already short — but the backend still routes
+        // it through `cap_title`, so the wire bound holds regardless of engine. Feed
+        // a range of lengths spanning the engine's own limit and assert the snapshot
+        // title (when present) is always within MAX_TITLE_BYTES and valid UTF-8.
+        for n in [
+            10usize,
+            256,
+            1000,
+            1024,
+            MAX_TITLE_BYTES,
+            MAX_TITLE_BYTES * 4,
+        ] {
+            let mut b = GhosttyBackend::new(20, 1, 64).unwrap();
+            let osc = format!("\x1b]2;{}\x07", "A".repeat(n));
+            b.feed_bytes(osc.as_bytes());
+            if let Some(title) = b.snapshot().title {
+                assert!(
+                    title.len() <= MAX_TITLE_BYTES,
+                    "title for input {n} B is {} B, over MAX_TITLE_BYTES {}",
+                    title.len(),
+                    MAX_TITLE_BYTES
+                );
+                assert!(std::str::from_utf8(title.as_bytes()).is_ok());
+            }
+        }
     }
 }

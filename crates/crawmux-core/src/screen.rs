@@ -15,6 +15,48 @@ use serde::{Deserialize, Serialize};
 
 use crate::grid::{Cell, Cursor, Rgb};
 
+/// Hard upper bound, in **bytes**, on a program-set terminal title as it crosses
+/// the `VIEWER_HOST` wire (§7.3/§7.4).
+///
+/// A program can set an arbitrarily long title via `OSC 0/2`; left uncapped it
+/// would let a single snapshot blow past the per-frame budget and break the
+/// "a full `ScreenSnapshot` always fits `VIEWER_HOST`" guarantee (§7.3/§7.4).
+/// The host therefore truncates the title (on a UTF-8 char boundary) to at most
+/// this many bytes when building a [`ScreenSnapshot`]/[`ScreenDelta`], and the
+/// frame-budget derivation ([`crate::config::Config::derived_max_frame_bytes`])
+/// includes this allowance so the guarantee holds analytically.
+///
+/// 2048 bytes is a generous bound: far beyond any realistic window title (xterm's
+/// own title is bounded well below this) yet a negligible addition to the
+/// multi-megabyte worst-case grid frame.
+pub const MAX_TITLE_BYTES: usize = 2048;
+
+/// Truncate a program-set terminal title to at most [`MAX_TITLE_BYTES`] bytes on a
+/// UTF-8 char boundary (never splitting a scalar), returning the (possibly
+/// shortened) title unchanged when it already fits. `None` passes through.
+///
+/// This is the single shared cap every VT backend applies at the point the title
+/// enters a [`ScreenSnapshot`], so the wire bound is enforced uniformly (and a
+/// [`ScreenDelta`]'s `TitleDelta::Set(Some(_))`, derived from a capped snapshot,
+/// inherits the bound). It is purely a length bound — TUI-safety sanitization of
+/// the title content is a separate render-time concern (see [`ScreenSnapshot::title`]).
+#[must_use]
+pub fn cap_title(title: Option<String>) -> Option<String> {
+    title.map(|mut t| {
+        if t.len() > MAX_TITLE_BYTES {
+            // Floor to the largest char boundary <= MAX_TITLE_BYTES so we never
+            // split a multi-byte scalar (which would yield invalid UTF-8 / a panic
+            // on a non-boundary `truncate`).
+            let mut end = MAX_TITLE_BYTES;
+            while end > 0 && !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            t.truncate(end);
+        }
+        t
+    })
+}
+
 /// Default grid bounds (§7.3/§14). The actual values are configurable; these are
 /// the defaults the config layer (§14) starts from, and the host rejects at
 /// startup any config whose derived worst-case frame would exceed the hard frame
@@ -49,7 +91,8 @@ pub struct ScreenSnapshot {
     pub default_bg: Rgb,
     /// Effective cursor color.
     pub cursor_color: Rgb,
-    /// The program-set terminal title, if any (sanitized before render).
+    /// The program-set terminal title, if any (sanitized before render, and
+    /// length-capped to [`MAX_TITLE_BYTES`] when built — see [`cap_title`]).
     pub title: Option<String>,
     /// Monotonic per-instance sequence number.
     pub seq: u64,
@@ -222,6 +265,35 @@ mod tests {
                 seq: _,
             } = d;
         }
+    }
+
+    #[test]
+    fn cap_title_passes_through_short_and_none() {
+        assert_eq!(cap_title(None), None);
+        assert_eq!(cap_title(Some("short".into())), Some("short".into()));
+        // A title exactly at the cap is unchanged.
+        let exact = "a".repeat(MAX_TITLE_BYTES);
+        assert_eq!(cap_title(Some(exact.clone())), Some(exact));
+    }
+
+    #[test]
+    fn cap_title_truncates_to_byte_bound_on_char_boundary() {
+        // An over-long ASCII title is truncated to exactly MAX_TITLE_BYTES.
+        let long = "x".repeat(MAX_TITLE_BYTES * 3);
+        let capped = cap_title(Some(long)).unwrap();
+        assert_eq!(capped.len(), MAX_TITLE_BYTES);
+
+        // A multi-byte scalar straddling the cap is never split: the result is
+        // valid UTF-8 and ends on a char boundary, length <= MAX_TITLE_BYTES.
+        // '€' is 3 bytes; choose a count so the boundary lands mid-scalar.
+        let euros = "€".repeat(MAX_TITLE_BYTES); // 3 * MAX_TITLE_BYTES bytes
+        let capped = cap_title(Some(euros)).unwrap();
+        assert!(capped.len() <= MAX_TITLE_BYTES);
+        // The whole-scalar invariant: length is a multiple of 3 (no split '€').
+        assert_eq!(capped.len() % 3, 0);
+        assert!(capped.chars().all(|c| c == '€'));
+        // std::str is always valid UTF-8; this just documents the guarantee.
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
     }
 
     #[test]

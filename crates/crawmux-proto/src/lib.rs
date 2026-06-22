@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 pub mod codec;
+pub mod debug;
 pub mod handshake;
 pub mod hello;
 pub mod status;

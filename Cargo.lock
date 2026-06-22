@@ -299,6 +299,7 @@ name = "crawmux-proto"
 version = "0.0.0"
 dependencies = [
  "crawmux-core",
+ "crawmux-vt",
  "libc",
  "nix",
  "postcard",

@@ -10,7 +10,56 @@ use serde::{Deserialize, Serialize};
 
 use super::{AttachEndpoint, HostId, ReqId};
 use crate::ids::InstanceId;
+use crate::redact::Redact;
 use crate::status::{AttentionReason, Liveness, Status, StatusSummary};
+
+/// A body-free summary of a `StatusSummary` — the category label (and whether a
+/// tail is present) only, never the tail VALUE.
+fn redact_status_summary(s: &Option<StatusSummary>) -> String {
+    match s {
+        None => "none".to_string(),
+        Some(summary) => {
+            let tail = if summary.tail().is_some() {
+                "+tail"
+            } else {
+                ""
+            };
+            format!("{}{tail}", summary.category())
+        }
+    }
+}
+
+/// A body-free summary of one dashboard row. Operator free-text
+/// (name/description/note/manual_label) and `cwd` reduce to byte counts /
+/// presence; non-secret metadata (ids/status/timestamps) is shown.
+fn redact_instance_info(i: &InstanceInfo) -> String {
+    format!(
+        "InstanceInfo{{host_id={}, instance_id={}, host_label={} bytes, name={} bytes, \
+         description={} bytes, note={}, manual_label={}, program={} bytes, cwd={} bytes, \
+         status={:?}, liveness={:?}, summary={}, attention_reason={:?}, exit_code={:?}, \
+         last_activity_at={}, started_at={}}}",
+        i.host_id,
+        i.instance_id,
+        i.host_label.len(),
+        i.name.len(),
+        i.description.len(),
+        i.note
+            .as_ref()
+            .map_or_else(|| "absent".to_string(), |n| format!("{} bytes", n.len())),
+        i.manual_label
+            .as_ref()
+            .map_or_else(|| "absent".to_string(), |l| format!("{} bytes", l.len())),
+        i.program.len(),
+        i.cwd.len(),
+        i.status,
+        i.liveness,
+        redact_status_summary(&i.status_summary),
+        i.attention_reason,
+        i.exit_code,
+        i.last_activity_at,
+        i.started_at,
+    )
+}
 
 /// One dashboard row (§9.2). No `argv_repr` (kept host/Store-side), no raw
 /// `detail`. Operator-set free-text fields (`name`/`description`/`note`/
@@ -138,6 +187,123 @@ pub enum CoordToViewer {
         host_id: HostId,
         instance_id: InstanceId,
     },
+}
+
+impl Redact for ViewerToCoord {
+    fn redact(&self) -> String {
+        match self {
+            Self::Subscribe => "Subscribe".to_string(),
+            Self::Query => "Query".to_string(),
+            // SetName/SetDescription/SetNote/SetManualLabel carry operator
+            // free-text → byte counts only, never the value.
+            Self::SetName {
+                req_id,
+                host_id,
+                instance_id,
+                name,
+            } => format!(
+                "SetName{{req_id={}, host_id={host_id}, instance_id={instance_id}, name={} bytes}}",
+                req_id.0,
+                name.len(),
+            ),
+            Self::SetDescription {
+                req_id,
+                host_id,
+                instance_id,
+                description,
+            } => format!(
+                "SetDescription{{req_id={}, host_id={host_id}, instance_id={instance_id}, \
+                 description={} bytes}}",
+                req_id.0,
+                description.len(),
+            ),
+            Self::SetNote {
+                req_id,
+                host_id,
+                instance_id,
+                note,
+            } => format!(
+                "SetNote{{req_id={}, host_id={host_id}, instance_id={instance_id}, note={} bytes}}",
+                req_id.0,
+                note.len(),
+            ),
+            Self::SetManualLabel {
+                req_id,
+                host_id,
+                instance_id,
+                label,
+            } => format!(
+                "SetManualLabel{{req_id={}, host_id={host_id}, instance_id={instance_id}, \
+                 label={} bytes}}",
+                req_id.0,
+                label.len(),
+            ),
+            Self::Kill {
+                req_id,
+                host_id,
+                instance_id,
+                force,
+            } => format!(
+                "Kill{{req_id={}, host_id={host_id}, instance_id={instance_id}, force={force}}}",
+                req_id.0,
+            ),
+            Self::Dismiss {
+                req_id,
+                host_id,
+                instance_id,
+            } => format!(
+                "Dismiss{{req_id={}, host_id={host_id}, instance_id={instance_id}}}",
+                req_id.0,
+            ),
+            Self::GetHistory {
+                host_id,
+                instance_id,
+                limit,
+            } => format!(
+                "GetHistory{{host_id={host_id}, instance_id={instance_id}, limit={limit:?}}}"
+            ),
+            Self::Unsubscribe => "Unsubscribe".to_string(),
+        }
+    }
+}
+
+impl Redact for CoordToViewer {
+    fn redact(&self) -> String {
+        match self {
+            Self::Ack {
+                req_id,
+                ok,
+                message,
+            } => format!(
+                "Ack{{req_id={}, ok={ok}, message={}}}",
+                req_id.0,
+                message
+                    .as_ref()
+                    .map_or_else(|| "absent".to_string(), |m| format!("{} bytes", m.len())),
+            ),
+            Self::History {
+                host_id,
+                instance_id,
+                events,
+            } => format!(
+                "History{{host_id={host_id}, instance_id={instance_id}, events={}}}",
+                events.len(),
+            ),
+            Self::Dashboard { instances } => {
+                format!("Dashboard{{instances={}}}", instances.len())
+            }
+            Self::InstanceAdded { info } => {
+                format!("InstanceAdded{{{}}}", redact_instance_info(info))
+            }
+            Self::InstanceUpdated { info } => {
+                format!("InstanceUpdated{{{}}}", redact_instance_info(info))
+            }
+            Self::InstanceRemoved {
+                host_id,
+                instance_id,
+            } => format!("InstanceRemoved{{host_id={host_id}, instance_id={instance_id}}}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -337,5 +503,89 @@ mod tests {
             }),
             5
         );
+    }
+
+    #[test]
+    fn viewer_to_coord_redact_reduces_user_text_to_byte_counts() {
+        let r = ViewerToCoord::SetName {
+            req_id: ReqId(7),
+            host_id: HostId::generate(),
+            instance_id: iid(),
+            name: "my-secret-name".into(),
+        }
+        .redact();
+        assert!(!r.contains("my-secret-name"), "name value must not leak");
+        assert!(r.contains("req_id=7"));
+        assert!(r.contains("name=14 bytes"));
+
+        let r = ViewerToCoord::SetNote {
+            req_id: ReqId(8),
+            host_id: HostId::generate(),
+            instance_id: iid(),
+            note: "a private note".into(),
+        }
+        .redact();
+        assert!(!r.contains("private note"), "note value must not leak");
+        assert!(r.contains("note=14 bytes"));
+
+        let r = ViewerToCoord::SetDescription {
+            req_id: ReqId(9),
+            host_id: HostId::generate(),
+            instance_id: iid(),
+            description: "describes a secret".into(),
+        }
+        .redact();
+        assert!(!r.contains("describes a secret"), "desc must not leak");
+        assert!(r.contains("description=18 bytes"));
+    }
+
+    #[test]
+    fn coord_to_viewer_redact_summarizes_instance_info_without_user_text() {
+        let mut i = info();
+        i.name = "secret-name".into();
+        i.description = "secret-desc".into();
+        i.note = Some("secret-note".into());
+        i.cwd = "/home/u/secret-dir".into();
+        i.status_summary = Some(StatusSummary::AwaitingPermission {
+            tool: crate::status::SummaryTail::new("SecretTool"),
+        });
+        let r = CoordToViewer::InstanceAdded { info: i }.redact();
+        assert!(!r.contains("secret-name"), "name must not leak");
+        assert!(!r.contains("secret-desc"), "description must not leak");
+        assert!(!r.contains("secret-note"), "note must not leak");
+        assert!(!r.contains("secret-dir"), "cwd must not leak");
+        assert!(!r.contains("SecretTool"), "summary tail must not leak");
+        assert!(r.contains("name=11 bytes"));
+        assert!(r.contains("note=11 bytes"));
+        assert!(r.contains("summary=awaiting-permission+tail"));
+    }
+
+    #[test]
+    fn coord_to_viewer_redact_counts_dashboard_and_history() {
+        let r = CoordToViewer::Dashboard {
+            instances: vec![info(), info()],
+        }
+        .redact();
+        assert!(r.contains("instances=2"));
+
+        let r = CoordToViewer::History {
+            host_id: HostId::generate(),
+            instance_id: iid(),
+            events: vec![HistoryEvent {
+                ts: 1,
+                status: Status::Idle,
+            }],
+        }
+        .redact();
+        assert!(r.contains("events=1"));
+
+        let r = CoordToViewer::Ack {
+            req_id: ReqId(1),
+            ok: false,
+            message: Some("denied: bad".into()),
+        }
+        .redact();
+        assert!(!r.contains("denied: bad"), "ack message must not leak raw");
+        assert!(r.contains("message=11 bytes"));
     }
 }

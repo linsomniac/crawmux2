@@ -53,8 +53,8 @@ fn render(s: &ScreenSnapshot) -> String {
 
 #[test]
 fn vt100_and_alacritty_reconstruct_identically() {
-    let vt = run(Vt100Backend::new(COLS, ROWS));
-    let al = run(AlacrittyBackend::new(COLS, ROWS));
+    let vt = run(Vt100Backend::new(COLS, ROWS, 64));
+    let al = run(AlacrittyBackend::new(COLS, ROWS, 64));
     // Full snapshot equality (cells, cursor, all effective default colors, title,
     // and seq — both feed the same chunk count and use the host built-in defaults).
     assert_eq!(
@@ -66,10 +66,10 @@ fn vt100_and_alacritty_reconstruct_identically() {
 #[test]
 fn canonical_grid_golden() {
     // The regression golden of the reconstructed grid (same across backends).
-    let al = run(AlacrittyBackend::new(COLS, ROWS));
+    let al = run(AlacrittyBackend::new(COLS, ROWS, 64));
     insta::assert_snapshot!("canonical_grid", render(&al));
     // The other pure-Rust backend renders identically.
-    assert_eq!(render(&run(Vt100Backend::new(COLS, ROWS))), render(&al));
+    assert_eq!(render(&run(Vt100Backend::new(COLS, ROWS, 64))), render(&al));
 }
 
 /// Scroll-heavy reconstruction (§7.4/§18): feed many lines so the terminal scrolls
@@ -108,14 +108,14 @@ fn scroll_heavy_bit_identical<B: VtBackend>(mut b: B) -> bool {
 fn scroll_heavy_reconstruction_bit_identical_vt100() {
     // 5-row grid → the terminal scrolls on nearly every line.
     assert!(
-        scroll_heavy_bit_identical(Vt100Backend::new(30, 5)),
+        scroll_heavy_bit_identical(Vt100Backend::new(30, 5, 64)),
         "the Scroll op fires during a scroll-heavy stream"
     );
 }
 
 #[test]
 fn scroll_heavy_reconstruction_bit_identical_alacritty() {
-    assert!(scroll_heavy_bit_identical(AlacrittyBackend::new(30, 5)));
+    assert!(scroll_heavy_bit_identical(AlacrittyBackend::new(30, 5, 64)));
 }
 
 #[cfg(feature = "ghostty-vt")]
@@ -123,7 +123,7 @@ fn scroll_heavy_reconstruction_bit_identical_alacritty() {
 fn scroll_heavy_reconstruction_bit_identical_libghostty() {
     use crawmux_vt::GhosttyBackend;
     assert!(scroll_heavy_bit_identical(
-        GhosttyBackend::new(30, 5).expect("ghostty backend")
+        GhosttyBackend::new(30, 5, 64).expect("ghostty backend")
     ));
 }
 
@@ -131,8 +131,8 @@ fn scroll_heavy_reconstruction_bit_identical_libghostty() {
 #[test]
 fn libghostty_matches_alacritty() {
     use crawmux_vt::GhosttyBackend;
-    let gh = run(GhosttyBackend::new(COLS, ROWS).expect("ghostty backend"));
-    let al = run(AlacrittyBackend::new(COLS, ROWS));
+    let gh = run(GhosttyBackend::new(COLS, ROWS, 64).expect("ghostty backend"));
+    let al = run(AlacrittyBackend::new(COLS, ROWS, 64));
     // The v1 default backend now also uses the host built-in palette + default
     // colors, so cells, cursor, AND the effective default colors all match.
     assert_eq!(gh.cols, al.cols);

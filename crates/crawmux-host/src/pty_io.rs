@@ -321,7 +321,7 @@ mod tests {
         let (master, mut child) = pty_like_pair();
         let (tx, rx) = mpsc::channel(8);
         let handle = tokio::spawn(
-            PtyIo::new(master, Vt100Backend::new(80, 24))
+            PtyIo::new(master, Vt100Backend::new(80, 24, 64))
                 .unwrap()
                 .run(rx),
         );
@@ -368,7 +368,7 @@ mod tests {
             slave.write_all(b"hi").unwrap();
         }
         let (_tx, rx) = mpsc::channel(8);
-        let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24)).unwrap();
+        let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24, 64)).unwrap();
         let mut outcome = io.run(rx).await.expect("EIO/EOF must be a clean exit");
         let snap = outcome.backend.snapshot();
         assert_eq!(snap.cells[0].glyph, "h", "buffered output reached the grid");
@@ -387,7 +387,7 @@ mod tests {
         }
         drop(child_std); // close → master will EOF after draining "Hello"
 
-        let io = PtyIo::new(master, Vt100Backend::new(80, 24)).unwrap();
+        let io = PtyIo::new(master, Vt100Backend::new(80, 24, 64)).unwrap();
         let mut outcome = io.run(rx).await.unwrap();
 
         let snap = outcome.backend.snapshot();

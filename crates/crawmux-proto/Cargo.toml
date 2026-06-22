@@ -24,6 +24,10 @@ nix.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# The M3 DoD (§18) wire-codec suite: round-trips a real ScreenDelta through the codec
+# and reconstructs via vt's apply_delta; drives the length-delimited frame-overflow
+# (BytesMut comes from tokio-util's `bytes` re-export).
+crawmux-vt.workspace = true
 
 [lints]
 workspace = true

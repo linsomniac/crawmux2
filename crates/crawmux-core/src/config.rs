@@ -226,6 +226,9 @@ pub enum ConfigError {
     FrameCeilingExceeded { derived: usize, ceiling: usize },
     /// `max_cells` exceeds `max_cols * max_rows`.
     CellsExceedGrid { max_cells: u32, grid: u32 },
+    /// `hard_frame_ceiling_bytes` is above the wire layer's absolute cap
+    /// ([`ABSOLUTE_FRAME_CEILING_BYTES`]).
+    CeilingAboveAbsolute { ceiling: usize, absolute: usize },
     /// `delta_dirty_fraction` is not in (0.0, 1.0].
     BadDirtyFraction(f64),
 }
@@ -236,11 +239,16 @@ impl std::fmt::Display for ConfigError {
             Self::FrameCeilingExceeded { derived, ceiling } => write!(
                 f,
                 "derived worst-case frame {derived} B exceeds the hard ceiling {ceiling} B \
-                 (lower max_cells/max_glyph_bytes or raise hard_frame_ceiling_bytes)"
+                 (lower max_cols/max_rows/max_glyph_bytes or raise hard_frame_ceiling_bytes)"
             ),
             Self::CellsExceedGrid { max_cells, grid } => {
                 write!(f, "max_cells {max_cells} exceeds max_cols*max_rows {grid}")
             }
+            Self::CeilingAboveAbsolute { ceiling, absolute } => write!(
+                f,
+                "hard_frame_ceiling_bytes {ceiling} B is above the wire layer's absolute \
+                 cap {absolute} B"
+            ),
             Self::BadDirtyFraction(v) => {
                 write!(f, "delta_dirty_fraction {v} must be in (0.0, 1.0]")
             }
@@ -253,6 +261,13 @@ impl std::error::Error for ConfigError {}
 /// A generous per-cell worst-case wire size (glyph bytes + len-prefix + fg/bg +
 /// attrs + width), used to derive the worst-case snapshot frame (§7.3).
 const PER_CELL_OVERHEAD: usize = 16;
+
+/// The **absolute** hard frame ceiling (§7.3/§9). The wire layer
+/// (`crawmux_proto::codec`) clamps every channel's `max_frame_length` to this, so an
+/// operator-set `hard_frame_ceiling_bytes` above it would let `validate()` accept a
+/// budget the framing then rejects. `validate()` therefore refuses a ceiling above
+/// this. **Must equal `crawmux_proto::codec::FRAME_CEILING`** (which re-uses it).
+pub const ABSOLUTE_FRAME_CEILING_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 impl Config {
     /// Build the layered figment: defaults < TOML (if present) < env (`CRAWMUX_*`).
@@ -292,6 +307,15 @@ impl Config {
         if !(self.delta_dirty_fraction > 0.0 && self.delta_dirty_fraction <= 1.0) {
             return Err(ConfigError::BadDirtyFraction(self.delta_dirty_fraction));
         }
+        // A ceiling above the wire layer's hard cap would let an over-ceiling budget
+        // validate here yet be clamped (and thus rejected) by the framing — keep the
+        // two ceilings consistent (§7.3/§9).
+        if self.hard_frame_ceiling_bytes > ABSOLUTE_FRAME_CEILING_BYTES {
+            return Err(ConfigError::CeilingAboveAbsolute {
+                ceiling: self.hard_frame_ceiling_bytes,
+                absolute: ABSOLUTE_FRAME_CEILING_BYTES,
+            });
+        }
         let grid = u32::from(self.max_cols) * u32::from(self.max_rows);
         if self.max_cells > grid {
             return Err(ConfigError::CellsExceedGrid {
@@ -310,18 +334,34 @@ impl Config {
     }
 
     /// The analytic worst-case `ScreenSnapshot` frame size for these caps
-    /// (`max_cells × (max_glyph_bytes + per-cell overhead) + header`).
+    /// (`max_cols·max_rows × (max_glyph_bytes + per-cell overhead) + header + title cap`).
     ///
-    /// Fully **saturating**: `max_glyph_bytes`/`max_cells` are operator-settable
-    /// (env/TOML), so an absurd value must saturate to `usize::MAX` (→ a clean
+    /// Uses the full **grid area** (`max_cols × max_rows`), not `max_cells`: a snapshot
+    /// carries one cell per grid position, and the live grid is bounded by its dimension
+    /// caps. `max_cells` is `≤` the grid area (validated) but is **not** enforced as a
+    /// runtime clamp on the grid, so budgeting `max_cells` could under-size the frame —
+    /// the grid area is the true upper bound on a snapshot's cell count.
+    /// AIDEV-QUESTION: is `max_cells` meant to clamp the live grid (a memory cap below
+    /// the dimensions) — which would need enforcement in size resolution/resize — or is
+    /// it advisory? The budget is sound either way (it uses the looser grid-area bound).
+    ///
+    /// The `+ MAX_TITLE_BYTES` term is the program-set-title allowance: the host
+    /// caps the title to [`MAX_TITLE_BYTES`](crate::screen::MAX_TITLE_BYTES) when
+    /// building a snapshot, so including it here keeps the "a full `ScreenSnapshot`
+    /// always fits the budget" guarantee (§7.3/§7.4) analytically true.
+    ///
+    /// Fully **saturating**: `max_cols`/`max_rows`/`max_glyph_bytes` are operator-
+    /// settable (env/TOML), so an absurd value must saturate to `usize::MAX` (→ a clean
     /// `FrameCeilingExceeded`), never panic (debug) or wrap (release) into a tiny
     /// value that `validate()` would wrongly accept.
     #[must_use]
     pub fn derived_max_frame_bytes(&self) -> usize {
         const HEADER: usize = 256;
-        (self.max_cells as usize)
+        (self.max_cols as usize)
+            .saturating_mul(self.max_rows as usize)
             .saturating_mul(self.max_glyph_bytes.saturating_add(PER_CELL_OVERHEAD))
             .saturating_add(HEADER)
+            .saturating_add(crate::screen::MAX_TITLE_BYTES)
     }
 
     /// Resolve the runtime directory `$RT` per §13. An explicit override
@@ -464,8 +504,24 @@ mod tests {
     #[test]
     fn default_derived_frame_is_under_ceiling() {
         let c = Config::default();
-        // 64000 * (64+16) + 256 ≈ 5.1 MB, under the 16 MiB ceiling.
+        // 64000 * (64+16) + 256 + MAX_TITLE_BYTES ≈ 5.1 MB, under the 16 MiB ceiling.
         assert!(c.derived_max_frame_bytes() < c.hard_frame_ceiling_bytes);
+    }
+
+    #[test]
+    fn derived_frame_includes_title_allowance() {
+        use crate::screen::MAX_TITLE_BYTES;
+        let c = Config::default();
+        // The derived budget reserves room for a worst-case (fully-capped) title,
+        // so a full snapshot carrying a MAX_TITLE_BYTES title still fits (§7.3/§7.4).
+        let cells_part =
+            (c.max_cols as usize) * (c.max_rows as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD);
+        let without_title = cells_part + 256; // grid-area cells + HEADER
+        assert_eq!(
+            c.derived_max_frame_bytes(),
+            without_title + MAX_TITLE_BYTES,
+            "derived budget must include the MAX_TITLE_BYTES title allowance"
+        );
     }
 
     #[test]
@@ -482,6 +538,45 @@ mod tests {
             c.validate(),
             Err(ConfigError::FrameCeilingExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn derived_budget_uses_grid_area_not_max_cells() {
+        // A config whose max_cells is below the grid area must still budget the FULL
+        // grid — the live grid is bounded by its dimensions, not max_cells, and isn't
+        // clamped to it — so a full snapshot can never overflow the derived budget.
+        use crate::screen::MAX_TITLE_BYTES;
+        let c = Config {
+            max_cols: 100,
+            max_rows: 100,
+            max_cells: 1,
+            ..Config::default()
+        };
+        let grid_area = 100 * 100;
+        let expected = grid_area * (c.max_glyph_bytes + PER_CELL_OVERHEAD) + 256 + MAX_TITLE_BYTES;
+        assert_eq!(c.derived_max_frame_bytes(), expected);
+        assert!(
+            c.derived_max_frame_bytes()
+                > (c.max_cells as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD),
+            "budget must exceed a max_cells-only budget"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_a_ceiling_above_the_absolute_cap() {
+        let c = Config {
+            hard_frame_ceiling_bytes: ABSOLUTE_FRAME_CEILING_BYTES + 1,
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::CeilingAboveAbsolute { .. })
+        ));
+        // The default ceiling (== the absolute cap) is accepted.
+        assert_eq!(
+            Config::default().hard_frame_ceiling_bytes,
+            ABSOLUTE_FRAME_CEILING_BYTES
+        );
     }
 
     #[test]

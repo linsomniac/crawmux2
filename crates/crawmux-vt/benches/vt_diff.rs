@@ -106,12 +106,12 @@ fn backend_snapshot_diff(c: &mut Criterion) {
     let mut g = c.benchmark_group("backend_snapshot_diff_200x60");
     g.bench_function("libghostty", |bch| {
         run(
-            &mut || Box::new(GhosttyBackend::new(200, 60).expect("ghostty")),
+            &mut || Box::new(GhosttyBackend::new(200, 60, 64).expect("ghostty")),
             bch,
         )
     });
     g.bench_function("alacritty", |bch| {
-        run(&mut || Box::new(AlacrittyBackend::new(200, 60)), bch)
+        run(&mut || Box::new(AlacrittyBackend::new(200, 60, 64)), bch)
     });
     g.finish();
 }
