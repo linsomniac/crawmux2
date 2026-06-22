@@ -89,6 +89,9 @@ pub struct RunningSession {
     pub master: OwnedFd,
     /// The child handle (the Supervisor owns `wait()`).
     pub child: Child,
+    /// The child's process-group id (== `child.id()`, since it `setsid`'d) — the
+    /// teardown signals this whole group (§4.5).
+    pub child_pgid: u32,
     /// The bound instance (viewer-attach) socket.
     pub instance_listener: UnixListener,
     /// The bound status socket (Claude only).
@@ -97,6 +100,8 @@ pub struct RunningSession {
     pub descriptor_path: PathBuf,
     /// The instance socket path (the viewer attach endpoint).
     pub attach_path: PathBuf,
+    /// The status socket path (Claude only) — unlinked at teardown.
+    pub status_path: Option<PathBuf>,
 }
 
 /// Why a launch failed.
@@ -257,14 +262,17 @@ pub async fn launch<C: CoordinatorClient>(
 
     // Success: disarm the cleanup and reclaim the child.
     let child = cleanup.commit().expect("child was tracked before register");
+    let status_path = status_listener.as_ref().map(|_| status_path);
     Ok(RunningSession {
         instance_id,
         master,
         child,
+        child_pgid,
         instance_listener,
         status_listener,
         descriptor_path,
         attach_path: instance_path,
+        status_path,
     })
 }
 
@@ -275,6 +283,10 @@ fn child_process_group(child_pid: u32) -> Result<u32, LaunchError> {
         .map(|p| p.as_raw() as u32)
         .map_err(|e| LaunchError::Io(std::io::Error::from_raw_os_error(e as i32)))
 }
+
+/// Bound on the synchronous reap in [`LaunchCleanup::drop`] — a `SIGKILL`'d
+/// just-spawned child dies promptly, so this only caps a pathological (D-state) wait.
+const CLEANUP_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Unwinds a partially-completed launch on any failure: kills + reaps the spawned
 /// child (so it is never orphaned) and unlinks the created descriptor/socket files.
@@ -319,7 +331,19 @@ impl Drop for LaunchCleanup {
             use nix::sys::signal::{killpg, Signal};
             use nix::unistd::Pid;
             let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-            let _ = child.wait();
+            // Bounded reap: Drop is sync (no async timeout), but a blocking wait() on a
+            // wedged (D-state) child must not hang this guard. Poll try_wait with a
+            // deadline; on timeout, give up — the SIGKILL'd child is reaped by init
+            // once the failing daemon exits (a std Child drop never blocks).
+            let deadline = std::time::Instant::now() + CLEANUP_REAP_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    _ => break, // reaped, errored, or timed out
+                }
+            }
         }
         for path in &self.paths {
             let _ = std::fs::remove_file(path);

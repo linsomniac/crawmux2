@@ -11,6 +11,10 @@ pub mod coordinator;
 #[cfg(unix)]
 pub mod supervisor;
 
+// Graceful session teardown: signal/grace/kill, reap, exit_reason (M2 line 58).
+#[cfg(unix)]
+pub mod teardown;
+
 // Child spawn configuration: program kind, env, size (M2 line 56 / §4.4).
 #[cfg(unix)]
 pub mod launch;
@@ -30,3 +34,7 @@ pub mod pty;
 // The PtyIo read/write loop: master <-> VT engine + input (M2 line 57 / §4.2/§7.1).
 #[cfg(unix)]
 pub mod pty_io;
+
+// The bounded host-local raw-PTY-output ring buffer (M2 line 58 / §4.5).
+#[cfg(unix)]
+pub mod output_ring;

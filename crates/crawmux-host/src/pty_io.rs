@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 
 use crawmux_vt::VtBackend;
 
+use crate::output_ring::OutputRing;
+
 /// Read chunk size for draining the PTY master.
 const READ_BUF: usize = 8192;
 
@@ -38,10 +40,21 @@ const MAX_OUTBOUND: usize = 1 << 20; // 1 MiB
 /// down, rather than letting a child OOM the host (§13).
 const OUTBOUND_HARD_CAP: usize = 16 << 20; // 16 MiB
 
+/// What [`PtyIo::run`] yields when the session ends (master EOF): the VT backend
+/// with its final grid, and the host-local ring buffer of recent raw output.
+pub struct PtyOutcome<B> {
+    /// The VT backend (its grid is the authoritative final screen).
+    pub backend: B,
+    /// The host-local raw-output ring (§4.5) — reviewable via attach, never shipped.
+    pub output: OutputRing,
+}
+
 /// The PTY read/write loop over the master fd + the VT engine.
 pub struct PtyIo<B: VtBackend> {
     master: AsyncFd<OwnedFd>,
     backend: B,
+    /// Host-local ring of recent raw PTY output (§4.5).
+    output: OutputRing,
 }
 
 impl<B: VtBackend> PtyIo<B> {
@@ -50,7 +63,11 @@ impl<B: VtBackend> PtyIo<B> {
     pub fn new(master: OwnedFd, backend: B) -> io::Result<Self> {
         set_nonblocking(master.as_raw_fd())?;
         let master = AsyncFd::with_interest(master, Interest::READABLE | Interest::WRITABLE)?;
-        Ok(Self { master, backend })
+        Ok(Self {
+            master,
+            backend,
+            output: OutputRing::default(),
+        })
     }
 
     /// Run until the master reaches EOF (the child exited), returning the backend
@@ -68,7 +85,7 @@ impl<B: VtBackend> PtyIo<B> {
     // OUTBOUND_HARD_CAP ceiling (run errors → Supervisor teardown, no host OOM), and
     // the select! is deliberately NOT `biased` so continuous program output cannot
     // starve viewer input (a user must be able to ^C through a runaway output burst).
-    pub async fn run(mut self, mut input: mpsc::Receiver<Vec<u8>>) -> io::Result<B> {
+    pub async fn run(mut self, mut input: mpsc::Receiver<Vec<u8>>) -> io::Result<PtyOutcome<B>> {
         use std::collections::VecDeque;
         let mut buf = vec![0u8; READ_BUF];
         let mut outbound: VecDeque<u8> = VecDeque::new();
@@ -119,6 +136,8 @@ impl<B: VtBackend> PtyIo<B> {
                     if n == 0 {
                         break; // EOF — the slave closed (pipe/socket-like fd)
                     }
+                    // Capture the raw output host-locally (§4.5) before parsing it.
+                    self.output.push(&buf[..n]);
                     let response = self.backend.feed_bytes(&buf[..n]);
                     // Preflight the cap BEFORE extending, so `outbound` is a literal
                     // hard bound that even a single oversized response cannot breach.
@@ -141,7 +160,10 @@ impl<B: VtBackend> PtyIo<B> {
                 }
             }
         }
-        Ok(self.backend)
+        Ok(PtyOutcome {
+            backend: self.backend,
+            output: self.output,
+        })
     }
 }
 
@@ -347,8 +369,8 @@ mod tests {
         }
         let (_tx, rx) = mpsc::channel(8);
         let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24)).unwrap();
-        let mut backend = io.run(rx).await.expect("EIO/EOF must be a clean exit");
-        let snap = backend.snapshot();
+        let mut outcome = io.run(rx).await.expect("EIO/EOF must be a clean exit");
+        let snap = outcome.backend.snapshot();
         assert_eq!(snap.cells[0].glyph, "h", "buffered output reached the grid");
         assert_eq!(snap.cells[1].glyph, "i");
     }
@@ -366,13 +388,19 @@ mod tests {
         drop(child_std); // close → master will EOF after draining "Hello"
 
         let io = PtyIo::new(master, Vt100Backend::new(80, 24)).unwrap();
-        let mut backend = io.run(rx).await.unwrap();
+        let mut outcome = io.run(rx).await.unwrap();
 
-        let snap = backend.snapshot();
+        let snap = outcome.backend.snapshot();
         let row0: String = (0..5)
             .map(|c| snap.cells[c].glyph.as_str())
             .collect::<Vec<_>>()
             .join("");
         assert_eq!(row0, "Hello", "the program output reached the engine grid");
+        // The raw output was also captured host-locally in the ring (§4.5).
+        assert_eq!(
+            outcome.output.contents(),
+            b"Hello",
+            "the raw output reached the host-local ring buffer"
+        );
     }
 }
