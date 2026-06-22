@@ -7,6 +7,10 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// Safe AF_UNIX socket binding + peer-cred (M2 line 56 / §13).
+#[cfg(unix)]
+pub mod socket;
+
 // §4.5 daemonization: setsid double-fork + readiness pipe (M2 line 55).
 #[cfg(unix)]
 pub mod daemonize;
