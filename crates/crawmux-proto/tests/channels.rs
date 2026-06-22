@@ -9,6 +9,7 @@
 use std::fmt::Debug;
 
 use crawmux_core::ids::InstanceId;
+use crawmux_core::input::{InputEvent, KeyCode, KeyKind, Modifiers};
 use crawmux_core::wire::host_coord::{CoordToHost, HostToCoord};
 use crawmux_core::wire::viewer_coord::{CoordToViewer, ViewerToCoord};
 use crawmux_core::wire::viewer_host::{HostToViewer, ViewerToHost};
@@ -56,4 +57,26 @@ fn viewer_coord_channel_round_trips_in_both_codecs() {
 fn viewer_host_channel_round_trips_in_both_codecs() {
     roundtrip(&ViewerToHost::Detach);
     roundtrip(&HostToViewer::Bell);
+}
+
+#[test]
+fn input_event_key_and_paste_round_trip_in_both_codecs() {
+    // §9.3 InputEvent — the Key/Paste framing carried by ViewerToHost::Input.
+    roundtrip(&InputEvent::Key {
+        code: KeyCode::Char("a".into()),
+        mods: Modifiers::CTRL | Modifiers::SHIFT,
+        kind: KeyKind::Press,
+    });
+    roundtrip(&InputEvent::Key {
+        code: KeyCode::Enter,
+        mods: Modifiers::empty(),
+        kind: KeyKind::Press,
+    });
+    // The bracketed-paste sequence (the host coalesces the chunks; reassembly is the
+    // line-67 DoD).
+    roundtrip(&InputEvent::PasteBegin);
+    roundtrip(&InputEvent::PasteChunk {
+        text: "héllo, paste".into(),
+    });
+    roundtrip(&InputEvent::PasteEnd);
 }

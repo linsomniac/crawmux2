@@ -6,6 +6,7 @@
 
 pub mod codec;
 pub mod hello;
+pub mod status;
 
 /// The wire protocol **major** version. A mismatch is a hard, typed rejection at
 /// `Hello` (§9 version policy: exact major match, per channel).
