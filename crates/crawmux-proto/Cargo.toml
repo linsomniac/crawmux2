@@ -9,6 +9,12 @@ repository.workspace = true
 
 [dependencies]
 crawmux-core.workspace = true
+serde.workspace = true
+# Wire body codecs: postcard (compact binary default) + serde_json (--debug-protocol).
+postcard.workspace = true
+serde_json.workspace = true
+# u32-BE length-delimited framing for the connection-oriented channels (§9).
+tokio-util.workspace = true
 
 [dev-dependencies]
 
