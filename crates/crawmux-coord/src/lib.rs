@@ -5,9 +5,11 @@
 //! demultiplexed by `Hello.channel` (line 70); the in-memory **Registry** +
 //! connection-bound reservations + the real **HostHandler** (line 71); and the durable
 //! **SQLite [`store`]** — schema creation + `PRAGMA user_version` migration scaffolding
-//! (line 72). Still to come: the lifecycle marker + startup load, store ops, election,
-//! liveness/Reconciler, ViewerHandler, AttentionModel, and the host-side
-//! `CoordinatorClient`.
+//! (line 72), the **lifecycle marker** (FinalizeExited / restart-load / id-no-reuse, line 73),
+//! and the **status-history store ops** (append/GetHistory/retention + persist-detail
+//! migration + the network-FS persistence policy, line 74). Still to come: the
+//! startup load-into-Registry + election, liveness/Reconciler, ViewerHandler,
+//! AttentionModel, and the host-side `CoordinatorClient`.
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
@@ -35,4 +37,4 @@ pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]
 pub use serve::{handshake, serve_accept_loop, HandshakeOutcome, Routed};
 #[cfg(unix)]
-pub use store::{InstanceRow, Lifecycle, Store, StoreError};
+pub use store::{EffectivePersist, InstanceRow, Lifecycle, StatusEvent, Store, StoreError};

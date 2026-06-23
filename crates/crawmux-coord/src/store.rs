@@ -6,7 +6,7 @@
 //! reloads only `active`/`lingering` rows into the dashboard; `finalized` rows are
 //! retained **solely** for id-no-reuse + audit (the lifecycle marker — line 73).
 //!
-//! ## What this module owns (M4 lines 72–73)
+//! ## What this module owns (M4 lines 72–74)
 //! - **Line 72** — schema **creation + versioning**: the three tables (`instances`,
 //!   `notes`, `status_events`), the `PRAGMA user_version` migration runner, and the
 //!   secure on-disk footprint (0600 DB inside the 0700 state dir, §13).
@@ -14,10 +14,14 @@
 //!   [`Store::finalize_exited`] / [`Store::load_dashboard`] (active + lingering only) /
 //!   [`Store::get_instance`] / [`Store::contains_instance`] (id-no-reuse). A `finalized`
 //!   row is immutable in SQL, so a dismissed session can never be resurrected.
+//! - **Line 74** — status-history **store ops** + the persistence policy:
+//!   [`Store::append_status_event`] / [`Store::get_history`] / [`Store::prune_history`]
+//!   (retention), the first **additive migration** (0002: the opt-in `persist-detail`
+//!   column, length-capped), and the §13 network-FS check ([`Store::effective_persist`]
+//!   forces `persist-argv`/`persist-detail` off on a network filesystem).
 //!
-//! The remaining store *operations* — `GetHistory`, retention, the `persist-argv`/
-//! `persist-detail` switches (line 74) — and the load-into-Registry + daemon wiring on
-//! startup (line 75) land in later M4 items, building on this verified schema.
+//! The load-into-Registry + daemon wiring on startup (line 75) — and the host/viewer
+//! handlers that call these ops (76/77/80) — land in later M4 items.
 //!
 //! ## Field mapping (Registry ↔ wire ↔ SQLite), spec §12
 //! `started_at` = `first_seen`; `last_activity_at` = `last_seen`; `status` =
@@ -121,12 +125,30 @@ CREATE INDEX idx_status_events_instance
     ON status_events (host_id, instance_id, id);
 ";
 
+/// Migration 0002 (line 74): the opt-in `persist-detail` column. **Released — do not
+/// edit.** A nullable `status_events.detail` (default off, §12/§13): when `persist-detail`
+/// is enabled the Coordinator stores a length-capped ([`MAX_DETAIL_BYTES`]) hook detail
+/// here; otherwise it stays NULL. `ALTER TABLE … ADD COLUMN` is the canonical additive
+/// migration — proof the [`MIGRATIONS`] scaffolding extends without touching 0001.
+const MIGRATION_0002_PERSIST_DETAIL: &str = "ALTER TABLE status_events ADD COLUMN detail TEXT;";
+
 /// The append-only migration list. **GLOBAL RULE: never edit a released entry — only
 /// append.** The last entry's `version` is the current schema version.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_0001_BASELINE,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_0001_BASELINE,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_0002_PERSIST_DETAIL,
+    },
+];
+
+/// The byte cap for a persisted `status_events.detail` (§13: detail can carry secrets, so
+/// it is length-capped before persistence — operator decision: 2048, matching the
+/// terminal-title cap). Capping is on a UTF-8 char boundary (never splits a code point).
+const MAX_DETAIL_BYTES: usize = 2048;
 
 /// What can go wrong opening the Store. All variants fail closed (no partially-built
 /// or insecure database is ever returned).
@@ -238,6 +260,11 @@ impl From<rusqlite::Error> for StoreError {
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    /// `Some(fs_name)` if the DB lives on a network filesystem (NFS/SMB/…), where 0600
+    /// mode bits may not be honored and there is no peer-cred backstop (§13). Detected
+    /// once at [`Store::open`]; drives [`Store::effective_persist`] (auto-disable the
+    /// secret-bearing `persist-argv`/`persist-detail` opt-ins there).
+    network_fs: Option<&'static str>,
 }
 
 impl Store {
@@ -267,7 +294,26 @@ impl Store {
         let mut conn = Connection::open_with_flags(&path, flags)?;
         apply_migrations(&mut conn)?;
 
-        Ok(Self { conn, path })
+        // 4. §13 network-FS check: the durable 0600 files have no peer-cred backstop and
+        //    their mode bits may be unhonored on NFS/SMB/etc. Warn at startup; the
+        //    secret-bearing persist-argv/persist-detail opt-ins are auto-disabled via
+        //    `effective_persist`.
+        let network_fs = fsval::network_fs_warning(&path);
+        if let Some(fs) = network_fs {
+            tracing::warn!(
+                filesystem = fs,
+                path = %path.display(),
+                "coordinator database is on a network filesystem ({fs}): 0600 mode bits \
+                 may not be honored and there is no peer-cred backstop; persist-argv and \
+                 persist-detail are disabled (§13)"
+            );
+        }
+
+        Ok(Self {
+            conn,
+            path,
+            network_fs,
+        })
     }
 
     /// The applied schema version (`PRAGMA user_version`) — equal to the latest
@@ -377,6 +423,110 @@ impl Store {
         let mut stmt = self.conn.prepare(EXISTS_INSTANCE)?;
         Ok(stmt.exists(rusqlite::params![host_id, instance_id])?)
     }
+
+    // ----- status-event history (line 74) -----
+
+    /// Append a status-history event (§12 `status_events`). `ts` is the Coordinator's own
+    /// wall clock at receipt (§79). `detail` is stored **only** when `persist-detail` is
+    /// in effect (the caller passes `None` otherwise, §12/§13); when present it is
+    /// length-capped to `MAX_DETAIL_BYTES` (2048) on a UTF-8 boundary before persistence.
+    pub fn append_status_event(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+        ts: i64,
+        status: &str,
+        detail: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let capped = detail.map(cap_detail);
+        self.conn.execute(
+            INSERT_STATUS_EVENT,
+            rusqlite::params![host_id, instance_id, ts, status, capped],
+        )?;
+        Ok(())
+    }
+
+    /// Read an instance's status history in **chronological** order (oldest → newest, by
+    /// the monotonic append `id` = receipt order, §79). `limit` keeps only the **most
+    /// recent** N events (still returned chronologically); `None` returns the full history.
+    pub fn get_history(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<StatusEvent>, StoreError> {
+        // `LIMIT -1` is "no limit" in SQLite; selecting newest-first + reversing yields the
+        // most-recent N in chronological order in one query.
+        let lim: i64 = limit.map_or(-1, i64::from);
+        let mut stmt = self.conn.prepare(SELECT_HISTORY)?;
+        let mut rows = stmt.query(rusqlite::params![host_id, instance_id, lim])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(read_status_event(row)?);
+        }
+        out.reverse(); // newest-first query → chronological
+        Ok(out)
+    }
+
+    /// Prune an instance's status history per the retention policy (§12, "keep N days /
+    /// M events per instance"): delete events older than `retention_days` **and** any
+    /// beyond the most-recent `retention_events`. A `None` bound is unbounded for that
+    /// dimension. `now_ms` is the Coordinator wall clock. Returns the rows deleted.
+    ///
+    /// Both passes run in a **single transaction** so a prune is all-or-nothing (no
+    /// half-pruned intermediate state if interrupted).
+    pub fn prune_history(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+        retention_days: Option<u32>,
+        retention_events: Option<u32>,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        // `unchecked_transaction` works on `&self` (Store methods are `&self` and the
+        // connection is confined to one task, so there is no nested transaction).
+        let tx = self.conn.unchecked_transaction()?;
+        let mut deleted = 0;
+        if let Some(days) = retention_days {
+            let cutoff = now_ms.saturating_sub(i64::from(days).saturating_mul(MS_PER_DAY));
+            deleted += tx.execute(
+                DELETE_HISTORY_BY_AGE,
+                rusqlite::params![host_id, instance_id, cutoff],
+            )?;
+        }
+        if let Some(max_events) = retention_events {
+            deleted += tx.execute(
+                DELETE_HISTORY_BY_COUNT,
+                rusqlite::params![host_id, instance_id, i64::from(max_events)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    // ----- persistence policy (§13 network-FS, line 74) -----
+
+    /// `Some(fs_name)` if the DB lives on a network filesystem (NFS/SMB/…); `None` if
+    /// local. Detected once at [`Self::open`].
+    #[must_use]
+    pub fn network_fs_warning(&self) -> Option<&'static str> {
+        self.network_fs
+    }
+
+    /// The persistence opt-ins actually in effect, applying the §13 network-FS override:
+    /// on a network filesystem the secret-bearing `persist-argv`/`persist-detail` are
+    /// forced **off** (their durable 0600 files have no mode-bit/peer-cred guarantee
+    /// there). The caller (daemon/handlers) uses these effective flags, not the raw config.
+    #[must_use]
+    pub fn effective_persist(&self, persist_argv: bool, persist_detail: bool) -> EffectivePersist {
+        let (persist_argv, persist_detail) =
+            effective_persist_flags(self.network_fs, persist_argv, persist_detail);
+        EffectivePersist {
+            persist_argv,
+            persist_detail,
+            network_fs: self.network_fs,
+        }
+    }
 }
 
 /// The `instances` columns [`read_instance_row`] reads (by name, so SELECT order is
@@ -422,10 +572,40 @@ const FINALIZE_EXITED: &str = "\
 UPDATE instances SET lifecycle = 'finalized', finalized_at = ?3
 WHERE host_id = ?1 AND instance_id = ?2 AND lifecycle != 'finalized'";
 
+const INSERT_STATUS_EVENT: &str = "\
+INSERT INTO status_events (host_id, instance_id, ts, status, detail)
+VALUES (?1, ?2, ?3, ?4, ?5)";
+
+/// Newest-first (so `LIMIT` keeps the most recent N); [`Store::get_history`] reverses to
+/// chronological. `?3 = -1` means "no limit" in SQLite.
+const SELECT_HISTORY: &str = "\
+SELECT ts, status, detail FROM status_events
+WHERE host_id = ?1 AND instance_id = ?2
+ORDER BY id DESC LIMIT ?3";
+
+const DELETE_HISTORY_BY_AGE: &str = "\
+DELETE FROM status_events
+WHERE host_id = ?1 AND instance_id = ?2 AND ts < ?3";
+
+/// Keep only the most-recent `?3` events (by append `id`) for this instance.
+const DELETE_HISTORY_BY_COUNT: &str = "\
+DELETE FROM status_events
+WHERE host_id = ?1 AND instance_id = ?2 AND id NOT IN (
+    SELECT id FROM status_events
+    WHERE host_id = ?1 AND instance_id = ?2
+    ORDER BY id DESC LIMIT ?3
+)";
+
+/// Milliseconds per day, for the age-based retention cutoff.
+const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `Connection` isn't `Debug`; surface the durable identity instead.
-        f.debug_struct("Store").field("path", &self.path).finish()
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("network_fs", &self.network_fs)
+            .finish()
     }
 }
 
@@ -488,6 +668,27 @@ pub struct InstanceRow {
     pub finalized_at: Option<i64>,
 }
 
+/// One persisted `status_events` row (a status-history entry). `ts` is epoch-ms in the
+/// Coordinator wall-clock domain (§79); `detail` is present only when `persist-detail`
+/// was on at write time (length-capped to `MAX_DETAIL_BYTES` = 2048), else `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEvent {
+    pub ts: i64,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+/// The persistence opt-ins in effect for this Store, after the §13 network-FS override
+/// (returned by [`Store::effective_persist`]). On a network filesystem both
+/// secret-bearing opt-ins are forced **off** regardless of config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectivePersist {
+    pub persist_argv: bool,
+    pub persist_detail: bool,
+    /// The network-FS name if the override applied (for the caller to surface), else `None`.
+    pub network_fs: Option<&'static str>,
+}
+
 /// Pre-create the DB file at mode 0600 without following a symlink at the final
 /// component (`O_NOFOLLOW` → fails closed if it is one). Never truncates an existing
 /// database; tightens the mode to 0600 in case an older build created it looser. This
@@ -546,6 +747,45 @@ fn read_instance_row(row: &rusqlite::Row<'_>) -> Result<InstanceRow, StoreError>
         lifecycle,
         finalized_at,
     })
+}
+
+/// Build a [`StatusEvent`] from a query row (`ts`, `status`, `detail` by name).
+fn read_status_event(row: &rusqlite::Row<'_>) -> Result<StatusEvent, StoreError> {
+    Ok(StatusEvent {
+        ts: row.get("ts")?,
+        status: row.get("status")?,
+        detail: row.get("detail")?,
+    })
+}
+
+/// Length-cap a persisted `detail` to [`MAX_DETAIL_BYTES`] on a UTF-8 char boundary
+/// (never splits a code point), so an over-long secret-capable payload is bounded on disk
+/// (§13). Returns a borrow when already within the cap.
+fn cap_detail(detail: &str) -> &str {
+    if detail.len() <= MAX_DETAIL_BYTES {
+        return detail;
+    }
+    // Walk back to the last char boundary at or before the cap.
+    let mut end = MAX_DETAIL_BYTES;
+    while end > 0 && !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
+}
+
+/// The §13 network-FS persistence override: on a network filesystem (`network_fs.is_some()`)
+/// the secret-bearing `persist-argv`/`persist-detail` opt-ins are forced **off**; locally
+/// they pass through unchanged. A pure function so the policy is unit-testable.
+fn effective_persist_flags(
+    network_fs: Option<&str>,
+    persist_argv: bool,
+    persist_detail: bool,
+) -> (bool, bool) {
+    if network_fs.is_some() {
+        (false, false)
+    } else {
+        (persist_argv, persist_detail)
+    }
 }
 
 /// Verify the migration list is `1, 2, …, n` (contiguous, ascending, from 1) — the
@@ -905,6 +1145,7 @@ mod tests {
         Store {
             conn,
             path: PathBuf::from(":memory:"),
+            network_fs: None,
         }
     }
 
@@ -1129,6 +1370,246 @@ mod tests {
             s.get_instance("h", "liveTs"),
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    // ----- status-history + persistence-policy tests (line 74) -----
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!(
+            "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    #[test]
+    fn migration_0002_adds_the_detail_column() {
+        let mut conn = fresh_conn();
+        let v = apply_migrations(&mut conn).unwrap();
+        assert_eq!(
+            v, 2,
+            "the additive persist-detail migration bumps to version 2"
+        );
+        assert!(
+            column_names(&conn, "status_events").contains(&"detail".to_string()),
+            "migration 0002 adds status_events.detail"
+        );
+    }
+
+    #[test]
+    fn an_existing_v1_database_upgrades_to_v2_preserving_rows() {
+        // Simulate a real on-disk v1 DB (only migration 0001 applied), with a pre-v2
+        // status_events row that has no `detail` column, then upgrade.
+        let mut conn = fresh_conn();
+        let v1 = run_migrations(&mut conn, &MIGRATIONS[..1]).unwrap();
+        assert_eq!(v1, 1);
+        assert!(!column_names(&conn, "status_events").contains(&"detail".to_string()));
+        conn.execute(
+            "INSERT INTO status_events (host_id, instance_id, ts, status)
+             VALUES ('h', 'a', 10, 'working')",
+            [],
+        )
+        .unwrap();
+
+        // Upgrade v1 → v2 (the additive migration runs; v1 is skipped).
+        let v2 = apply_migrations(&mut conn).unwrap();
+        assert_eq!(v2, 2);
+        assert!(column_names(&conn, "status_events").contains(&"detail".to_string()));
+        // The pre-existing row survived and its new `detail` reads NULL.
+        let (status, detail): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, detail FROM status_events WHERE host_id='h' AND instance_id='a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "working");
+        assert_eq!(detail, None, "back-filled column is NULL on the old row");
+    }
+
+    #[test]
+    fn append_and_get_history_is_chronological() {
+        let s = in_memory_store();
+        s.append_status_event("h", "a", 100, "starting", None)
+            .unwrap();
+        s.append_status_event("h", "a", 200, "working", None)
+            .unwrap();
+        s.append_status_event("h", "a", 300, "idle", None).unwrap();
+        // A different instance's events must not leak in.
+        s.append_status_event("h", "b", 150, "working", None)
+            .unwrap();
+
+        let hist = s.get_history("h", "a", None).unwrap();
+        let statuses: Vec<&str> = hist.iter().map(|e| e.status.as_str()).collect();
+        assert_eq!(statuses, vec!["starting", "working", "idle"]);
+        assert_eq!(
+            hist.iter().map(|e| e.ts).collect::<Vec<_>>(),
+            vec![100, 200, 300]
+        );
+    }
+
+    #[test]
+    fn get_history_limit_returns_the_most_recent_in_chronological_order() {
+        let s = in_memory_store();
+        for (i, st) in ["s0", "s1", "s2", "s3", "s4"].iter().enumerate() {
+            s.append_status_event("h", "a", 100 + i as i64, st, None)
+                .unwrap();
+        }
+        let hist = s.get_history("h", "a", Some(2)).unwrap();
+        let statuses: Vec<&str> = hist.iter().map(|e| e.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            vec!["s3", "s4"],
+            "two most-recent, still chronological"
+        );
+    }
+
+    #[test]
+    fn append_status_event_persists_and_caps_detail() {
+        let s = in_memory_store();
+        // 1000 × '€' (3 bytes each) = 3000 bytes, over the 2048 cap.
+        let big: String = "€".repeat(1000);
+        s.append_status_event("h", "a", 1, "working", Some(&big))
+            .unwrap();
+        s.append_status_event("h", "a", 2, "idle", None).unwrap();
+
+        let hist = s.get_history("h", "a", None).unwrap();
+        let d0 = hist[0].detail.as_ref().unwrap();
+        assert!(
+            d0.len() <= MAX_DETAIL_BYTES,
+            "detail capped to {MAX_DETAIL_BYTES}"
+        );
+        assert!(
+            d0.chars().all(|c| c == '€'),
+            "cap is UTF-8 boundary-safe (no split code point)"
+        );
+        assert!(
+            big.starts_with(d0.as_str()),
+            "cap is a prefix of the original"
+        );
+        assert_eq!(hist[1].detail, None, "None detail stays NULL");
+    }
+
+    #[test]
+    fn prune_history_by_age_drops_old_events() {
+        let s = in_memory_store();
+        let now = 10 * MS_PER_DAY;
+        s.append_status_event("h", "a", now - 5 * MS_PER_DAY, "old", None)
+            .unwrap();
+        s.append_status_event("h", "a", now - 2 * MS_PER_DAY, "recent", None)
+            .unwrap();
+        // Keep 3 days; the 5-day-old event is pruned, the 2-day-old kept.
+        let deleted = s.prune_history("h", "a", Some(3), None, now).unwrap();
+        assert_eq!(deleted, 1);
+        let statuses: Vec<String> = s
+            .get_history("h", "a", None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(statuses, vec!["recent"]);
+    }
+
+    #[test]
+    fn prune_history_by_count_keeps_most_recent() {
+        let s = in_memory_store();
+        for i in 0..5 {
+            s.append_status_event("h", "a", 100 + i, &format!("s{i}"), None)
+                .unwrap();
+        }
+        let deleted = s.prune_history("h", "a", None, Some(2), 0).unwrap();
+        assert_eq!(deleted, 3);
+        let statuses: Vec<String> = s
+            .get_history("h", "a", None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(statuses, vec!["s3", "s4"]);
+    }
+
+    #[test]
+    fn prune_history_with_no_bounds_keeps_everything() {
+        let s = in_memory_store();
+        for i in 0..4 {
+            s.append_status_event("h", "a", 100 + i, "s", None).unwrap();
+        }
+        assert_eq!(s.prune_history("h", "a", None, None, 0).unwrap(), 0);
+        assert_eq!(s.get_history("h", "a", None).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn prune_history_is_isolated_to_the_target_instance() {
+        // Pruning (h,a) must not touch a sibling instance (h,b) or another host (h2,a).
+        let s = in_memory_store();
+        for i in 0..5 {
+            s.append_status_event("h", "a", 100 + i, "a", None).unwrap();
+            s.append_status_event("h", "b", 100 + i, "b", None).unwrap();
+            s.append_status_event("h2", "a", 100 + i, "c", None)
+                .unwrap();
+        }
+        // Both bounds, only against (h,a).
+        let deleted = s
+            .prune_history("h", "a", Some(1), Some(2), 100 + 4)
+            .unwrap();
+        assert_eq!(deleted, 3, "5 → keep most-recent 2 of (h,a)");
+        assert_eq!(s.get_history("h", "a", None).unwrap().len(), 2);
+        assert_eq!(
+            s.get_history("h", "b", None).unwrap().len(),
+            5,
+            "sibling instance untouched"
+        );
+        assert_eq!(
+            s.get_history("h2", "a", None).unwrap().len(),
+            5,
+            "other host untouched"
+        );
+    }
+
+    #[test]
+    fn effective_persist_flags_pass_through_locally_but_disable_on_network_fs() {
+        // Local: untouched.
+        assert_eq!(effective_persist_flags(None, true, true), (true, true));
+        assert_eq!(effective_persist_flags(None, false, true), (false, true));
+        // Network FS: both forced off regardless of config.
+        assert_eq!(
+            effective_persist_flags(Some("NFS"), true, true),
+            (false, false)
+        );
+        assert_eq!(
+            effective_persist_flags(Some("CIFS/SMB"), true, false),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn effective_persist_applies_the_network_fs_override() {
+        // Local store (in_memory has network_fs = None): config honored.
+        let local = in_memory_store();
+        let eff = local.effective_persist(true, true);
+        assert_eq!(
+            (eff.persist_argv, eff.persist_detail, eff.network_fs),
+            (true, true, None)
+        );
+        assert!(local.network_fs_warning().is_none());
+
+        // A store that detected a network FS: both disabled, warning surfaced.
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let netfs = Store {
+            conn,
+            path: PathBuf::from(":memory:"),
+            network_fs: Some("NFS"),
+        };
+        let eff = netfs.effective_persist(true, true);
+        assert_eq!(
+            (eff.persist_argv, eff.persist_detail, eff.network_fs),
+            (false, false, Some("NFS"))
+        );
+        assert_eq!(netfs.network_fs_warning(), Some("NFS"));
     }
 
     // ----- on-disk security tests (need a secure 0700 base; skip if absent) -----
