@@ -17,6 +17,9 @@ tokio-util = { workspace = true }
 futures = { workspace = true }
 tracing.workspace = true
 thiserror.workspace = true
+# The durable record (spec §12, D11): embedded SQLite, `bundled` so the build is
+# self-contained (no system libsqlite3 / version skew).
+rusqlite = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

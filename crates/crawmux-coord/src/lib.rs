@@ -1,11 +1,13 @@
 //! `crawmux-coord` — the Coordinator: Registry, Store (rusqlite), Host/Viewer
 //! handlers, AttentionModel, Reconciler, and election (impl-guide §2; spec §5).
 //!
-//! M4 line 70 (current): the **detached daemon** + the **single accept loop on
-//! `coord.sock`**, demultiplexed by the `Hello.channel` into the host/viewer handlers
-//! (which are stubs until lines 71/77). The Registry, SQLite Store, election, liveness,
-//! Reconciler, AttentionModel, and the host-side `CoordinatorClient` land in the
-//! following M4 items.
+//! M4 so far: the **detached daemon** + the **single accept loop on `coord.sock`**
+//! demultiplexed by `Hello.channel` (line 70); the in-memory **Registry** +
+//! connection-bound reservations + the real **HostHandler** (line 71); and the durable
+//! **SQLite [`store`]** — schema creation + `PRAGMA user_version` migration scaffolding
+//! (line 72). Still to come: the lifecycle marker + startup load, store ops, election,
+//! liveness/Reconciler, ViewerHandler, AttentionModel, and the host-side
+//! `CoordinatorClient`.
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
@@ -21,6 +23,8 @@ pub mod handlers;
 pub mod registry;
 #[cfg(unix)]
 pub mod serve;
+#[cfg(unix)]
+pub mod store;
 
 #[cfg(unix)]
 pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};
@@ -30,3 +34,5 @@ pub use daemon::{detach_and_serve, DetachOutcome};
 pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]
 pub use serve::{handshake, serve_accept_loop, HandshakeOutcome, Routed};
+#[cfg(unix)]
+pub use store::{Store, StoreError};
