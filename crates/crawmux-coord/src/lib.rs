@@ -35,4 +35,4 @@ pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]
 pub use serve::{handshake, serve_accept_loop, HandshakeOutcome, Routed};
 #[cfg(unix)]
-pub use store::{Store, StoreError};
+pub use store::{InstanceRow, Lifecycle, Store, StoreError};

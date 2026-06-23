@@ -6,14 +6,18 @@
 //! reloads only `active`/`lingering` rows into the dashboard; `finalized` rows are
 //! retained **solely** for id-no-reuse + audit (the lifecycle marker — line 73).
 //!
-//! ## What this module owns (M4 line 72)
-//! Schema **creation + versioning** only: the three tables ([`instances`], [`notes`],
-//! [`status_events`]), the `PRAGMA user_version` migration runner, and the secure
-//! on-disk footprint (0600 DB inside the 0700 state dir, §13). The store *operations*
-//! — `GetHistory`, retention, the `persist-argv`/`persist-detail` switches, and the
-//! load-into-Registry on startup — land in later M4 items (74/73); this module
-//! deliberately exposes only `open` + `schema_version` so those build on a verified,
-//! versioned schema.
+//! ## What this module owns (M4 lines 72–73)
+//! - **Line 72** — schema **creation + versioning**: the three tables (`instances`,
+//!   `notes`, `status_events`), the `PRAGMA user_version` migration runner, and the
+//!   secure on-disk footprint (0600 DB inside the 0700 state dir, §13).
+//! - **Line 73** — the **lifecycle marker** (HIGH-r7): [`Store::upsert_instance`] /
+//!   [`Store::finalize_exited`] / [`Store::load_dashboard`] (active + lingering only) /
+//!   [`Store::get_instance`] / [`Store::contains_instance`] (id-no-reuse). A `finalized`
+//!   row is immutable in SQL, so a dismissed session can never be resurrected.
+//!
+//! The remaining store *operations* — `GetHistory`, retention, the `persist-argv`/
+//! `persist-detail` switches (line 74) — and the load-into-Registry + daemon wiring on
+//! startup (line 75) land in later M4 items, building on this verified schema.
 //!
 //! ## Field mapping (Registry ↔ wire ↔ SQLite), spec §12
 //! `started_at` = `first_seen`; `last_activity_at` = `last_seen`; `status` =
@@ -33,11 +37,11 @@
 //!   (line 74), not the schema's.
 //!
 //! ## Migration discipline (GLOBAL RULE — data-loss risk)
-//! The schema is created in-code as an **append-only** list of [`Migration`]s keyed by
+//! The schema is created in-code as an **append-only** list of migrations keyed by
 //! `PRAGMA user_version`. **Never edit, reorder, or delete a released migration** — a
 //! shipped DB has already applied it; changing it would silently diverge real
 //! databases from the code. Schema changes are *only* ever a **new** migration
-//! appended to [`MIGRATIONS`] with the next version (additive DDL: `CREATE TABLE`,
+//! appended to the `MIGRATIONS` list with the next version (additive DDL: `CREATE TABLE`,
 //! `CREATE INDEX`, `ALTER TABLE … ADD COLUMN`).
 
 use std::fmt;
@@ -142,7 +146,7 @@ pub enum StoreError {
     /// The DB header's `user_version` is negative or out of `u32` range — a value this
     /// code never writes, so the file is corrupt or not a crawmux database. Refused.
     InvalidSchemaVersion { value: i64 },
-    /// The static [`MIGRATIONS`] list is not `1, 2, …, n` contiguous-ascending — a
+    /// The static `MIGRATIONS` list is not `1, 2, …, n` contiguous-ascending — a
     /// build/programming error caught before any DDL runs (fails closed in release too,
     /// so a mis-edited list can never half-apply or corrupt a real database).
     MalformedMigrations {
@@ -150,6 +154,15 @@ pub enum StoreError {
         found: u32,
         expected: u32,
     },
+    /// A row held a value violating an invariant the schema should guarantee (e.g. an
+    /// unknown `lifecycle` string the `CHECK` should have rejected, or a `finalized` row
+    /// with a NULL `finalized_at`). The DB is corrupt; refused rather than silently coerced.
+    Corrupt(String),
+    /// An [`InstanceRow`] passed to [`Store::upsert_instance`] is not a valid **live**
+    /// row (it is `Finalized`, or carries a `finalized_at` while non-finalized). Finalizing
+    /// is done only via [`Store::finalize_exited`]; rejected so a malformed/`NULL`-stamped
+    /// finalized tombstone can never be forged (§12 invariant).
+    InvalidInstanceRow(&'static str),
 }
 
 impl fmt::Display for StoreError {
@@ -179,6 +192,10 @@ impl fmt::Display for StoreError {
                 "internal error: MIGRATIONS[{index}] has version {found}, expected {expected} \
                  (the list must be 1, 2, …, n contiguous-ascending)"
             ),
+            Self::Corrupt(detail) => write!(f, "database is corrupt: {detail}"),
+            Self::InvalidInstanceRow(detail) => {
+                write!(f, "invalid instance row for upsert: {detail}")
+            }
         }
     }
 }
@@ -191,7 +208,9 @@ impl std::error::Error for StoreError {
             Self::Sqlite(e) => Some(e),
             Self::FutureSchema { .. }
             | Self::InvalidSchemaVersion { .. }
-            | Self::MalformedMigrations { .. } => None,
+            | Self::MalformedMigrations { .. }
+            | Self::Corrupt(_)
+            | Self::InvalidInstanceRow(_) => None,
         }
     }
 }
@@ -262,13 +281,211 @@ impl Store {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Persist (insert or refresh) a **live** instance row (§12). On a re-write of an
+    /// existing `(host_id, instance_id)` the durable `first_seen` is **preserved** (it is
+    /// stamped once, §79), while the live columns are refreshed. A `finalized` row is
+    /// **immutable** — the `WHERE lifecycle != 'finalized'` guard makes this a no-op, so a
+    /// stray write can never resurrect a dismissed session (HIGH-r7, enforced in SQL).
+    ///
+    /// The row must be **live** — `Active` or `Lingering` with **no** `finalized_at`
+    /// (else [`StoreError::InvalidInstanceRow`]). Finalizing is done **only** via
+    /// [`Self::finalize_exited`], which makes it the sole writer of `finalized` /
+    /// `finalized_at` — so the §12 invariant (`finalized` ⇔ `finalized_at` present) holds
+    /// by construction and a `NULL`-stamped tombstone can never be forged.
+    pub fn upsert_instance(&self, row: &InstanceRow) -> Result<(), StoreError> {
+        if row.lifecycle == Lifecycle::Finalized {
+            return Err(StoreError::InvalidInstanceRow(
+                "cannot upsert a finalized row — finalize via finalize_exited",
+            ));
+        }
+        if row.finalized_at.is_some() {
+            return Err(StoreError::InvalidInstanceRow(
+                "a live (active/lingering) row must not carry finalized_at",
+            ));
+        }
+        self.conn.execute(
+            UPSERT_INSTANCE,
+            rusqlite::params![
+                row.host_id,
+                row.instance_id,
+                row.name,
+                row.description,
+                row.manual_label,
+                row.program,
+                row.argv_repr,
+                row.cwd,
+                row.first_seen,
+                row.last_seen,
+                row.last_status,
+                row.exit_code,
+                row.lifecycle.as_str(),
+                row.finalized_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Mark an instance `finalized` + stamp `finalized_at` (the `FinalizeExited` path:
+    /// operator `Dismiss`, dashboard `x`, or linger-timeout — §11.4). Idempotent: a row
+    /// already `finalized` keeps its original `finalized_at` (the `lifecycle != 'finalized'`
+    /// guard). Returns `true` iff a matching non-finalized row was transitioned.
+    pub fn finalize_exited(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+        finalized_at: i64,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            FINALIZE_EXITED,
+            rusqlite::params![host_id, instance_id, finalized_at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Load the rows the dashboard restores on restart: **only `active`/`lingering`**
+    /// (`finalized` rows are retained for id-no-reuse/audit but never shown — §12),
+    /// ordered by the Coordinator-stamped `first_seen` (§79).
+    pub fn load_dashboard(&self) -> Result<Vec<InstanceRow>, StoreError> {
+        let mut stmt = self.conn.prepare(SELECT_DASHBOARD)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(read_instance_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch one instance row by key, regardless of lifecycle (`None` if absent). Used by
+    /// the restart load to apply persisted-metadata precedence (D17).
+    pub fn get_instance(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+    ) -> Result<Option<InstanceRow>, StoreError> {
+        let mut stmt = self.conn.prepare(SELECT_BY_KEY)?;
+        let mut rows = stmt.query(rusqlite::params![host_id, instance_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(read_instance_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `(host_id, instance_id)` exists in the durable record **at any lifecycle**
+    /// — the id-no-reuse check (a `finalized` row still protects its id, §12).
+    pub fn contains_instance(&self, host_id: &str, instance_id: &str) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(EXISTS_INSTANCE)?;
+        Ok(stmt.exists(rusqlite::params![host_id, instance_id])?)
+    }
 }
+
+/// The `instances` columns [`read_instance_row`] reads (by name, so SELECT order is
+/// irrelevant — the reads can't silently bind the wrong column).
+const SELECT_DASHBOARD: &str = "\
+SELECT host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
+       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at
+FROM instances
+WHERE lifecycle IN ('active', 'lingering')
+ORDER BY first_seen, instance_id";
+
+const SELECT_BY_KEY: &str = "\
+SELECT host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
+       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at
+FROM instances
+WHERE host_id = ?1 AND instance_id = ?2";
+
+const EXISTS_INSTANCE: &str =
+    "SELECT 1 FROM instances WHERE host_id = ?1 AND instance_id = ?2 LIMIT 1";
+
+/// Insert-or-refresh. `first_seen` is intentionally **absent** from the `DO UPDATE SET`
+/// (preserved across re-writes), and the `WHERE` makes a `finalized` row immutable.
+const UPSERT_INSTANCE: &str = "\
+INSERT INTO instances
+  (host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
+   first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+ON CONFLICT(host_id, instance_id) DO UPDATE SET
+   name = excluded.name,
+   description = excluded.description,
+   manual_label = excluded.manual_label,
+   program = excluded.program,
+   argv_repr = excluded.argv_repr,
+   cwd = excluded.cwd,
+   last_seen = excluded.last_seen,
+   last_status = excluded.last_status,
+   exit_code = excluded.exit_code,
+   lifecycle = excluded.lifecycle,
+   finalized_at = excluded.finalized_at
+WHERE instances.lifecycle != 'finalized'";
+
+const FINALIZE_EXITED: &str = "\
+UPDATE instances SET lifecycle = 'finalized', finalized_at = ?3
+WHERE host_id = ?1 AND instance_id = ?2 AND lifecycle != 'finalized'";
 
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `Connection` isn't `Debug`; surface the durable identity instead.
         f.debug_struct("Store").field("path", &self.path).finish()
     }
+}
+
+/// The persisted lifecycle of an instance row (§11.4/§12). `active` (live/running),
+/// `lingering` (EXITED but kept read-only-attachable), `finalized` (dismissed or
+/// linger-timed-out). **On restart only `active`/`lingering` are loaded into the
+/// dashboard**; `finalized` rows are retained solely for id-no-reuse + audit and are
+/// never shown or re-staled (the HIGH-r7 anti-resurrection guarantee).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    Active,
+    Lingering,
+    Finalized,
+}
+
+impl Lifecycle {
+    /// The on-disk string (matches the `instances.lifecycle` `CHECK`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Lingering => "lingering",
+            Self::Finalized => "finalized",
+        }
+    }
+
+    /// Map a column value back to the enum. An unknown string (which the `CHECK`
+    /// should make impossible) is treated as DB corruption and refused.
+    fn from_db_str(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "active" => Ok(Self::Active),
+            "lingering" => Ok(Self::Lingering),
+            "finalized" => Ok(Self::Finalized),
+            other => Err(StoreError::Corrupt(format!("unknown lifecycle {other:?}"))),
+        }
+    }
+}
+
+/// The durable projection of one `instances` row (spec §12). Plain primitives so the
+/// Store stays proto-free; the handler maps domain types (`HostId`/`InstanceId`/
+/// `Status`/`ArgvRepr`) ↔ these when persisting/loading. Timestamps are epoch-ms in the
+/// Coordinator wall-clock domain (§79); `name`/`description`/`manual_label` are the
+/// persisted operator metadata (D17 precedence is applied on load by the caller).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRow {
+    pub host_id: String,
+    pub instance_id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub manual_label: Option<String>,
+    pub program: String,
+    pub argv_repr: String,
+    pub cwd: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub last_status: String,
+    pub exit_code: Option<i64>,
+    pub lifecycle: Lifecycle,
+    /// Set iff `lifecycle == Finalized` (the §12 invariant); `None` otherwise.
+    pub finalized_at: Option<i64>,
 }
 
 /// Pre-create the DB file at mode 0600 without following a symlink at the final
@@ -297,6 +514,38 @@ fn precreate_db_file(path: &Path) -> std::io::Result<()> {
 fn user_version(conn: &Connection) -> Result<u32, StoreError> {
     let v: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(v).map_err(|_| StoreError::InvalidSchemaVersion { value: v })
+}
+
+/// Build an [`InstanceRow`] from a query row (columns read **by name**, so the SELECT's
+/// column order is irrelevant). Fails closed ([`StoreError::Corrupt`]) on an unknown
+/// `lifecycle` string or a row violating the §12 invariant (`finalized` ⇔ `finalized_at`
+/// present) — which the schema `CHECK` cannot express, so a tampered/corrupt DB is caught
+/// here rather than surfaced as a malformed record.
+fn read_instance_row(row: &rusqlite::Row<'_>) -> Result<InstanceRow, StoreError> {
+    let lifecycle = Lifecycle::from_db_str(&row.get::<_, String>("lifecycle")?)?;
+    let finalized_at: Option<i64> = row.get("finalized_at")?;
+    if (lifecycle == Lifecycle::Finalized) != finalized_at.is_some() {
+        return Err(StoreError::Corrupt(format!(
+            "lifecycle {:?} inconsistent with finalized_at {finalized_at:?}",
+            lifecycle.as_str()
+        )));
+    }
+    Ok(InstanceRow {
+        host_id: row.get("host_id")?,
+        instance_id: row.get("instance_id")?,
+        name: row.get("name")?,
+        description: row.get("description")?,
+        manual_label: row.get("manual_label")?,
+        program: row.get("program")?,
+        argv_repr: row.get("argv_repr")?,
+        cwd: row.get("cwd")?,
+        first_seen: row.get("first_seen")?,
+        last_seen: row.get("last_seen")?,
+        last_status: row.get("last_status")?,
+        exit_code: row.get("exit_code")?,
+        lifecycle,
+        finalized_at,
+    })
 }
 
 /// Verify the migration list is `1, 2, …, n` (contiguous, ascending, from 1) — the
@@ -646,6 +895,242 @@ mod tests {
         );
     }
 
+    // ----- lifecycle store-ops tests (line 73; in-memory, portable) -----
+
+    /// A migrated in-memory Store, for testing the lifecycle ops without the on-disk
+    /// secure-dir machinery (that path is covered by the on-disk tests below).
+    fn in_memory_store() -> Store {
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        apply_migrations(&mut conn).expect("migrate");
+        Store {
+            conn,
+            path: PathBuf::from(":memory:"),
+        }
+    }
+
+    fn make_row(host: &str, id: &str, first_seen: i64, lifecycle: Lifecycle) -> InstanceRow {
+        InstanceRow {
+            host_id: host.into(),
+            instance_id: id.into(),
+            name: Some("alpha".into()),
+            description: None,
+            manual_label: None,
+            program: "claude".into(),
+            argv_repr: "claude+3".into(),
+            cwd: "/w".into(),
+            first_seen,
+            last_seen: first_seen,
+            last_status: "working".into(),
+            exit_code: None,
+            lifecycle,
+            finalized_at: None,
+        }
+    }
+
+    #[test]
+    fn lifecycle_string_roundtrips_and_rejects_unknown() {
+        for lc in [
+            Lifecycle::Active,
+            Lifecycle::Lingering,
+            Lifecycle::Finalized,
+        ] {
+            assert_eq!(Lifecycle::from_db_str(lc.as_str()).unwrap(), lc);
+        }
+        assert!(matches!(
+            Lifecycle::from_db_str("zombie"),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn upsert_then_get_roundtrips() {
+        let s = in_memory_store();
+        let row = make_row("h", "abc", 100, Lifecycle::Active);
+        s.upsert_instance(&row).unwrap();
+        assert_eq!(s.get_instance("h", "abc").unwrap().as_ref(), Some(&row));
+        assert!(s.get_instance("h", "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_preserves_first_seen_but_refreshes_live_columns() {
+        let s = in_memory_store();
+        s.upsert_instance(&make_row("h", "abc", 100, Lifecycle::Active))
+            .unwrap();
+        // Re-write with a different first_seen + advanced last_seen/status.
+        let mut rewrite = make_row("h", "abc", 999, Lifecycle::Lingering);
+        rewrite.last_seen = 500;
+        rewrite.last_status = "exited".into();
+        rewrite.exit_code = Some(0);
+        s.upsert_instance(&rewrite).unwrap();
+
+        let got = s.get_instance("h", "abc").unwrap().unwrap();
+        assert_eq!(
+            got.first_seen, 100,
+            "first_seen is stamped once, never overwritten"
+        );
+        assert_eq!(got.last_seen, 500);
+        assert_eq!(got.last_status, "exited");
+        assert_eq!(got.exit_code, Some(0));
+        assert_eq!(got.lifecycle, Lifecycle::Lingering);
+    }
+
+    #[test]
+    fn finalize_exited_is_a_sticky_idempotent_marker() {
+        let s = in_memory_store();
+        s.upsert_instance(&make_row("h", "abc", 100, Lifecycle::Lingering))
+            .unwrap();
+        assert!(
+            s.finalize_exited("h", "abc", 700).unwrap(),
+            "first finalize transitions"
+        );
+        let got = s.get_instance("h", "abc").unwrap().unwrap();
+        assert_eq!(got.lifecycle, Lifecycle::Finalized);
+        assert_eq!(got.finalized_at, Some(700));
+
+        // Re-finalize is a no-op and does NOT bump finalized_at.
+        assert!(!s.finalize_exited("h", "abc", 999).unwrap());
+        assert_eq!(
+            s.get_instance("h", "abc").unwrap().unwrap().finalized_at,
+            Some(700)
+        );
+
+        // Finalizing an absent row is false, not an error.
+        assert!(!s.finalize_exited("h", "nope", 1).unwrap());
+    }
+
+    #[test]
+    fn an_upsert_cannot_resurrect_a_finalized_row() {
+        // The HIGH-r7 guarantee, enforced in SQL: once finalized, a stray write is a
+        // no-op — the dismissed session cannot come back.
+        let s = in_memory_store();
+        s.upsert_instance(&make_row("h", "abc", 100, Lifecycle::Active))
+            .unwrap();
+        s.finalize_exited("h", "abc", 700).unwrap();
+
+        let mut resurrect = make_row("h", "abc", 100, Lifecycle::Active);
+        resurrect.name = Some("changed".into());
+        resurrect.last_status = "starting".into();
+        s.upsert_instance(&resurrect).unwrap(); // silently no-ops on the finalized row
+
+        let got = s.get_instance("h", "abc").unwrap().unwrap();
+        assert_eq!(got.lifecycle, Lifecycle::Finalized, "stays finalized");
+        assert_eq!(got.finalized_at, Some(700));
+        assert_eq!(
+            got.name.as_deref(),
+            Some("alpha"),
+            "finalized row's data is immutable"
+        );
+        assert_eq!(
+            got.last_status, "working",
+            "finalized row's data is immutable"
+        );
+        assert!(
+            s.load_dashboard().unwrap().is_empty(),
+            "finalized never re-enters the dashboard"
+        );
+    }
+
+    #[test]
+    fn load_dashboard_returns_only_active_and_lingering_ordered_by_first_seen() {
+        let s = in_memory_store();
+        s.upsert_instance(&make_row("h", "c", 300, Lifecycle::Active))
+            .unwrap();
+        s.upsert_instance(&make_row("h", "a", 100, Lifecycle::Active))
+            .unwrap();
+        s.upsert_instance(&make_row("h", "b", 200, Lifecycle::Lingering))
+            .unwrap();
+        s.upsert_instance(&make_row("h", "z", 50, Lifecycle::Active))
+            .unwrap();
+        s.finalize_exited("h", "z", 60).unwrap(); // dismissed → excluded
+
+        let ids: Vec<String> = s
+            .load_dashboard()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.instance_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["a", "b", "c"],
+            "finalized 'z' excluded; ordered by first_seen"
+        );
+    }
+
+    #[test]
+    fn contains_instance_protects_an_id_at_any_lifecycle() {
+        let s = in_memory_store();
+        assert!(!s.contains_instance("h", "abc").unwrap());
+        s.upsert_instance(&make_row("h", "abc", 100, Lifecycle::Active))
+            .unwrap();
+        assert!(s.contains_instance("h", "abc").unwrap());
+        s.finalize_exited("h", "abc", 700).unwrap();
+        assert!(
+            s.contains_instance("h", "abc").unwrap(),
+            "a finalized id still protects against reuse (§12)"
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_a_finalized_or_mis_stamped_row() {
+        // The §12 invariant is enforced at the write boundary: upsert only ever writes a
+        // live row, so finalize_exited is the sole writer of finalized/finalized_at and a
+        // NULL-stamped tombstone can't be forged.
+        let s = in_memory_store();
+
+        let mut finalized = make_row("h", "a", 1, Lifecycle::Finalized);
+        finalized.finalized_at = Some(2);
+        assert!(matches!(
+            s.upsert_instance(&finalized),
+            Err(StoreError::InvalidInstanceRow(_))
+        ));
+
+        let mut live_with_ts = make_row("h", "b", 1, Lifecycle::Active);
+        live_with_ts.finalized_at = Some(2);
+        assert!(matches!(
+            s.upsert_instance(&live_with_ts),
+            Err(StoreError::InvalidInstanceRow(_))
+        ));
+
+        // Neither bad row was written.
+        assert!(!s.contains_instance("h", "a").unwrap());
+        assert!(!s.contains_instance("h", "b").unwrap());
+    }
+
+    #[test]
+    fn read_fails_closed_on_a_broken_finalized_invariant() {
+        // The schema CHECK validates the lifecycle *string* but not the finalized_at
+        // pairing; a tampered/corrupt DB row is caught on read instead of surfacing a
+        // malformed record. Insert raw (bypassing upsert's guard) to simulate it.
+        let s = in_memory_store();
+        s.conn
+            .execute(
+                "INSERT INTO instances
+                   (host_id, instance_id, program, argv_repr, cwd, first_seen, last_seen,
+                    last_status, lifecycle, finalized_at)
+                 VALUES ('h', 'finNull', 'p', 'p+0', '/w', 1, 1, 'exited', 'finalized', NULL)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            s.get_instance("h", "finNull"),
+            Err(StoreError::Corrupt(_))
+        ));
+
+        s.conn
+            .execute(
+                "INSERT INTO instances
+                   (host_id, instance_id, program, argv_repr, cwd, first_seen, last_seen,
+                    last_status, lifecycle, finalized_at)
+                 VALUES ('h', 'liveTs', 'p', 'p+0', '/w', 1, 1, 'working', 'active', 99)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            s.get_instance("h", "liveTs"),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
     // ----- on-disk security tests (need a secure 0700 base; skip if absent) -----
 
     /// A secure 0700 ancestor for the anchor walk, or `None` to skip (mirrors the
@@ -767,5 +1252,37 @@ mod tests {
             Err(StoreError::Dir(_)) => {} // anchor walk rejects non-0700 target
             other => panic!("expected Dir (insecure) error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dismissed_session_does_not_reappear_after_restart() {
+        // The §18 HIGH-r7 DoD assertion, end-to-end across a real reopen: a dismissed
+        // (finalized) session is absent from the restored dashboard, yet its id is still
+        // protected against reuse.
+        let base = base_or_skip!();
+        let t = TmpDir::new(&base, "restart");
+        let state = t.root.join("crawmux");
+
+        {
+            let s = Store::open(&state).unwrap();
+            s.upsert_instance(&make_row("h", "live", 100, Lifecycle::Active))
+                .unwrap();
+            s.upsert_instance(&make_row("h", "gone", 200, Lifecycle::Lingering))
+                .unwrap();
+            s.finalize_exited("h", "gone", 250).unwrap(); // operator Dismiss
+        } // Coordinator "restart" → drop/close
+
+        let s = Store::open(&state).expect("reopen after restart");
+        let ids: Vec<String> = s
+            .load_dashboard()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.instance_id)
+            .collect();
+        assert_eq!(ids, vec!["live"], "dismissed 'gone' must not reappear");
+        assert!(
+            s.contains_instance("h", "gone").unwrap(),
+            "but its id is still reserved (no reuse / audit)"
+        );
     }
 }

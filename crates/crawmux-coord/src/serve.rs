@@ -3,9 +3,9 @@
 //!
 //! Per connection, **before any framing** (§13): the peer-credential gate
 //! ([`reject_foreign_peer`]) refuses a different-uid peer; then the `Hello` prelude is
-//! read under the `hello_deadline` ([`read_hello_within`]) so a peer that connects but
+//! read under the `hello_deadline` (`read_hello_within`) so a peer that connects but
 //! never speaks is dropped, not held open. A valid `Hello` is answered with the
-//! always-postcard [`HelloAck`] (accept or a typed rejection), and an accepted
+//! always-postcard `HelloAck` (accept or a typed rejection), and an accepted
 //! connection is routed by channel to the host or viewer handler.
 
 use std::future::Future;
