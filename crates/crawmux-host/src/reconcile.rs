@@ -7,22 +7,24 @@
 //! process group and unlinks the stale files, so the fresh launch can proceed.
 //!
 //! The reap is guarded three ways (§13) so a recorded pid that has since been recycled
-//! is never signaled: a matching **boot_id** (a pre-reboot pid is from a dead boot), a
-//! matching child **start_time** (else the pid is a different process now), and a
-//! matching **owner uid** (else it belongs to another user). **Cross-instance**
-//! reconciliation (other instances) is the Coordinator's Reconciler (§5.2), not this.
+//! is never signaled — those guards (and the validated-group derivation) live in
+//! [`crawmux_core::reconcile`] as the single source of truth shared with the
+//! Coordinator's cross-instance Reconciler (§5.2). This module is just the host's
+//! own-orphan wrapper + the async reap loop around them.
 
 #![cfg(unix)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crawmux_core::descriptor::{self, Descriptor};
+use crawmux_core::descriptor;
 use crawmux_core::ids::InstanceId;
-use crawmux_core::process::{self, BootId};
+use crawmux_core::process;
+use crawmux_core::reconcile::{
+    child_is_live_and_ours, host_is_alive, pid_exists, unlink_instance_files, validated_child_group,
+};
 use crawmux_core::wire::HostId;
-use nix::sys::signal::{kill, killpg, Signal};
-use nix::unistd::Pid;
+use nix::sys::signal::{killpg, Signal};
 
 /// The outcome of reconciling the host's own prior orphan at one instance id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,64 +79,16 @@ pub async fn reconcile_own_orphan(
     Ok(ReconcileOutcome::Reconciled)
 }
 
-/// Is the descriptor's host process still alive? A different `boot_id` means it is
-/// from before a reboot (definitely gone). Otherwise we ask for `host_pid`'s start
-/// time: a match is alive; a mismatch means it died and the pid was reused; a
-/// `NotFound` means it is gone. **Any other error is indeterminate and fails SAFE —
-/// we treat the host as alive** so a transient/torn `/proc` read can never make us
-/// clobber a live instance and kill its child (§13).
-fn host_is_alive(desc: &Descriptor, current_boot: &BootId) -> bool {
-    if desc.boot_id != *current_boot {
-        return false; // from before a reboot → definitely gone
-    }
-    match process::start_time(desc.host_pid) {
-        Ok(start) => start == desc.host_start_time,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false, // gone
-        Err(_) => true, // indeterminate → fail safe: do not clobber a maybe-live host
-    }
-}
-
-/// Is the recorded child still the **same** live process, owned by us? (boot_id +
-/// child start_time + owner uid — the §13 pid-reuse / cross-uid guards.)
-fn child_is_live_and_ours(
-    child_pid: u32,
-    child_start: &crawmux_core::process::StartTime,
-    desc_boot: &BootId,
-    current_boot: &BootId,
-) -> bool {
-    if desc_boot != current_boot {
-        return false; // recorded before a reboot → that pid is from a dead boot
-    }
-    if process::start_time(child_pid).ok().as_ref() != Some(child_start) {
-        return false; // gone, or the pid is a different process now (fail-safe on Err)
-    }
-    // SAFETY: `geteuid` is argument-free and always succeeds. The host is not setuid,
-    // so its effective uid equals its real uid, and `pid_uid` (the child's real uid)
-    // equals it iff the child is ours (§13). An Err → not ours → do not signal.
-    let me = unsafe { libc::geteuid() };
-    process::pid_uid(child_pid)
-        .map(|u| u == me)
-        .unwrap_or(false)
-}
-
-/// Best-effort terminate the orphaned child's process group. The group is derived
-/// **live** from the just-validated `child_pid` — never from the recorded `child_pgid`
-/// (advisory on-disk data a stale/poisoned descriptor could point at an unrelated
-/// group, §13). Our launched children are session/group leaders (`setsid`), so a real
-/// child's group equals its pid; if that does not hold we refuse to signal. We are NOT
-/// the child's parent (the dead host was) so we cannot `wait()` it — poll its liveness
-/// up to `grace`, then force-kill; once dead, an orphan is reaped by init.
+/// Best-effort terminate the orphaned child's process group (§4.5). The validated group
+/// to signal is decided by [`validated_child_group`] (the live-derived setsid leader,
+/// never the recorded `child_pgid`, §13). We are NOT the child's parent (the dead host
+/// was) so we cannot `wait()` it — poll its liveness up to `grace`, then force-kill; once
+/// dead, an orphan is reaped by init.
 async fn reap_orphan_group(child_pid: u32, grace: Duration) {
-    use nix::unistd::getpgid;
-    let Ok(child) = i32::try_from(child_pid).map(Pid::from_raw) else {
-        return;
+    let Some(group) = validated_child_group(child_pid) else {
+        return; // gone, or a reused non-leader pid → do not signal
     };
-    // The validated child is its own group leader; signal exactly its group.
-    match getpgid(Some(child)) {
-        Ok(pgid) if pgid == child => {} // setsid invariant holds → safe to signal
-        _ => return, // gone, or not a group leader (a reused non-leader pid) → do not signal
-    }
-    let _ = killpg(child, Signal::SIGTERM);
+    let _ = killpg(group, Signal::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if !pid_exists(child_pid) {
@@ -142,26 +96,16 @@ async fn reap_orphan_group(child_pid: u32, grace: Duration) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = killpg(child, Signal::SIGKILL);
-}
-
-/// Whether `pid` still exists (`kill(pid, 0)`).
-fn pid_exists(pid: u32) -> bool {
-    kill(Pid::from_raw(pid as i32), None).is_ok()
-}
-
-/// Unlink the instance's stale files: descriptor, instance socket, status socket.
-fn unlink_instance_files(runtime_dir: &Path, instance_id: &InstanceId) {
-    for ext in ["json", "sock", "status.sock"] {
-        let _ = std::fs::remove_file(runtime_dir.join(format!("{instance_id}.{ext}")));
-    }
+    let _ = killpg(group, Signal::SIGKILL);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pty::{spawn_pty_child, PtyChild};
+    use crawmux_core::descriptor::Descriptor;
     use crawmux_core::process::{BootId, StartTime};
+    use nix::unistd::Pid;
     use std::ffi::OsString;
     use std::os::fd::OwnedFd;
     use std::process::Child;

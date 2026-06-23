@@ -23,6 +23,7 @@ pub mod input;
 #[cfg(unix)]
 pub mod logging;
 pub mod process;
+pub mod reconcile;
 pub mod redact;
 pub mod sanitize;
 pub mod screen;
