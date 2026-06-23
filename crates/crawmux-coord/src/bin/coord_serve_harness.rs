@@ -6,23 +6,39 @@
 //! keeps serving independently (§5.3), and the test connects to it.
 //!
 //! Env knobs:
-//! - `HARNESS_RT` — the runtime dir to bind `coord.sock` in (a tempdir, set by the test).
+//! - `HARNESS_RT` — the runtime dir to bind `coord.sock` in (a secure 0700 dir, set by
+//!   the test).
 //! - `HARNESS_TIMEOUT_MS` — the launcher's readiness deadline (optional).
 //! - `HARNESS_MAX_SECS` — the daemon's self-exit safety net (default 30s) so a daemon
 //!   the test fails to SIGTERM still self-reaps.
+//! - `HARNESS_REPLACE` — `none` (default) | `replace` | `force`: the §5.4 election
+//!   takeover policy (`--replace` / `--replace --force`).
+//! - `HARNESS_AUTOSTARTED` — `1` to mark the Coordinator auto-started (so it honors
+//!   `coordinator_idle_shutdown`); default `0` (explicit `serve`).
+//! - `HARNESS_IDLE_SECS` — set `coordinator_idle_shutdown` (idle self-exit) in seconds.
 
 #[cfg(unix)]
 fn main() {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use crawmux_coord::{detach_and_serve, DetachOutcome};
+    use crawmux_coord::{detach_and_serve, DetachOutcome, ReplaceMode};
     use crawmux_core::config::Config;
     use crawmux_core::daemonize::Readiness;
 
     let runtime_dir = std::env::var_os("HARNESS_RT").map(PathBuf::from);
+    let coordinator_idle_shutdown_secs = std::env::var("HARNESS_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    // A small kill grace keeps the wedged-owner replace/force election test fast.
+    let kill_grace_secs = std::env::var("HARNESS_KILL_GRACE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(Config::default().kill_grace_secs);
     let config = Config {
         runtime_dir,
+        coordinator_idle_shutdown_secs,
+        kill_grace_secs,
         ..Config::default()
     };
 
@@ -37,9 +53,24 @@ fn main() {
             Some(Duration::from_secs(s))
         });
 
+    let replace_mode = match std::env::var("HARNESS_REPLACE").as_deref() {
+        Ok("replace") => ReplaceMode::Replace,
+        Ok("force") => ReplaceMode::Force,
+        _ => ReplaceMode::None,
+    };
+    let autostarted = std::env::var("HARNESS_AUTOSTARTED").as_deref() == Ok("1");
+
     // SAFETY: this binary's `main` is single-threaded (no runtime/threads built yet).
-    let outcome = unsafe { detach_and_serve(config, readiness_timeout, max_lifetime) }
-        .expect("detach_and_serve");
+    let outcome = unsafe {
+        detach_and_serve(
+            config,
+            replace_mode,
+            autostarted,
+            readiness_timeout,
+            max_lifetime,
+        )
+    }
+    .expect("detach_and_serve");
 
     match outcome {
         DetachOutcome::Launcher(readiness) => {

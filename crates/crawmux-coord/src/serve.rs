@@ -116,6 +116,9 @@ pub async fn handshake(mut stream: UnixStream, ctx: &CoordContext) -> HandshakeO
 }
 
 /// Drive one accepted connection through the handshake and into its channel handler.
+/// (The in-flight-connection accounting that feeds the idle watchdog is taken
+/// **synchronously in the accept loop** before this task is spawned — see
+/// [`serve_accept_loop`] — so an already-accepted connection is never observed as idle.)
 async fn serve_connection(stream: UnixStream, ctx: &CoordContext) {
     match handshake(stream, ctx).await {
         HandshakeOutcome::Routed(Routed::Host { framed, codec }) => {
@@ -158,11 +161,19 @@ where
                         tracing::warn!(error = %e, "Coordinator rejected a foreign peer at accept");
                         continue;
                     }
+                    // Account this connection for the idle watchdog (§5.3/§14)
+                    // SYNCHRONOUSLY, before spawning its task — so `active_connections`
+                    // rises before the loop returns to the `select!` and the watchdog can
+                    // never observe an already-accepted connection as idle.
                     // AIDEV-TODO(M4 line 75/77): track these per-connection tasks in a
                     // JoinSet and drain them on shutdown — once the real Host/Viewer
                     // handlers do mutating work, an abrupt `exit` mid-request is unwanted.
-                    let ctx = Arc::clone(&ctx);
-                    tokio::spawn(async move { serve_connection(stream, &ctx).await });
+                    let conn_ctx = Arc::clone(&ctx);
+                    let guard = conn_ctx.connection_guard();
+                    tokio::spawn(async move {
+                        let _guard = guard; // decrements when the handler returns
+                        serve_connection(stream, &conn_ctx).await
+                    });
                 }
                 Err(e) => {
                     // A persistent accept error (e.g. EMFILE under fd exhaustion) must

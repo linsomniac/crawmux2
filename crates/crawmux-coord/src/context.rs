@@ -5,7 +5,7 @@
 //! Reconciler (M4 lines 72–78) hang off [`CoordContext`] as they land.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawmux_core::config::Config;
@@ -42,6 +42,10 @@ pub struct CoordContext {
     registry: Mutex<Registry>,
     /// Monotonic source of per-connection ids (see [`Self::next_conn_id`]).
     next_conn: AtomicU64,
+    /// In-flight accepted connections (host + viewer), tracked by [`OwnedConnectionGuard`]
+    /// so the idle-shutdown watchdog (§5.3/§14, M4 line 75) does not self-exit while a peer
+    /// is connected — a connected viewer or a host mid-spawn keeps the Coordinator alive.
+    active_connections: AtomicU64,
 }
 
 impl CoordContext {
@@ -53,6 +57,7 @@ impl CoordContext {
             config,
             registry: Mutex::new(Registry::new()),
             next_conn: AtomicU64::new(1),
+            active_connections: AtomicU64::new(0),
         }
     }
 
@@ -100,5 +105,58 @@ impl CoordContext {
         self.registry
             .lock()
             .map_or(0, |reg| reg.live_instance_count())
+    }
+
+    /// Account an accepted connection for the lifetime of the returned guard, so the idle
+    /// watchdog counts it as activity (§5.3/§14). **Acquire this synchronously in the
+    /// accept loop, before spawning the connection task**, then move the guard into that
+    /// task — so the count rises before the loop returns to its `select!` and the watchdog
+    /// can never observe an already-accepted connection as idle. The owned `Arc` makes the
+    /// guard `'static` for the spawned task; it decrements on drop (incl. a panicking
+    /// handler).
+    #[must_use]
+    pub fn connection_guard(self: &Arc<Self>) -> OwnedConnectionGuard {
+        self.active_connections.fetch_add(1, Ordering::SeqCst);
+        OwnedConnectionGuard {
+            ctx: Arc::clone(self),
+        }
+    }
+
+    /// Whether the Coordinator is **idle** for idle-shutdown purposes (§5.3/§14, operator
+    /// decision "no instances AND no viewers"): no in-flight connection **and** the
+    /// Registry holds no instance and no still-active reservation. A `lingering`
+    /// (EXITED-not-dismissed) instance, an active reservation (a host mid-spawn), or any
+    /// connected peer all count as busy. A poisoned registry mutex is treated as **busy**
+    /// (never self-exit on a degraded lock).
+    ///
+    /// This is exactly the operator's definition — there is deliberately **no** "has it
+    /// ever served" precondition: a never-connected auto-started Coordinator is genuinely
+    /// unused and *should* idle-exit. The narrow window in which an auto-started
+    /// Coordinator could self-exit between publishing readiness and its launcher's first
+    /// connect (only with an implausibly short `coordinator_idle_shutdown`) is benign and
+    /// self-correcting: the launcher's connect then fails and it re-enters the election
+    /// (§5.4), rather than leaving a never-reaped daemon holding `coord.lock`.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        if self.active_connections.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        let now = self.now_ms();
+        self.registry.lock().is_ok_and(|reg| reg.is_quiescent(now))
+    }
+}
+
+/// Decrements [`CoordContext`]'s in-flight connection count on drop. Owns an `Arc` to the
+/// context so it is `'static` (movable into a spawned connection task) and held for the
+/// duration of one accepted connection so the idle watchdog cannot self-exit while a peer
+/// is connected (§5.3/§14).
+#[derive(Debug)]
+pub struct OwnedConnectionGuard {
+    ctx: Arc<CoordContext>,
+}
+
+impl Drop for OwnedConnectionGuard {
+    fn drop(&mut self) {
+        self.ctx.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }

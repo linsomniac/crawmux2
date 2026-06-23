@@ -1,24 +1,34 @@
 //! The detached-daemon bootstrap (spec §5.3/§5.4 / §4.5): double-fork into an
-//! independent daemon, then — *in the daemon, after the fork* — build the tokio
-//! runtime, bind `coord.sock`, and run the accept loop.
+//! independent daemon, then — *in the daemon, after the fork* — create/validate the
+//! 0700 runtime dir (§13), win the `coord.lock` election (§5.4), bind `coord.sock`,
+//! build the tokio runtime, and run the accept loop.
 //!
-//! The election (the `coord.lock` flock held for the serve lifetime, the two-phase
-//! `starting`→`ready` marker, `--replace`/`--replace --force`) and the §13 runtime-dir
-//! creation/validation are **M4 line 75**; line 70 binds `coord.sock` with the plain
-//! §13 safe-bind and assumes the runtime dir already exists, structured so the election
-//! slots in around this bind.
+//! ## Startup ordering (§5.4 / §13, all pre-`tokio` and single-threaded)
+//! 1. **Runtime dir** — `fsval::ensure_dir` creates it `mkdir(0700)` umask-independently
+//!    and validates the anchor chain (the §13 piece the line-70 skeleton deferred here).
+//! 2. **Election** — `election::acquire` takes the exclusive `coord.lock` `flock` (held
+//!    for the serve lifetime), writes the two-phase `starting` marker, and applies the
+//!    `--replace`/`--replace --force` takeover policy on contention.
+//! 3. **Safe-bind** — `safe_bind` binds a temp `coord.sock` and atomically `rename`s it
+//!    over the published name (replacing any stale node).
+//! 4. **Runtime + accept** — only the surviving daemon builds the runtime; it arms the
+//!    SIGTERM/SIGINT + idle-shutdown triggers, flips the lock marker to `ready`, signals
+//!    readiness, and serves until shutdown — then unlinks the socket and releases the
+//!    `flock`.
 
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::UnixListener;
 
 use crawmux_core::config::Config;
 use crawmux_core::daemonize::{daemonize, DaemonHandle, Daemonized, Readiness};
+use crawmux_core::fsval;
 use crawmux_core::socket::safe_bind;
 
 use crate::context::CoordContext;
+use crate::election::{self, ReplaceMode};
 use crate::serve::serve_accept_loop;
 
 /// What [`detach_and_serve`] returns in the **original launcher**. The daemon process
@@ -33,9 +43,15 @@ pub enum DetachOutcome {
 /// Detach into an independent daemon (§5.4) and serve `coord.sock` until shutdown.
 ///
 /// In the original process this returns [`DetachOutcome::Launcher`] once the daemon has
-/// signaled readiness (bounded by `readiness_timeout` if set). In the daemon it builds
-/// the runtime and runs the accept loop until SIGTERM/SIGINT (or `max_lifetime`, a
-/// test/operational safety net) and then `exit`s — it never returns here.
+/// signaled readiness (bounded by `readiness_timeout` if set). In the daemon it wins the
+/// election, builds the runtime, and runs the accept loop until SIGTERM/SIGINT (or, for
+/// an auto-started Coordinator, the `coordinator_idle_shutdown` timeout — §5.3/§14; or
+/// `max_lifetime`, a test/operational safety net) and then `exit`s — it never returns.
+///
+/// - `replace_mode` — the §5.4 takeover policy (`--replace` / `--replace --force`).
+/// - `autostarted` — `true` when spawned on demand by `run`/`ui`; only an auto-started
+///   Coordinator honors `coordinator_idle_shutdown` (an explicit `crawmux serve` runs
+///   until signalled).
 ///
 /// # Safety
 /// Must be called while the process is **single-threaded** (no tokio runtime, no
@@ -44,6 +60,8 @@ pub enum DetachOutcome {
 #[allow(unsafe_code)] // the §5.4/§4.5 detach is the unsafe double-fork; single-threaded contract above.
 pub unsafe fn detach_and_serve(
     config: Config,
+    replace_mode: ReplaceMode,
+    autostarted: bool,
     readiness_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
 ) -> std::io::Result<DetachOutcome> {
@@ -51,19 +69,48 @@ pub unsafe fn detach_and_serve(
     // runtime only after `daemonize` returns the `Daemon` arm.
     match unsafe { daemonize(readiness_timeout) }? {
         Daemonized::Launcher(readiness) => Ok(DetachOutcome::Launcher(readiness)),
-        Daemonized::Daemon(handle) => run_daemon(config, handle, max_lifetime),
+        Daemonized::Daemon(handle) => {
+            run_daemon(config, replace_mode, autostarted, handle, max_lifetime)
+        }
     }
 }
 
-/// The detached daemon's main: bind `coord.sock`, build the runtime, signal readiness,
-/// and run the accept loop. Diverges (always `exit`s).
-fn run_daemon(config: Config, handle: DaemonHandle, max_lifetime: Option<Duration>) -> ! {
+/// The detached daemon's main: validate the runtime dir, win the election, bind
+/// `coord.sock`, build the runtime, signal readiness, and run the accept loop. Diverges
+/// (always `exit`s).
+fn run_daemon(
+    config: Config,
+    replace_mode: ReplaceMode,
+    autostarted: bool,
+    handle: DaemonHandle,
+    max_lifetime: Option<Duration>,
+) -> ! {
     let runtime_dir = config.resolve_runtime_dir();
+
+    // 1) §13: create (0700, umask-independent) + validate the runtime dir BEFORE any
+    //    socket/lock work. `ensure_dir` manipulates the process umask, which is only safe
+    //    here on the single-threaded, pre-`tokio` startup path.
+    if let Err(e) = fsval::ensure_dir(&runtime_dir) {
+        let _ = handle.signal_error(&format!("runtime dir {}: {e}", runtime_dir.display()));
+        std::process::exit(1);
+    }
+
+    let lock_path = runtime_dir.join("coord.lock");
     let sock_path = runtime_dir.join("coord.sock");
 
-    // AIDEV-NOTE(M4 line 75): the election acquires `coord.lock` (flock, two-phase
-    // marker) and creates/validates the runtime dir (§13) AROUND this bind. Line 70
-    // assumes the dir exists and binds the published socket directly.
+    // 2) §5.4 election: take the exclusive `coord.lock` flock (held for the serve
+    //    lifetime), writing the two-phase `starting` marker; apply the replace policy on
+    //    contention with a live owner.
+    let mut coord_lock = match election::acquire(&lock_path, replace_mode, config.kill_grace()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let _ = handle.signal_error(&format!("election: {e}"));
+            std::process::exit(1);
+        }
+    };
+
+    // 3) §5.4/§13 safe-bind: a temp socket atomically `rename`d over `coord.sock`,
+    //    replacing any stale node a prior owner left behind.
     let std_listener = match safe_bind(&sock_path) {
         Ok(listener) => listener,
         Err(e) => {
@@ -77,7 +124,7 @@ fn run_daemon(config: Config, handle: DaemonHandle, max_lifetime: Option<Duratio
         std::process::exit(1);
     }
 
-    // Build the multi-threaded runtime IN THE DAEMON — post-fork (§4.5 fork-before-runtime).
+    // 4) Build the multi-threaded runtime IN THE DAEMON — post-fork (§4.5 fork-before-runtime).
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -99,12 +146,27 @@ fn run_daemon(config: Config, handle: DaemonHandle, max_lifetime: Option<Duratio
                 return 1;
             }
         };
-        // Arm the SIGTERM/SIGINT shutdown handlers BEFORE signaling readiness, so a
-        // launcher that learns the socket path and immediately signals the daemon (e.g.
+        let ctx = Arc::new(CoordContext::new(config));
+        // Arm the SIGTERM/SIGINT + idle-shutdown triggers BEFORE signaling readiness, so
+        // a launcher that learns the socket path and immediately signals the daemon (e.g.
         // `--replace --force`, §5.4) hits the handler — a clean unlink — not the default
-        // disposition (ungraceful terminate, stale socket). Installing eagerly here
-        // (not lazily on first poll) closes that startup-time race.
-        let shutdown = install_shutdown(max_lifetime);
+        // disposition (ungraceful terminate, stale socket). Installing eagerly here (not
+        // lazily on first poll) closes that startup-time race.
+        let idle = ctx.config().coordinator_idle_shutdown();
+        let shutdown = build_shutdown(Arc::clone(&ctx), autostarted, idle, max_lifetime);
+
+        // §5.4: only NOW — bound and about to accept — flip the marker to `ready`, so a
+        // connectable `coord.sock` implies an accepting listener. A failed write (e.g.
+        // disk-full / I/O error) leaves the marker truncated, so this is FATAL: a serving
+        // Coordinator with an unreadable marker could not be identified by a later
+        // `--replace --force` and would be un-replaceable (the FEAS-6 escape hatch). Fail
+        // startup instead — unlink the socket + release the flock (on `coord_lock` drop)
+        // so a replacement can cleanly take over.
+        if let Err(e) = coord_lock.mark_ready() {
+            let _ = handle.signal_error(&format!("mark coord.lock ready: {e}"));
+            let _ = std::fs::remove_file(&sock_path);
+            return 1;
+        }
 
         // Signal readiness with the bound socket path; the launcher unblocks here.
         if let Err(e) = handle.signal_ready(sock_path.as_os_str().as_bytes()) {
@@ -113,44 +175,88 @@ fn run_daemon(config: Config, handle: DaemonHandle, max_lifetime: Option<Duratio
             let _ = std::fs::remove_file(&sock_path);
             return 1;
         }
-        let ctx = Arc::new(CoordContext::new(config));
         serve_accept_loop(listener, ctx, shutdown).await;
-        // Best-effort: unlink our socket so a subsequent serve safe-binds without a
-        // stale node (the election's drain/replace, line 75, makes this authoritative).
+        // Unlink our socket BEFORE releasing the flock, so a replacement that is polling
+        // for the freed lock binds a fresh socket rather than racing our stale one.
         let _ = std::fs::remove_file(&sock_path);
+        drop(coord_lock); // release the election flock (the single-Coordinator gate, §5.4)
         0
     });
 
     std::process::exit(code);
 }
 
-/// Install the shutdown signal handlers **now** (synchronously) and return the future
-/// that resolves when the accept loop should stop: on SIGTERM or SIGINT, or after
-/// `max_lifetime` if set (a test/operational safety net so a daemon whose operator went
-/// away still self-reaps; the M4-line-75 `coordinator_idle_shutdown` is the real
-/// idle-exit policy).
+/// Build the shutdown trigger: resolves on SIGTERM or SIGINT, on the idle-shutdown
+/// timeout (auto-started Coordinator only, §5.3/§14), or after `max_lifetime` (a
+/// test/operational safety net so a daemon whose operator went away still self-reaps).
 ///
 /// The `tokio::signal::unix::signal` registration happens at call time, so the caller
 /// can arm the handlers *before* publishing readiness and avoid a SIGTERM-during-startup
-/// race. If registration fails (pathological), fall back to the lifetime cap only.
-fn install_shutdown(
+/// race. If registration fails (pathological), fall back to the idle/lifetime triggers.
+fn build_shutdown(
+    ctx: Arc<CoordContext>,
+    autostarted: bool,
+    idle: Option<Duration>,
     max_lifetime: Option<Duration>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     use tokio::signal::unix::{signal, SignalKind};
+    // Idle-shutdown applies only to an auto-started Coordinator with a configured timeout
+    // (§5.3/§14); an explicit `crawmux serve` runs until signalled.
+    let idle = if autostarted { idle } else { None };
     match (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     ) {
         (Ok(mut term), Ok(mut intr)) => Box::pin(async move {
             tokio::select! {
-                _ = term.recv() => {}
-                _ = intr.recv() => {}
+                _ = term.recv() => tracing::info!("Coordinator received SIGTERM"),
+                _ = intr.recv() => tracing::info!("Coordinator received SIGINT"),
+                () = idle_watchdog(ctx, idle) => {
+                    tracing::info!("Coordinator idle-shutdown timeout reached; exiting")
+                }
                 () = optional_sleep(max_lifetime) => {}
             }
         }),
-        // Signal-handler install failed (pathological) — fall back to the lifetime cap
-        // (or run until externally killed).
-        _ => Box::pin(optional_sleep(max_lifetime)),
+        // Signal-handler install failed (pathological) — fall back to the idle/lifetime
+        // triggers (or run until externally killed).
+        _ => Box::pin(async move {
+            tokio::select! {
+                () = idle_watchdog(ctx, idle) => {}
+                () = optional_sleep(max_lifetime) => {}
+            }
+        }),
+    }
+}
+
+/// Resolve once the Coordinator has been continuously idle (§5.3/§14) for `idle` — or
+/// never, when `idle` is `None`. Polls [`CoordContext::is_idle`] and tracks the start of
+/// the current idle run; any activity resets it.
+/// The configured `coordinator_idle_shutdown` is honored as a **lower bound**: the
+/// watchdog samples idle on a poll, and the idle run is measured from the first poll that
+/// observes idle (not the exact instant the last connection dropped), so actual self-exit
+/// happens in roughly `[idle, idle + ~2·poll]`. `poll` is a tenth of `idle` clamped to
+/// `[25ms, 2s]` — so a short timeout is honored closely, while a long one polls at most
+/// every 2s (a 1-hour setting wakes ~1800×, each a cheap atomic load + brief lock, not the
+/// ~144k wakeups a fixed 25ms poll would cost).
+async fn idle_watchdog(ctx: Arc<CoordContext>, idle: Option<Duration>) {
+    let idle = match idle {
+        Some(d) => d,
+        None => return std::future::pending::<()>().await,
+    };
+    let poll = (idle / 10)
+        .max(Duration::from_millis(25))
+        .min(Duration::from_secs(2));
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(poll).await;
+        if ctx.is_idle() {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= idle {
+                return;
+            }
+        } else {
+            idle_since = None;
+        }
     }
 }
 

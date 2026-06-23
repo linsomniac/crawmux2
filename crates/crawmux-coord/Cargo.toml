@@ -20,6 +20,11 @@ thiserror.workspace = true
 # The durable record (spec §12, D11): embedded SQLite, `bundled` so the build is
 # self-contained (no system libsqlite3 / version skew).
 rusqlite = { workspace = true }
+# The `coord.lock` two-phase election marker (§5.4) is a small `(pid, start_time,
+# boot_id, state)` record serialized as JSON — the same idiom `crawmux-core`'s
+# descriptor uses (StartTime/BootId have no public ctor; serde round-trips them).
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

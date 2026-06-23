@@ -198,6 +198,15 @@ impl Registry {
         self.instances.len() as u32
     }
 
+    /// Whether the Registry is **quiescent** for idle-shutdown (§5.3/§14): no instance of
+    /// any lifecycle (active or `lingering`) and no still-*active* reservation. An
+    /// expired-but-not-yet-reclaimed reservation does not count as busy (a host that
+    /// never registered). `now` is the Coordinator wall clock (§79).
+    #[must_use]
+    pub fn is_quiescent(&self, now: u64) -> bool {
+        self.instances.is_empty() && self.reservations.values().all(|r| !r.is_active(now))
+    }
+
     /// Whether `(host_id, instance_id)` is registered.
     #[must_use]
     pub fn is_registered(&self, key: &InstanceKey) -> bool {
@@ -440,6 +449,54 @@ mod tests {
     }
 
     const TTL: u64 = 30_000;
+
+    #[test]
+    fn is_quiescent_only_when_no_instances_and_no_active_reservation() {
+        let mut r = Registry::new();
+        let k = key(1);
+        // Empty registry → quiescent (the idle-shutdown "no instances AND no viewers"
+        // registry half, §5.3/§14).
+        assert!(r.is_quiescent(1_000), "an empty registry is quiescent");
+
+        // An active reservation (a host mid-spawn) is busy.
+        r.reserve_id(&k, 1, 1_000, TTL); // expires at 1_000 + 30_000
+        assert!(
+            !r.is_quiescent(2_000),
+            "an active reservation must not be quiescent (host mid-spawn)"
+        );
+        // Once the reservation lapses (now >= expiry) and nothing registered, quiescent.
+        assert!(
+            r.is_quiescent(1_000 + TTL),
+            "an expired reservation does not keep it busy"
+        );
+
+        // A registered instance is busy regardless of reservations.
+        r.register(&k, 1, fields("build"), 1_500);
+        assert!(
+            !r.is_quiescent(1_000 + TTL),
+            "a registered instance must not be quiescent"
+        );
+        // A lingering (EXITED-not-dismissed) instance is still a record → still busy.
+        r.apply_status(
+            &k,
+            1,
+            StatusFields {
+                status: Status::Exited,
+                status_summary: None,
+                exit_code: Some(0),
+                exit_reason: None,
+            },
+            2_000,
+        );
+        assert!(
+            !r.is_quiescent(2_000),
+            "a lingering EXITED instance keeps the Coordinator busy"
+        );
+
+        // Dropping the registration leaves it quiescent again.
+        r.deregister(&k, 1);
+        assert!(r.is_quiescent(2_000), "deregistered → quiescent");
+    }
 
     #[test]
     fn reserve_then_register_promotes() {

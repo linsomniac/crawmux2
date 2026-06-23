@@ -7,9 +7,12 @@
 //! **SQLite [`store`]** — schema creation + `PRAGMA user_version` migration scaffolding
 //! (line 72), the **lifecycle marker** (FinalizeExited / restart-load / id-no-reuse, line 73),
 //! and the **status-history store ops** (append/GetHistory/retention + persist-detail
-//! migration + the network-FS persistence policy, line 74). Still to come: the
-//! startup load-into-Registry + election, liveness/Reconciler, ViewerHandler,
-//! AttentionModel, and the host-side `CoordinatorClient`.
+//! migration + the network-FS persistence policy, line 74); and the **[`election`]** —
+//! the `coord.lock` `flock` held for the serve lifetime, the two-phase `starting → ready`
+//! marker, `--replace`/`--replace --force` takeover, and the auto-started-Coordinator
+//! idle-shutdown, wired into the detached daemon startup (line 75). Still to come: the
+//! startup load-into-Registry, liveness/Reconciler, ViewerHandler, AttentionModel, and
+//! the host-side `CoordinatorClient`.
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
@@ -19,6 +22,8 @@
 pub mod context;
 #[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
+pub mod election;
 #[cfg(unix)]
 pub mod handlers;
 #[cfg(unix)]
@@ -32,6 +37,8 @@ pub mod store;
 pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};
 #[cfg(unix)]
 pub use daemon::{detach_and_serve, DetachOutcome};
+#[cfg(unix)]
+pub use election::{CoordLock, ElectionError, LockMarker, LockState, ReplaceMode};
 #[cfg(unix)]
 pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]

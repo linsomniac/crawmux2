@@ -14,6 +14,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +22,45 @@ use std::time::{Duration, Instant};
 
 use crawmux_proto::hello::{Hello, HelloAck, HelloError, PeerRole};
 use crawmux_proto::{ChannelId, CodecId};
+
+/// A unique 0700 runtime dir under a *validated* `$XDG_RUNTIME_DIR` (the system tempdir
+/// is 1777 and fails the §13 ancestor walk now that the daemon validates its runtime dir,
+/// so — like the store tests — anchor under `$XDG_RUNTIME_DIR`, skipping if it is absent
+/// or not itself secure). Removed on drop.
+struct RtGuard {
+    root: PathBuf,
+}
+impl RtGuard {
+    fn new(tag: &str) -> Option<Self> {
+        let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        crawmux_core::fsval::validate_dir(&base).ok()?;
+        let root = base.join(format!("crawmux-it-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).ok()?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok()?;
+        Some(Self { root })
+    }
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+impl Drop for RtGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+macro_rules! rt_or_skip {
+    ($tag:expr) => {
+        match RtGuard::new($tag) {
+            Some(r) => r,
+            None => {
+                eprintln!("skip: no secure $XDG_RUNTIME_DIR for the detached-daemon test");
+                return;
+            }
+        }
+    };
+}
 
 /// SIGKILLs the daemon on drop, so a failing assertion never leaks a serving daemon
 /// (belt-and-braces with the harness's `HARNESS_MAX_SECS` self-exit).
@@ -115,8 +155,8 @@ fn proc_stat(pid: i32) -> Option<(i32, i32, i32)> {
 
 #[test]
 fn a_detached_coordinator_serves_and_demuxes_then_shuts_down_on_sigterm() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = run_harness(dir.path());
+    let rt = rt_or_skip!("serve");
+    let out = run_harness(rt.path());
     assert!(
         out.sock.exists(),
         "coord.sock must be bound: {:?}",
