@@ -18,11 +18,15 @@ pub mod daemon;
 #[cfg(unix)]
 pub mod handlers;
 #[cfg(unix)]
+pub mod registry;
+#[cfg(unix)]
 pub mod serve;
 
 #[cfg(unix)]
 pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};
 #[cfg(unix)]
 pub use daemon::{detach_and_serve, DetachOutcome};
+#[cfg(unix)]
+pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]
 pub use serve::{handshake, serve_accept_loop, HandshakeOutcome, Routed};

@@ -24,6 +24,8 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Deterministic HostIds for Registry unit tests (Uuid::from_u128).
+uuid.workspace = true
 
 [lints]
 workspace = true
