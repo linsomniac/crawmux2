@@ -27,9 +27,12 @@ pub mod launch;
 #[cfg(unix)]
 pub mod socket;
 
-// §4.5 daemonization: setsid double-fork + readiness pipe (M2 line 55).
+// §4.5 daemonization: setsid double-fork + readiness pipe (M2 line 55). The
+// primitive now lives in the shared `crawmux-core` (the Coordinator detaches the
+// same way, §5.4); re-exported here so `crawmux_host::daemonize::*` (the M2 spike
+// harness + supervisor) is unchanged.
 #[cfg(unix)]
-pub mod daemonize;
+pub use crawmux_core::daemonize;
 
 // The PTY spawn primitive (raw-nix, async-signal-safe pre-exec; M2 / ID9).
 #[cfg(unix)]

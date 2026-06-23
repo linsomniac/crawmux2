@@ -98,13 +98,19 @@ pub enum PeerRole {
 /// opaque close (§9).
 ///
 /// AIDEV-NOTE: postcard-encoded inside `HelloAck` — **wire-significant variant order;
-/// append only** (see `hello_error_postcard_indices_are_pinned`).
+/// append only** (see `hello_error_postcard_indices_are_pinned`). The declaration
+/// order is the wire order, NOT the rejection precedence — `respond_to_hello` applies
+/// protocol → channel → codec regardless of where the variants sit here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelloError {
     /// The peer's `proto_major` does not match ours (incompatible).
     UnsupportedProtocol,
     /// The peer requested a body codec this peer does not accept.
     UnsupportedCodec,
+    /// The peer opened a channel this endpoint does not serve (e.g. a `VIEWER_HOST`
+    /// `Hello` arriving on the Coordinator's `coord.sock`, which serves only
+    /// `HOST_COORD`/`VIEWER_COORD`). Appended after `UnsupportedCodec` — wire index 2.
+    UnsupportedChannel,
 }
 
 /// The **always-postcard** acknowledgement of a `Hello` (§9). Sent regardless of the
@@ -145,17 +151,24 @@ impl HelloAck {
 
 /// Validate a received `Hello` against our identity (§9), producing the accepting or
 /// rejecting [`HelloAck`] to send back. A rejection is returned for a `proto_major`
-/// mismatch **or** a requested `codec` this peer does not accept (`accepted_codecs`),
-/// so a `--debug-protocol` (JSON) viewer and a postcard-only peer cannot silently
-/// disagree (§9 "exact codec agreement"). The accepted codec takes effect for
-/// post-`HelloAck` frames only when the returned `ok == true` — enforcing that is the
-/// caller's job when it wires the connection (M4/M5/M6).
+/// mismatch, a `channel` this endpoint does not serve (`accepted_channels`), **or** a
+/// requested `codec` this peer does not accept (`accepted_codecs`) — so a misdirected
+/// connection (e.g. a `VIEWER_HOST` `Hello` on `coord.sock`) and a codec disagreement
+/// (a `--debug-protocol` JSON viewer vs a postcard-only peer) both get a typed,
+/// actionable `HelloAck` rather than an opaque close (§9 "exact codec agreement").
+///
+/// Rejection precedence is **protocol → channel → codec** (the most fundamental
+/// incompatibility first); this is independent of the enum's wire-significant
+/// declaration order. The accepted channel/codec take effect for post-`HelloAck`
+/// frames only when the returned `ok == true` — enforcing that (demuxing the channel,
+/// framing with the codec) is the caller's job when it wires the connection (M4/M5/M6).
 #[must_use]
 pub fn respond_to_hello(
     received: &Hello,
     my_role: PeerRole,
     my_pid: u32,
     live_instance_count: Option<u32>,
+    accepted_channels: &[ChannelId],
     accepted_codecs: &[CodecId],
 ) -> HelloAck {
     let make = |ok, error_code, message| HelloAck {
@@ -178,6 +191,16 @@ pub fn respond_to_hello(
             )),
         );
     }
+    if !accepted_channels.contains(&received.channel) {
+        return make(
+            false,
+            Some(HelloError::UnsupportedChannel),
+            Some(format!(
+                "channel {:?} not served by this peer",
+                received.channel
+            )),
+        );
+    }
     if !accepted_codecs.contains(&received.codec) {
         return make(
             false,
@@ -197,6 +220,15 @@ mod tests {
 
     /// A peer that accepts both codecs (a debug-capable build).
     const BOTH: &[CodecId] = &[CodecId::Postcard, CodecId::JsonDebug];
+    /// An endpoint that serves every channel (so a test exercises the codec/version
+    /// path, not the channel gate).
+    const ANY_CHANNEL: &[ChannelId] = &[
+        ChannelId::HostCoord,
+        ChannelId::ViewerCoord,
+        ChannelId::ViewerHost,
+    ];
+    /// The Coordinator's served channels (`coord.sock`).
+    const COORD_CHANNELS: &[ChannelId] = &[ChannelId::HostCoord, ChannelId::ViewerCoord];
 
     #[test]
     fn prelude_round_trips() {
@@ -231,7 +263,14 @@ mod tests {
     #[test]
     fn matching_version_and_accepted_codec_is_accepted() {
         let h = Hello::new(ChannelId::HostCoord, CodecId::Postcard);
-        let ack = respond_to_hello(&h, PeerRole::Coordinator, 4242, Some(3), BOTH);
+        let ack = respond_to_hello(
+            &h,
+            PeerRole::Coordinator,
+            4242,
+            Some(3),
+            COORD_CHANNELS,
+            BOTH,
+        );
         assert!(ack.ok && ack.error_code.is_none());
         assert_eq!(ack.peer_role, PeerRole::Coordinator);
         assert_eq!(ack.peer_proto_major, PROTO_MAJOR);
@@ -247,7 +286,7 @@ mod tests {
             proto_minor: 0,
             codec: CodecId::Postcard,
         };
-        let ack = respond_to_hello(&future, PeerRole::Host, 7, None, BOTH);
+        let ack = respond_to_hello(&future, PeerRole::Host, 7, None, ANY_CHANNEL, BOTH);
         assert!(!ack.ok);
         assert_eq!(ack.error_code, Some(HelloError::UnsupportedProtocol));
         // The rejection still surfaces OUR version + pid so the peer can act.
@@ -267,12 +306,44 @@ mod tests {
             PeerRole::Coordinator,
             1,
             Some(0),
+            COORD_CHANNELS,
             postcard_only,
         );
         assert!(!ack.ok);
         assert_eq!(ack.error_code, Some(HelloError::UnsupportedCodec));
         // A peer that DOES accept JSON agrees.
-        let ack2 = respond_to_hello(&json_hello, PeerRole::Coordinator, 1, Some(0), BOTH);
+        let ack2 = respond_to_hello(
+            &json_hello,
+            PeerRole::Coordinator,
+            1,
+            Some(0),
+            COORD_CHANNELS,
+            BOTH,
+        );
+        assert!(ack2.ok);
+    }
+
+    #[test]
+    fn a_channel_this_endpoint_does_not_serve_is_rejected_at_hello_ack() {
+        // A VIEWER_HOST Hello arriving on the Coordinator (which serves only
+        // HOST_COORD/VIEWER_COORD) is a misdirected connection → a typed rejection,
+        // never an opaque close (§9). Precedence: a matching version + accepted codec,
+        // so it is the CHANNEL gate that fires.
+        let stray = Hello::new(ChannelId::ViewerHost, CodecId::Postcard);
+        let ack = respond_to_hello(
+            &stray,
+            PeerRole::Coordinator,
+            1,
+            Some(0),
+            COORD_CHANNELS,
+            BOTH,
+        );
+        assert!(!ack.ok);
+        assert_eq!(ack.error_code, Some(HelloError::UnsupportedChannel));
+        assert!(ack.message.is_some(), "the rejection must be actionable");
+        // The same channel IS accepted by an endpoint that serves it (the host's ViewerHub).
+        let host_channels: &[ChannelId] = &[ChannelId::ViewerHost];
+        let ack2 = respond_to_hello(&stray, PeerRole::Host, 1, None, host_channels, BOTH);
         assert!(ack2.ok);
     }
 
@@ -283,6 +354,7 @@ mod tests {
             PeerRole::Coordinator,
             99,
             Some(0),
+            COORD_CHANNELS,
             BOTH,
         );
         let bytes = ack.encode().unwrap();
@@ -307,6 +379,10 @@ mod tests {
         assert_eq!(
             postcard::to_stdvec(&HelloError::UnsupportedCodec).unwrap(),
             [1]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&HelloError::UnsupportedChannel).unwrap(),
+            [2]
         );
     }
 }

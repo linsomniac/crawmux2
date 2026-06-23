@@ -10,8 +10,20 @@ repository.workspace = true
 [dependencies]
 crawmux-core.workspace = true
 crawmux-proto.workspace = true
+# The Coordinator's async runtime + framing: a single accept loop on `coord.sock`,
+# each connection wrapped in a LengthDelimitedCodec after the Hello handshake (§5/§9).
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+tracing.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

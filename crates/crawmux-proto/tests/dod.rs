@@ -29,6 +29,11 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 const BOTH: &[CodecId] = &[CodecId::Postcard, CodecId::JsonDebug];
+/// The Coordinator's served channels (`coord.sock`); the Session Host serves only
+/// VIEWER_HOST. Threaded into `respond_to_hello` so the channel gate is satisfied and
+/// the test exercises the version/codec path it means to.
+const COORD_CHANNELS: &[ChannelId] = &[ChannelId::HostCoord, ChannelId::ViewerCoord];
+const HOST_CHANNELS: &[ChannelId] = &[ChannelId::ViewerHost];
 
 /// Round-trip `value` through both codecs and assert it survives unchanged.
 fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
@@ -111,6 +116,7 @@ fn a_codec_mismatch_is_rejected() {
         PeerRole::Coordinator,
         1,
         Some(0),
+        COORD_CHANNELS,
         &[CodecId::Postcard],
     );
     assert!(!ack.ok);
@@ -137,7 +143,14 @@ fn a_version_mismatch_is_a_typed_rejection_surfacing_the_responder_identity() {
     for channel in [ChannelId::HostCoord, ChannelId::ViewerCoord] {
         let hello = Hello { channel, ..future };
         let coord_pid = 5_555;
-        let ack = respond_to_hello(&hello, PeerRole::Coordinator, coord_pid, Some(2), BOTH);
+        let ack = respond_to_hello(
+            &hello,
+            PeerRole::Coordinator,
+            coord_pid,
+            Some(2),
+            COORD_CHANNELS,
+            BOTH,
+        );
         // It RETURNS a typed rejection (never blocks/hangs on a version mismatch).
         assert!(!ack.ok);
         assert_eq!(ack.error_code, Some(HelloError::UnsupportedProtocol));
@@ -155,7 +168,7 @@ fn a_version_mismatch_is_a_typed_rejection_surfacing_the_responder_identity() {
         ..future
     };
     let host_pid = 7_777;
-    let ack = respond_to_hello(&hello, PeerRole::Host, host_pid, None, BOTH);
+    let ack = respond_to_hello(&hello, PeerRole::Host, host_pid, None, HOST_CHANNELS, BOTH);
     assert!(!ack.ok);
     assert_eq!(ack.error_code, Some(HelloError::UnsupportedProtocol));
     assert_eq!(ack.peer_role, PeerRole::Host);

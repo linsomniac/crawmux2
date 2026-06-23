@@ -1,8 +1,10 @@
 //! §4.5 daemonization: the `setsid` **double-fork** + the **readiness pipe**, with
-//! the *fork-before-runtime* invariant.
+//! the *fork-before-runtime* invariant. Shared by both detached daemons — the Session
+//! Host (§4.5) and the Coordinator (§5.4) — which is why it lives in `crawmux-core`
+//! (the host re-exports it for its own use; `crawmux-coord` calls it directly).
 //!
-//! [`daemonize`] detaches the Session Host from the launching terminal and returns
-//! a [`Daemonized`] telling each side which process it is:
+//! [`daemonize`] detaches a daemon from the launching terminal and returns a
+//! [`Daemonized`] telling each side which process it is:
 //! - [`Daemonized::Launcher`] in the original process, carrying the daemon's
 //!   [`Readiness`] outcome (it blocked until the daemon signaled or died);
 //! - [`Daemonized::Daemon`] in the final, detached daemon, with a [`DaemonHandle`]
@@ -16,11 +18,13 @@
 //! spawned threads). Only the final daemon — *after* `daemonize` returns
 //! `Daemon` — may build the runtime and spawn threads. (The host's PTY child is
 //! spawned later still, from the multi-threaded daemon, which is why *that* spawn
-//! uses an async-signal-safe pre-exec; see [`crate::pty`].) The M2 spike harness
-//! and tests therefore drive `daemonize` from a single-threaded helper binary, not
-//! from the multi-threaded `cargo test` process.
-
-#![cfg(unix)]
+//! uses an async-signal-safe pre-exec; see `crawmux-host`'s `pty`.) The M2 spike
+//! harness and tests therefore drive `daemonize` from a single-threaded helper
+//! binary, not from the multi-threaded `cargo test` process.
+//!
+//! Unsafe is denied crate-wide ([`crate`] docs); this module is one of the two
+//! documented exceptions (the §4.5 double-fork is `unsafe` by nature), with a
+//! fn-scoped `#[allow(unsafe_code)]` and a `SAFETY` note on every block.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -45,7 +49,8 @@ fn errno_to_io(e: nix::errno::Errno) -> io::Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readiness {
     /// The daemon signaled startup success, with this opaque payload (the host
-    /// fills it with the instance id + attach socket path at M2 line 56).
+    /// fills it with the instance id + attach socket path at M2 line 56; the
+    /// Coordinator fills it with its `coord.sock` path).
     Ready(Vec<u8>),
     /// The daemon signaled a structured startup error.
     Failed(String),
@@ -118,6 +123,7 @@ impl DaemonHandle {
 /// The caller MUST guarantee the process is **single-threaded** (no `tokio`
 /// runtime, no spawned threads) — see the module docs. Forking a multi-threaded
 /// process is undefined behavior.
+#[allow(unsafe_code)] // the §4.5 double-fork is unsafe by nature; single-threaded contract above.
 pub unsafe fn daemonize(readiness_timeout: Option<Duration>) -> io::Result<Daemonized> {
     // Ensure 0/1/2 are open BEFORE allocating the pipe / `/dev/null`, so neither
     // lands on a standard fd that a later `dup2` would silently clobber (a launcher
@@ -176,6 +182,7 @@ pub unsafe fn daemonize(readiness_timeout: Option<Duration>) -> io::Result<Daemo
 
 /// Report a post-fork startup failure to the launcher (best-effort) and terminate
 /// this forked process — never returning into the caller.
+#[allow(unsafe_code)] // async-signal-safe `_exit` in a forked child; see daemonize's contract.
 fn fail_in_fork(write_end: &OwnedFd, message: &str) -> ! {
     write_error_record(write_end, message);
     // SAFETY: `_exit` terminates immediately without running atexit/destructors.
@@ -183,6 +190,7 @@ fn fail_in_fork(write_end: &OwnedFd, message: &str) -> ! {
 }
 
 /// Best-effort raw write of an error record to the (still-open) write end.
+#[allow(unsafe_code)] // raw `write(2)` on a valid fd in a forked child (async-signal-safe path).
 fn write_error_record(write_end: &OwnedFd, message: &str) {
     let bytes = message.as_bytes();
     let len = bytes.len().min(MAX_PAYLOAD);
@@ -212,8 +220,10 @@ fn reap(child: nix::unistd::Pid) {
 /// Make sure fds 0/1/2 are all open (pointing at `/dev/null` if a launcher left one
 /// closed), so subsequent `pipe2`/`open` get fds ≥ 3 and `dup2` onto 0/1/2 cannot
 /// clobber them.
+#[allow(unsafe_code)] // raw fcntl/open/dup2/close on fixed std fd numbers; SAFETY notes inline.
 fn ensure_std_fds_open() -> io::Result<()> {
     for target in 0..3 {
+        // SAFETY: F_GETFD on a candidate std fd; no memory is touched.
         if unsafe { libc::fcntl(target, libc::F_GETFD) } != -1 {
             continue; // already open
         }
@@ -223,7 +233,9 @@ fn ensure_std_fds_open() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         if null != target {
+            // SAFETY: `null` is a freshly opened valid fd; `target` is a std fd.
             let rc = unsafe { libc::dup2(null, target) };
+            // SAFETY: closing the temporary fd we just opened.
             unsafe { libc::close(null) };
             if rc == -1 {
                 return Err(io::Error::last_os_error());
@@ -315,6 +327,7 @@ enum PollResult {
 }
 
 /// Wait up to `timeout` for `fd` to become readable (EINTR-retrying).
+#[allow(unsafe_code)] // raw `poll(2)` on a single pollfd; SAFETY note inline.
 fn poll_readable(fd: i32, timeout: Duration) -> io::Result<PollResult> {
     let mut remaining = timeout;
     loop {
@@ -325,6 +338,7 @@ fn poll_readable(fd: i32, timeout: Duration) -> io::Result<PollResult> {
             revents: 0,
         };
         let started = std::time::Instant::now();
+        // SAFETY: `pfd` is a valid, initialized single-element pollfd.
         let n = unsafe { libc::poll(&mut pfd, 1, ms) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -344,6 +358,7 @@ fn poll_readable(fd: i32, timeout: Duration) -> io::Result<PollResult> {
 }
 
 /// Point the daemon's stdin/stdout/stderr at `/dev/null` (it has no terminal).
+#[allow(unsafe_code)] // raw `dup2(2)` onto fixed std fds; SAFETY note inline.
 fn redirect_stdio_to_devnull() -> io::Result<()> {
     let devnull = std::fs::OpenOptions::new()
         .read(true)
