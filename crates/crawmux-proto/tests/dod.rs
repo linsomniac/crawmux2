@@ -255,10 +255,10 @@ fn an_over_budget_frame_is_rejected_on_both_encode_and_decode() {
 #[test]
 fn a_worst_case_max_grid_snapshot_fits_the_derived_viewer_host_budget() {
     // §7.3/§18: the VIEWER_HOST frame budget is the canonical
-    // `Config::derived_max_frame_bytes()` (grid-area `max_cols·max_rows` × (max_glyph_bytes
-    // + per-cell overhead) + header + the capped title), sized so a FULL ScreenSnapshot
-    // always fits. The budget is the **postcard** (canonical) size; json-debug is a
-    // debug-only aid and is not frame-budget-constrained.
+    // `Config::derived_max_frame_bytes()` (`max_cells` × (max_glyph_bytes + per-cell
+    // overhead) + header + the capped title), sized so a FULL ScreenSnapshot always
+    // fits. The budget is the **postcard** (canonical) size; json-debug is a debug-only
+    // aid and is not frame-budget-constrained.
     let cfg = Config::default();
     let budget = cfg.derived_max_frame_bytes();
     assert!(
@@ -271,7 +271,8 @@ fn a_worst_case_max_grid_snapshot_fits_the_derived_viewer_host_budget() {
     let cells = (cols as usize) * (rows as usize);
     assert_eq!(
         cells, cfg.max_cells as usize,
-        "this test assumes max_cells == max_cols*max_rows"
+        "default config has max_cells == max_cols*max_rows, so a full-grid snapshot \
+         is exactly the max_cells worst case the budget covers"
     );
 
     // Build a genuine WORST-CASE snapshot: every cell carries a max-bytes glyph, RGB

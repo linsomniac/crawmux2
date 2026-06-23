@@ -231,6 +231,25 @@ pub enum ConfigError {
     CeilingAboveAbsolute { ceiling: usize, absolute: usize },
     /// `delta_dirty_fraction` is not in (0.0, 1.0].
     BadDirtyFraction(f64),
+    /// A grid cap (`max_cols`/`max_rows`/`max_cells`) is zero — the grid must be at
+    /// least 1×1 and a zero area cap is unsatisfiable (§7.3).
+    ZeroCap { field: &'static str },
+    /// `max_cells` is below a per-axis cap, so that axis's full extent could never be
+    /// reached (the area cap would always clamp it) — e.g. `max_cells` 200 with
+    /// `max_cols` 400 makes a 400-wide grid impossible. Rejected as incoherent so a
+    /// per-axis cap is never a silent lie.
+    MaxCellsBelowDimension {
+        max_cells: u32,
+        dimension: u16,
+        axis: &'static str,
+    },
+    /// `default_size` violates a grid cap (zero dimension, exceeds `max_cols`/`max_rows`,
+    /// or its area exceeds `max_cells`) — the host could not start at this size.
+    DefaultSizeInvalid {
+        cols: u16,
+        rows: u16,
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -239,7 +258,7 @@ impl std::fmt::Display for ConfigError {
             Self::FrameCeilingExceeded { derived, ceiling } => write!(
                 f,
                 "derived worst-case frame {derived} B exceeds the hard ceiling {ceiling} B \
-                 (lower max_cols/max_rows/max_glyph_bytes or raise hard_frame_ceiling_bytes)"
+                 (lower max_cells/max_glyph_bytes or raise hard_frame_ceiling_bytes)"
             ),
             Self::CellsExceedGrid { max_cells, grid } => {
                 write!(f, "max_cells {max_cells} exceeds max_cols*max_rows {grid}")
@@ -251,6 +270,19 @@ impl std::fmt::Display for ConfigError {
             ),
             Self::BadDirtyFraction(v) => {
                 write!(f, "delta_dirty_fraction {v} must be in (0.0, 1.0]")
+            }
+            Self::ZeroCap { field } => write!(f, "grid cap {field} must be >= 1"),
+            Self::MaxCellsBelowDimension {
+                max_cells,
+                dimension,
+                axis,
+            } => write!(
+                f,
+                "max_cells {max_cells} is below {axis} {dimension}; the full {axis} extent \
+                 could never be reached (raise max_cells or lower {axis})"
+            ),
+            Self::DefaultSizeInvalid { cols, rows, reason } => {
+                write!(f, "default_size {cols}x{rows} {reason}")
             }
         }
     }
@@ -316,11 +348,62 @@ impl Config {
                 absolute: ABSOLUTE_FRAME_CEILING_BYTES,
             });
         }
+        // The grid must be at least 1×1 and the area cap satisfiable (§7.3); a zero cap
+        // would also make `clamp_to_caps`'s bounds degenerate.
+        for (field, is_zero) in [
+            ("max_cols", self.max_cols == 0),
+            ("max_rows", self.max_rows == 0),
+            ("max_cells", self.max_cells == 0),
+        ] {
+            if is_zero {
+                return Err(ConfigError::ZeroCap { field });
+            }
+        }
+        // `max_cells` is the area cap; it must admit at least one full-width row AND one
+        // full-height column, else a per-axis cap is an unreachable lie (a 400-col cap
+        // under a 200-cell area can never produce a 400-wide grid). This also keeps the
+        // "preserve width" `clamp_to_caps` invariant total for every accepted config.
+        if u32::from(self.max_cols) > self.max_cells {
+            return Err(ConfigError::MaxCellsBelowDimension {
+                max_cells: self.max_cells,
+                dimension: self.max_cols,
+                axis: "max_cols",
+            });
+        }
+        if u32::from(self.max_rows) > self.max_cells {
+            return Err(ConfigError::MaxCellsBelowDimension {
+                max_cells: self.max_cells,
+                dimension: self.max_rows,
+                axis: "max_rows",
+            });
+        }
         let grid = u32::from(self.max_cols) * u32::from(self.max_rows);
         if self.max_cells > grid {
             return Err(ConfigError::CellsExceedGrid {
                 max_cells: self.max_cells,
                 grid,
+            });
+        }
+        // The configured initial size must itself fit every cap, so the host always has
+        // a valid starting grid (no startup clamp) and an impossible default is rejected
+        // rather than silently reshaped.
+        let (dc, dr) = (self.default_size.cols, self.default_size.rows);
+        let default_reason = if dc == 0 || dr == 0 {
+            Some("has a zero dimension")
+        } else if dc > self.max_cols {
+            Some("exceeds max_cols")
+        } else if dr > self.max_rows {
+            Some("exceeds max_rows")
+        } else if u32::from(dc) * u32::from(dr) > self.max_cells {
+            Some("area exceeds max_cells")
+        } else {
+            None
+        };
+        if let Some(reason) = default_reason {
+            return Err(ConfigError::DefaultSizeInvalid {
+                cols: dc,
+                rows: dr,
+                reason,
             });
         }
         let derived = self.derived_max_frame_bytes();
@@ -334,34 +417,82 @@ impl Config {
     }
 
     /// The analytic worst-case `ScreenSnapshot` frame size for these caps
-    /// (`max_cols·max_rows × (max_glyph_bytes + per-cell overhead) + header + title cap`).
+    /// (`max_cells × (max_glyph_bytes + per-cell overhead) + header + title cap`).
     ///
-    /// Uses the full **grid area** (`max_cols × max_rows`), not `max_cells`: a snapshot
-    /// carries one cell per grid position, and the live grid is bounded by its dimension
-    /// caps. `max_cells` is `≤` the grid area (validated) but is **not** enforced as a
-    /// runtime clamp on the grid, so budgeting `max_cells` could under-size the frame —
-    /// the grid area is the true upper bound on a snapshot's cell count.
-    /// AIDEV-QUESTION: is `max_cells` meant to clamp the live grid (a memory cap below
-    /// the dimensions) — which would need enforcement in size resolution/resize — or is
-    /// it advisory? The budget is sound either way (it uses the looser grid-area bound).
+    /// Uses **`max_cells`** — the enforced live-grid **area** cap (§7.3) — not the looser
+    /// `max_cols × max_rows` rectangle. A `ScreenSnapshot` carries exactly one cell per
+    /// live grid position, and the authoritative grid is bounded to `max_cells` cells
+    /// because **every** path that sets its size routes through [`Config::clamp_to_caps`]
+    /// (`resolve_size` at startup; the controller `Resize` handler, §6.4). So `max_cells`
+    /// is the true upper bound on a snapshot's cell count, and budgeting from it is both
+    /// tight and spec-faithful (matches the impl-guide's `max_cells × per-cell-worst-case`).
+    ///
+    /// AIDEV-NOTE (resolved in the M3 design loop — Codex + antigravity): `max_cells` is
+    /// an **enforced** memory/area cap on the live grid, **not advisory**. It bounds the
+    /// grid *area* independently of the per-axis *shape* caps (`max_cols`/`max_rows`), so
+    /// an operator can allow a wide **or** tall grid without allowing the full rectangle;
+    /// since the host fans the full grid to every viewer (§6.4), area × viewers is the
+    /// real memory driver. Defense-in-depth for the "a full snapshot always fits the
+    /// budget" guarantee is the wire `max_frame_length` backstop (an over-cap frame is
+    /// cleanly *rejected*, never silently truncated) — not a looser budget here.
+    /// AIDEV-TODO (M5 ViewerHub): the controller `Resize` handler MUST route through
+    /// [`Config::clamp_to_caps`] (clamp by `max_cols`/`max_rows` **and** `max_cells`) and
+    /// SHOULD `debug_assert!(cells <= max_cells)` before encoding a snapshot, or this
+    /// `max_cells`-derived budget is unsound. (`resolve_size` already clamps the startup
+    /// size; until the `Resize` handler exists the grid is only ever set once, at startup.)
     ///
     /// The `+ MAX_TITLE_BYTES` term is the program-set-title allowance: the host
     /// caps the title to [`MAX_TITLE_BYTES`](crate::screen::MAX_TITLE_BYTES) when
     /// building a snapshot, so including it here keeps the "a full `ScreenSnapshot`
     /// always fits the budget" guarantee (§7.3/§7.4) analytically true.
     ///
-    /// Fully **saturating**: `max_cols`/`max_rows`/`max_glyph_bytes` are operator-
-    /// settable (env/TOML), so an absurd value must saturate to `usize::MAX` (→ a clean
+    /// Fully **saturating**: `max_cells`/`max_glyph_bytes` are operator-settable
+    /// (env/TOML), so an absurd value must saturate to `usize::MAX` (→ a clean
     /// `FrameCeilingExceeded`), never panic (debug) or wrap (release) into a tiny
     /// value that `validate()` would wrongly accept.
     #[must_use]
     pub fn derived_max_frame_bytes(&self) -> usize {
         const HEADER: usize = 256;
-        (self.max_cols as usize)
-            .saturating_mul(self.max_rows as usize)
+        (self.max_cells as usize)
             .saturating_mul(self.max_glyph_bytes.saturating_add(PER_CELL_OVERHEAD))
             .saturating_add(HEADER)
             .saturating_add(crate::screen::MAX_TITLE_BYTES)
+    }
+
+    /// Clamp a requested terminal size to the configured caps (§7.3 "a `Resize` beyond
+    /// the cap is **clamped** to it"). Per-axis first (`max_cols`/`max_rows`), then the
+    /// **area** cap `max_cells` by **preserving width and shrinking height** — width
+    /// reflow is the disruptive axis for a TUI; row count is elastic.
+    ///
+    /// This is the single enforcement point that makes the live grid provably
+    /// `≤ max_cells` cells (the [`derived_max_frame_bytes`](Self::derived_max_frame_bytes)
+    /// budget depends on it): `resolve_size` applies it at startup and the M5 controller
+    /// `Resize` handler must apply it too (see the AIDEV-TODO above).
+    ///
+    /// **Total** — never panics on any input. The upper bounds are forced `>= 1`, so even
+    /// a degenerate *unvalidated* config (a zero cap) returns a `1×1` grid rather than
+    /// panicking; [`validate`](Self::validate) rejects such configs up front, so for any
+    /// accepted config the `.max(1)` guards are no-ops and step 3 is unreachable.
+    #[must_use]
+    pub fn clamp_to_caps(&self, req: Size) -> Size {
+        let max_cols = self.max_cols.max(1);
+        let max_rows = self.max_rows.max(1);
+        let max_cells = self.max_cells.max(1); // a 0 area cap is unsatisfiable (validate rejects it)
+        let mut cols = req.cols.clamp(1, max_cols);
+        let mut rows = req.rows.clamp(1, max_rows);
+        // Area cap: preserve width, shrink height. All math in u32; the `.min(max_rows)`
+        // bounds the quotient to `u16` range, so the cast never truncates.
+        if u32::from(cols) * u32::from(rows) > max_cells {
+            let fit = max_cells / u32::from(cols);
+            rows = (fit.min(u32::from(max_rows)) as u16).max(1);
+        }
+        // Defensive totality: only reachable when `cols > max_cells` (an unvalidated
+        // config with `max_cells < max_cols`); a validated config makes this dead code.
+        if u32::from(cols) * u32::from(rows) > max_cells {
+            cols = (max_cells.min(u32::from(max_cols)) as u16).max(1);
+            rows = 1;
+        }
+        Size { cols, rows }
     }
 
     /// Resolve the runtime directory `$RT` per §13. An explicit override
@@ -504,7 +635,7 @@ mod tests {
     #[test]
     fn default_derived_frame_is_under_ceiling() {
         let c = Config::default();
-        // 64000 * (64+16) + 256 + MAX_TITLE_BYTES ≈ 5.1 MB, under the 16 MiB ceiling.
+        // max_cells 64000 * (64+16) + 256 + MAX_TITLE_BYTES ≈ 5.1 MB, under the 16 MiB ceiling.
         assert!(c.derived_max_frame_bytes() < c.hard_frame_ceiling_bytes);
     }
 
@@ -514,9 +645,8 @@ mod tests {
         let c = Config::default();
         // The derived budget reserves room for a worst-case (fully-capped) title,
         // so a full snapshot carrying a MAX_TITLE_BYTES title still fits (§7.3/§7.4).
-        let cells_part =
-            (c.max_cols as usize) * (c.max_rows as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD);
-        let without_title = cells_part + 256; // grid-area cells + HEADER
+        let cells_part = (c.max_cells as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD);
+        let without_title = cells_part + 256; // max_cells cells + HEADER
         assert_eq!(
             c.derived_max_frame_bytes(),
             without_title + MAX_TITLE_BYTES,
@@ -541,25 +671,200 @@ mod tests {
     }
 
     #[test]
-    fn derived_budget_uses_grid_area_not_max_cells() {
-        // A config whose max_cells is below the grid area must still budget the FULL
-        // grid — the live grid is bounded by its dimensions, not max_cells, and isn't
-        // clamped to it — so a full snapshot can never overflow the derived budget.
+    fn derived_budget_uses_max_cells_not_grid_area() {
+        // A *valid* config whose max_cells is below the grid rectangle (but ≥ each axis
+        // cap, and default_size fits) budgets from max_cells — the enforced live-grid
+        // area cap (§7.3) — not the looser max_cols×max_rows rectangle.
         use crate::screen::MAX_TITLE_BYTES;
         let c = Config {
-            max_cols: 100,
-            max_rows: 100,
-            max_cells: 1,
+            max_cols: 300,
+            max_rows: 300,
+            max_cells: 50_000,
             ..Config::default()
         };
-        let grid_area = 100 * 100;
-        let expected = grid_area * (c.max_glyph_bytes + PER_CELL_OVERHEAD) + 256 + MAX_TITLE_BYTES;
+        c.validate().expect("config is valid");
+        let expected = 50_000 * (c.max_glyph_bytes + PER_CELL_OVERHEAD) + 256 + MAX_TITLE_BYTES;
         assert_eq!(c.derived_max_frame_bytes(), expected);
+        // ... and strictly below what the full grid rectangle would budget.
+        let grid_area_budget =
+            (c.max_cols as usize) * (c.max_rows as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD);
         assert!(
-            c.derived_max_frame_bytes()
-                > (c.max_cells as usize) * (c.max_glyph_bytes + PER_CELL_OVERHEAD),
-            "budget must exceed a max_cells-only budget"
+            c.derived_max_frame_bytes() < grid_area_budget,
+            "budget must use max_cells, not the larger grid rectangle"
         );
+    }
+
+    #[test]
+    fn clamp_to_caps_enforces_dimensions_and_area() {
+        // max_cells 5000 < grid 20000, ≥ each axis cap (200/100), default_size 80x24 fits.
+        let c = Config {
+            max_cols: 200,
+            max_rows: 100,
+            max_cells: 5_000,
+            ..Config::default()
+        };
+        c.validate().expect("config is valid");
+        // Within every cap → unchanged.
+        assert_eq!(
+            c.clamp_to_caps(Size { cols: 80, rows: 24 }),
+            Size { cols: 80, rows: 24 }
+        );
+        // Over a per-axis cap → clamped on that axis.
+        assert_eq!(
+            c.clamp_to_caps(Size {
+                cols: 999,
+                rows: 50
+            })
+            .cols,
+            200
+        );
+        assert_eq!(
+            c.clamp_to_caps(Size {
+                cols: 50,
+                rows: 999
+            })
+            .rows,
+            100
+        );
+        // Over the area cap → width preserved, height shrunk to fit (5000/200 = 25).
+        let r = c.clamp_to_caps(Size {
+            cols: 200,
+            rows: 100,
+        });
+        assert_eq!((r.cols, r.rows), (200, 25));
+        assert!(u32::from(r.cols) * u32::from(r.rows) <= c.max_cells);
+        // A zero request is floored to a valid 1×1 grid.
+        assert_eq!(
+            c.clamp_to_caps(Size { cols: 0, rows: 0 }),
+            Size { cols: 1, rows: 1 }
+        );
+    }
+
+    #[test]
+    fn clamp_to_caps_is_total_and_never_truncates() {
+        // A pathological *unvalidated* config (zero caps) must not panic — total by design.
+        let zero = Config {
+            max_cols: 0,
+            max_rows: 0,
+            max_cells: 0,
+            ..Config::default()
+        };
+        let r = zero.clamp_to_caps(Size {
+            cols: 9999,
+            rows: 9999,
+        });
+        assert!(r.cols >= 1 && r.rows >= 1);
+        // max_cells beyond u16::MAX (65535) must not truncate the shrunk height. Grid
+        // 160000 > max_cells 70000, so a full request hits the area branch: 70000/400 =
+        // 175 rows (the u32 quotient is cast safely, never wrapped).
+        let big = Config {
+            max_cols: 400,
+            max_rows: 400,
+            max_cells: 70_000,
+            ..Config::default()
+        };
+        let r = big.clamp_to_caps(Size {
+            cols: 400,
+            rows: 400,
+        });
+        assert_eq!((r.cols, r.rows), (400, 175));
+        assert!(u32::from(r.cols) * u32::from(r.rows) <= big.max_cells);
+    }
+
+    #[test]
+    fn validate_rejects_zero_caps() {
+        for c in [
+            Config {
+                max_cols: 0,
+                ..Config::default()
+            },
+            Config {
+                max_rows: 0,
+                ..Config::default()
+            },
+            Config {
+                max_cells: 0,
+                ..Config::default()
+            },
+        ] {
+            assert!(matches!(c.validate(), Err(ConfigError::ZeroCap { .. })));
+        }
+    }
+
+    #[test]
+    fn validate_rejects_max_cells_below_an_axis_cap() {
+        // max_cols 400 with max_cells 200 → a 400-wide grid is unreachable.
+        let c = Config {
+            max_cells: 200,
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::MaxCellsBelowDimension {
+                axis: "max_cols",
+                ..
+            })
+        ));
+        // max_rows 160 unreachable when max_cells < max_rows but ≥ max_cols.
+        let c = Config {
+            max_cols: 100,
+            max_rows: 160,
+            max_cells: 120,
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::MaxCellsBelowDimension {
+                axis: "max_rows",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_a_default_size_that_violates_the_caps() {
+        // default_size wider than max_cols.
+        let c = Config {
+            default_size: Size {
+                cols: 500,
+                rows: 24,
+            },
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::DefaultSizeInvalid {
+                reason: "exceeds max_cols",
+                ..
+            })
+        ));
+        // default_size area over a (valid) tight max_cells.
+        let c = Config {
+            max_cols: 300,
+            max_rows: 300,
+            max_cells: 400,
+            default_size: Size { cols: 80, rows: 24 }, // 1920 > 400
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::DefaultSizeInvalid {
+                reason: "area exceeds max_cells",
+                ..
+            })
+        ));
+        // A zero default dimension.
+        let c = Config {
+            default_size: Size { cols: 0, rows: 24 },
+            ..Config::default()
+        };
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::DefaultSizeInvalid {
+                reason: "has a zero dimension",
+                ..
+            })
+        ));
     }
 
     #[test]

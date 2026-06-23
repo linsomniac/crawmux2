@@ -14,7 +14,7 @@
 use std::fmt;
 use std::process::Command;
 
-use crawmux_core::config::Size;
+use crawmux_core::config::{Config, Size};
 use crawmux_core::hook::StatusToken;
 use crawmux_core::ids::InstanceId;
 use crawmux_core::wire::program_basename;
@@ -149,11 +149,19 @@ pub fn child_env(kind: ProgramKind, status: Option<&StatusEnv>) -> ChildEnv {
     }
 }
 
-/// Resolve the PTY size: the `--size` request if present, else the configured
-/// `default_size` (80×24, §4.4/§14).
+/// Resolve the PTY/grid size: the `--size` request if present, else the configured
+/// `default_size`, in both cases **clamped to the grid caps** via
+/// [`Config::clamp_to_caps`] (§7.3/§14). This is the startup half of `max_cells`
+/// enforcement — it makes the live grid provably `≤ max_cells` cells, which the
+/// per-frame budget ([`Config::derived_max_frame_bytes`]) relies on. `default_size` is
+/// validated to fit every cap, so the no-request path returns it unchanged.
+///
+/// AIDEV-NOTE: whoever populates `LaunchSpec.size` MUST go through this (not a raw
+/// `--size`), and the M5 controller `Resize` handler MUST clamp the same way, or an
+/// over-`max_cells` grid could reach the wire and overflow the derived frame budget.
 #[must_use]
-pub fn resolve_size(requested: Option<Size>, default: Size) -> Size {
-    requested.unwrap_or(default)
+pub fn resolve_size(requested: Option<Size>, cfg: &Config) -> Size {
+    cfg.clamp_to_caps(requested.unwrap_or(cfg.default_size))
 }
 
 #[cfg(test)]
@@ -306,13 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn resolve_size_prefers_the_request_then_the_default() {
-        let default = Size { cols: 80, rows: 24 };
-        assert_eq!(resolve_size(None, default), default);
-        let req = Size {
+    fn resolve_size_clamps_request_else_defaults() {
+        let cfg = Config::default();
+        // No request → the (cap-fitting) default_size, unchanged.
+        assert_eq!(resolve_size(None, &cfg), cfg.default_size);
+        // An in-bounds request is preserved.
+        let ok = Size {
             cols: 120,
             rows: 40,
         };
-        assert_eq!(resolve_size(Some(req), default), req);
+        assert_eq!(resolve_size(Some(ok), &cfg), ok);
+        // An over-cap request is clamped to the caps (default 400×160, area 64000 fits).
+        let big = resolve_size(
+            Some(Size {
+                cols: 9999,
+                rows: 9999,
+            }),
+            &cfg,
+        );
+        assert_eq!((big.cols, big.rows), (cfg.max_cols, cfg.max_rows));
     }
 }

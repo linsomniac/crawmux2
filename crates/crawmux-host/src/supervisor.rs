@@ -52,7 +52,10 @@ pub struct LaunchSpec {
     /// Operator-facing name + description.
     pub name: String,
     pub description: String,
-    /// The resolved PTY size.
+    /// The resolved PTY/grid size. MUST be a
+    /// [`resolve_size`](crate::launch::resolve_size) output (clamped to the grid caps
+    /// incl. `max_cells`), never a raw `--size`: the per-frame budget (§7.3) relies on
+    /// the live grid being `≤ max_cells` cells.
     pub size: Size,
     /// Whether to persist the full argv (§9.1/§13; default off).
     pub persist_argv: bool,

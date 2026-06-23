@@ -318,8 +318,8 @@ milestone deliberately deferred):
   `RequestSnapshot` handling; emit `Bell`/`ControllerChanged`/`Exited`/`Denied`; read-only for observers +
   EXITED; reply
   `Denied{reason:"unsupported"}` to `RequestNewWindow` (G10 reserved, §11.6). **Clamp** any `Resize` beyond
-  `max_cols`/`max_rows` to the cap (no error) and **truncate** a paste exceeding `max_paste_bytes`, warning
-  the viewer (§7.3/§9.3).
+  `max_cols`/`max_rows` **and** `max_cells` (via `Config::clamp_to_caps` — preserve width, shrink height) to
+  the cap (no error) and **truncate** a paste exceeding `max_paste_bytes`, warning the viewer (§7.3/§9.3).
 - **InputEncoder:** semantic `InputEvent` → PTY bytes via the VtEngine's current mode flags. **The impl
   guide carries the authoritative, exhaustive table** (spec §7.5 delegates it here). `CSI`=`ESC[`=`0x1b 0x5b`;
   `SS3`=`ESC O`=`0x1b 0x4f`. The modifier param `M = 1 + Shift(1) + Alt(2) + Ctrl(4) + Meta(8)`.
