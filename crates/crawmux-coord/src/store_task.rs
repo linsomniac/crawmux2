@@ -6,18 +6,23 @@
 //! hold a clone-able [`StoreHandle`] (just the `Sender`). This also keeps the blocking
 //! SQLite calls off the tokio worker threads entirely.
 //!
-//! Only *writes* are modeled here. The one read line 76 needs — the startup
-//! `load_dashboard` that seeds the Registry — is done **synchronously before** the `Store`
-//! is handed to this thread (so it never has to round-trip through the channel). Writes are
-//! **fire-and-forget** from the caller's view: the in-memory Registry is canonical and a
-//! failed/late durable write is advisory (the owner thread logs it).
+//! Writes are **fire-and-forget** from the caller's view: the in-memory Registry is
+//! canonical and a failed/late durable write is advisory (the owner thread logs it). The
+//! startup `load_dashboard` that seeds the Registry is done **synchronously before** the
+//! `Store` is handed to this thread (so it never round-trips the channel). The one
+//! **runtime read** — a viewer's `GetHistory` (M4 line 77) — is a request/reply over the
+//! same channel ([`StoreCmd::GetHistory`] carries a one-shot reply sender), keeping the
+//! `!Sync` `Connection` confined to this single thread.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 
-use crate::store::{InstanceRow, Store};
+use tokio::sync::oneshot;
 
-/// A durable write to apply to the owned [`Store`].
+use crate::store::{InstanceRow, StatusEvent, Store};
+
+/// A command for the owned [`Store`] — a durable write, or the one runtime read
+/// (`GetHistory`) the ViewerHandler needs (M4 line 77).
 #[derive(Debug)]
 pub enum StoreCmd {
     /// Persist (insert or refresh) a **live** (active/lingering) row — the
@@ -28,6 +33,15 @@ pub enum StoreCmd {
         host_id: String,
         instance_id: String,
         finalized_at: i64,
+    },
+    /// Read an instance's status history (chronological), replying on the one-shot
+    /// `reply` channel — a viewer `GetHistory` (§9.2/§12). A dropped `reply` (the viewer
+    /// went away) is harmless; an empty Vec is sent on a read error.
+    GetHistory {
+        host_id: String,
+        instance_id: String,
+        limit: Option<u32>,
+        reply: oneshot::Sender<Vec<StatusEvent>>,
     },
 }
 
@@ -44,6 +58,32 @@ impl StoreHandle {
     /// the in-memory state is canonical (§5.5).
     pub fn send(&self, cmd: StoreCmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    /// Read an instance's status history through the owner thread (the `!Sync` `Connection`
+    /// stays confined there). Returns the events **chronologically** (oldest → newest), or
+    /// an empty Vec if the owner thread is gone, the reply is dropped, or the read failed —
+    /// `GetHistory` is advisory, never an error to the viewer (§9.2).
+    pub async fn get_history(
+        &self,
+        host_id: String,
+        instance_id: String,
+        limit: Option<u32>,
+    ) -> Vec<StatusEvent> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(StoreCmd::GetHistory {
+                host_id,
+                instance_id,
+                limit,
+                reply,
+            })
+            .is_err()
+        {
+            return Vec::new(); // owner thread gone
+        }
+        rx.await.unwrap_or_default() // dropped reply → empty
     }
 }
 
@@ -62,6 +102,26 @@ pub fn spawn_store_owner(store: Store) -> std::io::Result<(StoreHandle, JoinHand
 /// not fatal (the in-memory Registry remains the source of truth).
 fn run_store_owner(store: Store, rx: &Receiver<StoreCmd>) {
     while let Ok(cmd) = rx.recv() {
+        // A read (`GetHistory`) replies on its own channel and is not a write error path;
+        // handle it first so the write-error logging below applies only to writes.
+        if let StoreCmd::GetHistory {
+            host_id,
+            instance_id,
+            limit,
+            reply,
+        } = cmd
+        {
+            let events = match store.get_history(&host_id, &instance_id, limit) {
+                Ok(events) => events,
+                Err(e) => {
+                    tracing::warn!(error = %e, "coordinator GetHistory read failed; replying empty");
+                    Vec::new()
+                }
+            };
+            // A dropped receiver (the viewer disconnected) is benign — ignore the result.
+            let _ = reply.send(events);
+            continue;
+        }
         let result = match &cmd {
             StoreCmd::Upsert(row) => store.upsert_instance(row),
             StoreCmd::Finalize {
@@ -71,6 +131,7 @@ fn run_store_owner(store: Store, rx: &Receiver<StoreCmd>) {
             } => store
                 .finalize_exited(host_id, instance_id, *finalized_at)
                 .map(|_| ()),
+            StoreCmd::GetHistory { .. } => unreachable!("handled above"),
         };
         if let Err(e) = result {
             tracing::warn!(error = %e, "coordinator durable store write failed (in-memory state is canonical)");
@@ -106,15 +167,17 @@ mod tests {
     /// A secure 0700 root under `$XDG_RUNTIME_DIR` (the system tempdir is 1777 and fails
     /// the §13 ancestor walk), with the `state` child left for `Store::open` to create
     /// 0700. `None` → skip (no secure base available, e.g. a headless CI without
-    /// `XDG_RUNTIME_DIR`). Removed on drop.
+    /// `XDG_RUNTIME_DIR`). Removed on drop. The `label` keeps concurrently-running tests in
+    /// the **same** process (same pid) from sharing a directory — without it one test's
+    /// `remove_dir_all`-on-drop would destroy another's database.
     struct SecureRoot {
         root: std::path::PathBuf,
     }
     impl SecureRoot {
-        fn new() -> Option<Self> {
+        fn new(label: &str) -> Option<Self> {
             use std::os::unix::fs::PermissionsExt;
             let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-            let root = base.join(format!("crawmux-store-task-{}", std::process::id()));
+            let root = base.join(format!("crawmux-store-task-{}-{label}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir(&root).ok()?;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok()?;
@@ -132,7 +195,7 @@ mod tests {
 
     #[test]
     fn owner_thread_applies_upsert_then_finalize_and_stops_on_close() {
-        let Some(secure) = SecureRoot::new() else {
+        let Some(secure) = SecureRoot::new("upsert-finalize") else {
             eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk store-task test");
             return;
         };
@@ -165,5 +228,40 @@ mod tests {
             store.contains_instance(host, id).unwrap(),
             "the finalized row is retained for id-no-reuse"
         );
+    }
+
+    #[tokio::test]
+    async fn get_history_reads_chronologically_through_the_owner_thread() {
+        let Some(secure) = SecureRoot::new("get-history") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk store-task test");
+            return;
+        };
+        let store = Store::open(&secure.state_dir()).unwrap();
+        let host = "550e8400-e29b-41d4-a716-446655440000";
+        let id = "ABCDEFGH";
+        // Seed two status events directly (status-event *append* is line 80; line 77 only
+        // needs the read path), then confine the store to the owner thread.
+        store
+            .append_status_event(host, id, 200, "working", None)
+            .unwrap();
+        store
+            .append_status_event(host, id, 100, "starting", None)
+            .unwrap();
+        let (handle, join) = spawn_store_owner(store).unwrap();
+
+        // GetHistory through the handle returns events oldest → newest (by append id).
+        let events = handle.get_history(host.into(), id.into(), None).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].status, "working", "chronological = append order");
+        assert_eq!(events[1].status, "starting");
+
+        // An unknown instance reads back empty (not an error).
+        let none = handle
+            .get_history(host.into(), "ZZZZZZZZ".into(), None)
+            .await;
+        assert!(none.is_empty());
+
+        drop(handle);
+        join.join().unwrap();
     }
 }

@@ -4,11 +4,15 @@
 //! allow-lists + the in-memory [`Registry`]. The SQLite Store, AttentionModel, and
 //! Reconciler (M4 lines 72–78) hang off [`CoordContext`] as they land.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::sync::mpsc::Sender;
+
 use crawmux_core::config::Config;
+use crawmux_core::wire::host_coord::CoordToHost;
 use crawmux_proto::{ChannelId, CodecId};
 
 use crate::registry::{ConnId, PersistedInstance, Registry};
@@ -59,6 +63,19 @@ pub struct CoordContext {
     /// operation (see the AIDEV-NOTE on [`crate::store::Store`]: the `!Sync` connection is
     /// confined to that one thread, never shared as `&Store`).
     store: Option<StoreHandle>,
+    /// The **coordinator→host push channel** registry (M4 line 77): for each live
+    /// `HOST_COORD` connection, the sender its handler ([`crate::handlers::run_host`])
+    /// drains and forwards to the host. Keyed by the connection's [`ConnId`] — the same id
+    /// recorded on the [`Registry`] record's owner — so the ViewerHandler can deliver an
+    /// operator `ApplyMetadata`/`Terminate`/`FinalizeExited` to *the host that owns the
+    /// targeted instance*. A handler registers its sender on start and removes it on end;
+    /// [`UNOWNED_CONN`](crate::registry::UNOWNED_CONN) is never a key (no host owns a
+    /// seeded/disowned record), so a push to a host-gone instance simply finds no sender. The
+    /// channel is **bounded**
+    /// ([`HOST_PUSH_CHANNEL_BOUND`](crate::handlers::HOST_PUSH_CHANNEL_BOUND)) so a wedged host
+    /// cannot make queued pushes grow unbounded — [`Self::push_to_host`] `try_send`s and fails
+    /// fast when the queue is full.
+    host_senders: Mutex<HashMap<ConnId, Sender<CoordToHost>>>,
 }
 
 impl CoordContext {
@@ -86,6 +103,7 @@ impl CoordContext {
             next_conn: AtomicU64::new(1),
             active_connections: AtomicU64::new(0),
             store,
+            host_senders: Mutex::new(HashMap::new()),
         }
     }
 
@@ -121,6 +139,45 @@ impl CoordContext {
     #[must_use]
     pub fn store(&self) -> Option<&StoreHandle> {
         self.store.as_ref()
+    }
+
+    /// Register a `HOST_COORD` connection's outbound push sender (M4 line 77), so the
+    /// ViewerHandler can deliver an operator `ApplyMetadata`/`Terminate`/`FinalizeExited` to
+    /// the host that owns the targeted instance. Called by [`crate::handlers::run_host`] on
+    /// start with the same [`ConnId`] it records as the registration owner. A poisoned mutex
+    /// degrades gracefully (the push simply won't find a sender — the in-memory transition
+    /// still stands).
+    pub fn register_host_sender(&self, conn: ConnId, tx: Sender<CoordToHost>) {
+        if let Ok(mut map) = self.host_senders.lock() {
+            map.insert(conn, tx);
+        }
+    }
+
+    /// Remove a host connection's push sender when its handler ends (EOF/abort). After this,
+    /// a push to `conn` finds no sender (the host is gone).
+    pub fn unregister_host_sender(&self, conn: ConnId) {
+        if let Ok(mut map) = self.host_senders.lock() {
+            map.remove(&conn);
+        }
+    }
+
+    /// Deliver a `CoordToHost` message to the host connection `conn` owns, if it is still
+    /// live (M4 line 77). Returns `true` iff a live sender accepted it; `false` when no host
+    /// connection owns `conn` (gone / never connected /
+    /// [`UNOWNED_CONN`](crate::registry::UNOWNED_CONN)) **or its bounded push queue is full**
+    /// (the host is connected but wedged / not draining `coord.sock`) — the caller turns that
+    /// into a failure `Ack` for the operator. Non-blocking (a `try_send`): it never awaits on a
+    /// slow host, so a wedged host cannot stall the ViewerHandler nor grow the queue without
+    /// bound. The host *reacting* to the message is its own concern (M4 line 80).
+    #[must_use]
+    pub fn push_to_host(&self, conn: ConnId, msg: CoordToHost) -> bool {
+        let Ok(map) = self.host_senders.lock() else {
+            return false;
+        };
+        match map.get(&conn) {
+            Some(tx) => tx.try_send(msg).is_ok(),
+            None => false,
+        }
     }
 
     /// Seed the Registry from durable persistence at startup (§12/§5.5 restart-load),

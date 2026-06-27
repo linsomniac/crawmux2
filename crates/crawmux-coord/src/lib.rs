@@ -15,8 +15,14 @@
 //! (`liveness ≠ status`, §5.5), the startup **restart-load** that seeds the Registry from
 //! the durable [`store`] via a dedicated owner thread ([`store_task`]), the §5.5 host-gone
 //! control-connection-EOF reconcile, and the periodic cross-instance [`reconcile`]r that
-//! reaps dead-host orphans (§5.2/§4.5). Still to come: the ViewerHandler, AttentionModel,
-//! the clock-domain formalization, and the host-side `CoordinatorClient`.
+//! reaps dead-host orphans (§5.2/§4.5); and the **ViewerHandler** (line 77) —
+//! [`handlers::run_viewer`] services the operator's mutating `VIEWER_COORD` requests
+//! (`SetName`/`SetDescription`/`SetNote`/`SetManualLabel`/`Kill`/`Dismiss`, each `req_id`-
+//! `Ack`'d), `GetHistory`, and the initial `Subscribe`/`Query` `Dashboard` snapshot
+//! ([`viewmap`]), delivering `ApplyMetadata`/`Terminate`/`FinalizeExited` to the owning host
+//! over the new coordinator→host push channel. Still to come: the AttentionModel + dashboard
+//! delta fan-out (line 78), the clock-domain formalization (line 79), and the host-side
+//! `CoordinatorClient` (line 80).
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
@@ -42,6 +48,8 @@ pub mod serve;
 pub mod store;
 #[cfg(unix)]
 pub mod store_task;
+#[cfg(unix)]
+pub mod viewmap;
 
 #[cfg(unix)]
 pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};

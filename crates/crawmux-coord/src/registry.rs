@@ -144,6 +144,14 @@ impl InstanceRecord {
     pub fn awaiting_reconnect(&self) -> bool {
         self.awaiting_reconnect
     }
+
+    /// The control connection that currently owns this registration, or [`UNOWNED_CONN`]
+    /// for a seeded/disowned (host-gone) record. The ViewerHandler reads this to route an
+    /// operator `ApplyMetadata`/`Terminate`/`FinalizeExited` to the owning host (M4 line 77).
+    #[must_use]
+    pub fn owner_conn(&self) -> ConnId {
+        self.conn
+    }
 }
 
 /// Fields the host supplies on `Register` (the wire `HostToCoord::Register` minus the
@@ -248,6 +256,21 @@ pub enum LostAction {
     /// An **already-lingering** (EXITED) instance was removed (its host, which was keeping
     /// the linger alive, is gone) → the caller `finalize_exited`s it in the Store.
     Finalized,
+}
+
+/// The outcome of an operator [`Registry::dismiss`] (`VIEWER_COORD::Dismiss`, §11.4).
+#[derive(Debug, Clone)]
+pub enum DismissOutcome {
+    /// The EXITED-lingering record was removed; the boxed record is the removed record so
+    /// the caller can finalize it in the Store + notify its (still live) host. Boxed so the
+    /// large variant does not bloat the unit variants (`clippy::large_enum_variant`), as
+    /// [`crate::store_task::StoreCmd::Upsert`] does.
+    Dismissed(Box<InstanceRecord>),
+    /// The instance exists but is still **running** (not EXITED) — it cannot be dismissed
+    /// (the operator must `Kill` it first).
+    NotExited,
+    /// No such instance.
+    Unknown,
 }
 
 /// One registration affected by a host-gone connection loss
@@ -526,6 +549,67 @@ impl Registry {
         } else {
             false
         }
+    }
+
+    /// Operator note edit (`VIEWER_COORD::SetNote`, M4 line 77). The note is
+    /// **Coordinator-owned** — never host-set and never pushed back to the host (unlike
+    /// `name`/`description`, which carry D17 provenance). An **empty** string clears the
+    /// note (`None`), the natural "remove the note" affordance. Returns whether the
+    /// instance existed.
+    pub fn set_note(&mut self, key: &InstanceKey, note: String) -> bool {
+        if let Some(rec) = self.instances.get_mut(key) {
+            rec.note = if note.is_empty() { None } else { Some(note) };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Operator manual-status-label edit (`VIEWER_COORD::SetManualLabel`, the only
+    /// non-Claude status affordance, §8.5; M4 line 77). Coordinator-owned like
+    /// [`Self::set_note`]; an **empty** string clears it. Returns whether the instance
+    /// existed.
+    pub fn set_manual_label(&mut self, key: &InstanceKey, label: String) -> bool {
+        if let Some(rec) = self.instances.get_mut(key) {
+            rec.manual_label = if label.is_empty() { None } else { Some(label) };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Operator **dismiss** of an EXITED-lingering instance (`VIEWER_COORD::Dismiss` →
+    /// `FinalizeExited`, §11.4; M4 line 77). By **Coordinator authority** (not
+    /// connection-owned — a viewer is not the host): an instance whose status is `Exited`
+    /// is removed from the Registry and returned ([`DismissOutcome::Dismissed`]) so the
+    /// caller finalizes it in the durable Store and pushes `FinalizeExited` to its (still
+    /// live) host. A **running** instance cannot be dismissed
+    /// ([`DismissOutcome::NotExited`] — the operator must `Kill` it first); an unknown id
+    /// is [`DismissOutcome::Unknown`].
+    pub fn dismiss(&mut self, key: &InstanceKey) -> DismissOutcome {
+        match self.instances.get(key) {
+            None => DismissOutcome::Unknown,
+            Some(rec) if rec.status != Status::Exited => DismissOutcome::NotExited,
+            Some(_) => {
+                // Safe: just checked it is present and EXITED.
+                let record = self.instances.remove(key).expect("present");
+                DismissOutcome::Dismissed(Box::new(record))
+            }
+        }
+    }
+
+    /// Every registered instance record, in key order (`(host_id, instance_id)`) — the
+    /// source for the `VIEWER_COORD` dashboard snapshot ([`crate::viewmap`], M4 line 77).
+    pub fn records(&self) -> impl Iterator<Item = &InstanceRecord> {
+        self.instances.values()
+    }
+
+    /// The control connection that owns `key`'s registration ([`UNOWNED_CONN`] for a
+    /// seeded/disowned record), or `None` if unregistered — the ViewerHandler reads this to
+    /// route an operator push to the owning host (M4 line 77).
+    #[must_use]
+    pub fn owner_conn(&self, key: &InstanceKey) -> Option<ConnId> {
+        self.instances.get(key).map(InstanceRecord::owner_conn)
     }
 
     /// Remove a registration outright (a host `Deregister`). Only the **owning**
@@ -1180,6 +1264,69 @@ mod tests {
         let rec = r.get(&k).expect("the host-gone linger survives the EOF");
         assert_eq!(rec.status, Status::Exited);
         assert_eq!(rec.exit_reason, Some(ExitReason::Other));
+    }
+
+    #[test]
+    fn set_note_and_manual_label_are_coordinator_owned_and_clearable() {
+        // §8.5 / line 77: note + manual_label are operator-only Coordinator-owned fields;
+        // an empty string clears them (the "remove" affordance).
+        let mut r = Registry::new();
+        let k = key(1);
+        assert!(!r.set_note(&k, "n".into()), "no instance yet → false");
+        r.register(&k, 1, fields("x"), 1000);
+
+        assert!(r.set_note(&k, "flaky build".into()));
+        assert_eq!(r.get(&k).unwrap().note.as_deref(), Some("flaky build"));
+        assert!(r.set_manual_label(&k, "blocked".into()));
+        assert_eq!(r.get(&k).unwrap().manual_label.as_deref(), Some("blocked"));
+
+        // An empty string clears each.
+        assert!(r.set_note(&k, String::new()));
+        assert_eq!(r.get(&k).unwrap().note, None);
+        assert!(r.set_manual_label(&k, String::new()));
+        assert_eq!(r.get(&k).unwrap().manual_label, None);
+    }
+
+    #[test]
+    fn dismiss_removes_only_an_exited_instance() {
+        let mut r = Registry::new();
+        let k = key(1);
+        // Unknown id.
+        assert!(matches!(r.dismiss(&k), DismissOutcome::Unknown));
+        // A running instance cannot be dismissed.
+        r.register(&k, 1, fields("x"), 1000);
+        assert!(matches!(r.dismiss(&k), DismissOutcome::NotExited));
+        assert!(r.is_registered(&k), "a running instance survives a dismiss");
+        // Once EXITED (lingering), dismiss removes it and hands back the record.
+        r.apply_status(
+            &k,
+            1,
+            StatusFields {
+                status: Status::Exited,
+                status_summary: None,
+                exit_code: Some(0),
+                exit_reason: Some(ExitReason::NonzeroExit),
+            },
+            1500,
+        );
+        match r.dismiss(&k) {
+            DismissOutcome::Dismissed(rec) => {
+                assert_eq!(rec.status, Status::Exited);
+                assert_eq!(rec.conn, 1, "the removed record carries its owning conn");
+            }
+            other => panic!("expected Dismissed, got {other:?}"),
+        }
+        assert!(!r.is_registered(&k), "a dismissed instance is removed");
+    }
+
+    #[test]
+    fn records_iterates_every_registration_in_key_order() {
+        let mut r = Registry::new();
+        r.register(&key(2), 1, fields("two"), 1000);
+        r.register(&key(1), 1, fields("one"), 1000);
+        let names: Vec<&str> = r.records().map(InstanceRecord::name).collect();
+        // BTreeMap key order: key(1) < key(2) (host uuid from_u128(1) < from_u128(2)).
+        assert_eq!(names, vec!["one", "two"]);
     }
 
     #[test]

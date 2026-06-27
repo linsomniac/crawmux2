@@ -6,30 +6,50 @@
 //!   is the wire glue (decode with the negotiated codec, route, reply, release the
 //!   connection's reservations on EOF). The host-side `CoordinatorClient` that drives it
 //!   is M4 line 80.
-//! - [`run_viewer`] — the **ViewerHandler** is still a STUB; the subscribe/query
-//!   dashboard fan-out + mutating metadata requests land at M4 line 77. Until then the
-//!   connection drains to EOF so a connected viewer is not abruptly reset.
+//! - [`run_viewer`] — the **ViewerHandler** (§5.2/§9.2, M4 line 77): the operator's
+//!   mutating `VIEWER_COORD` requests (`SetName`/`SetDescription`/`SetNote`/
+//!   `SetManualLabel`/`Kill`/`Dismiss`, each `req_id`-`Ack`'d), `GetHistory`, and the
+//!   initial `Subscribe`/`Query` `Dashboard` snapshot. Operator edits are
+//!   **Coordinator-authority** (by key, not connection-owned); `Kill`/`Dismiss`/live edits
+//!   are delivered to the owning host via the coordinator→host push channel
+//!   ([`CoordContext::push_to_host`](crate::context::CoordContext::push_to_host)). The
+//!   dashboard **delta fan-out** + AttentionModel are M4 line 78.
 
 use futures::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
+use tokio::sync::mpsc::{self, Receiver};
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
+use crawmux_core::status::Status;
 use crawmux_core::wire::host_coord::{CoordToHost, HostToCoord};
-use crawmux_core::wire::{ExitReason, HostId};
+use crawmux_core::wire::viewer_coord::{CoordToViewer, HistoryEvent, InstanceInfo, ViewerToCoord};
+use crawmux_core::wire::{ExitReason, HostId, ReqId};
 use crawmux_proto::codec::{decode_body, encode_body, BodyError};
 use crawmux_proto::CodecId;
 
 use crate::context::CoordContext;
 use crate::registry::{
-    ConnId, LostAction, RegisterFields, RegisterOutcome, ReserveOutcome, StatusFields,
+    ConnId, DismissOutcome, LostAction, RegisterFields, RegisterOutcome, ReserveOutcome,
+    StatusFields, UNOWNED_CONN,
 };
-use crate::rowmap;
 use crate::store_task::StoreCmd;
+use crate::{rowmap, viewmap};
 
 /// A `coord.sock` connection framed with the §9 length-delimited codec, after the
 /// `Hello`/`HelloAck` handshake has selected the channel.
 pub type CoordFramed = Framed<UnixStream, LengthDelimitedCodec>;
+
+/// The bound on each host connection's coordinator→host push queue (operator
+/// `ApplyMetadata`/`Terminate`/`FinalizeExited`, M4 line 77). A small generous cap: real
+/// operator-edit volume is a trickle, so this is never reached in normal use. It exists so a
+/// **wedged** host (connected but not draining its `coord.sock` read side) cannot make queued
+/// pushes grow the Coordinator's memory without bound: once full,
+/// [`CoordContext::push_to_host`](crate::context::CoordContext::push_to_host) fails fast (a
+/// `try_send`), which the `Kill`/`Dismiss` paths surface as a failure `Ack` (so the operator
+/// learns the host is unresponsive) while a best-effort `ApplyMetadata` simply drops (the host
+/// re-adopts the edit on its next `Register`).
+const HOST_PUSH_CHANNEL_BOUND: usize = 64;
 
 /// How a host control session ended (for the trace; none is an error condition the
 /// Coordinator caused).
@@ -66,7 +86,16 @@ enum MsgOutcome {
 /// negotiated at `Hello`.
 pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
     let conn = ctx.next_conn_id();
-    let end = host_session(&mut framed, codec, conn, ctx).await;
+    // Register this connection's coordinator→host push channel (M4 line 77) under the same
+    // `conn` recorded as the registration owner, so the ViewerHandler can deliver an operator
+    // `ApplyMetadata`/`Terminate`/`FinalizeExited` to the host owning the targeted instance.
+    // Bounded ([`HOST_PUSH_CHANNEL_BOUND`]) so a wedged host cannot grow the queue unboundedly.
+    let (htx, hrx) = mpsc::channel::<CoordToHost>(HOST_PUSH_CHANNEL_BOUND);
+    ctx.register_host_sender(conn, htx);
+    let end = host_session(&mut framed, codec, conn, hrx, ctx).await;
+    // Drop the push sender first: no further operator pushes can be enqueued for this
+    // connection once its session has ended.
+    ctx.unregister_host_sender(conn);
 
     // On connection end, release this connection's still-unpromoted reservations (§5.2)
     // so a reserved-but-spawn-aborted id frees immediately. A poisoned mutex degrades
@@ -74,12 +103,11 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
     if let Ok(mut reg) = ctx.registry().lock() {
         reg.release_connection(conn);
     }
-    // §5.5 host-gone (operator decision): a **bare EOF** with no clean `Deregister` means
-    // the host crashed / was kill-9'd → reconcile its still-registered instances to EXITED
-    // (lingering). The other abnormal ends (Frame/Decode/Encode/Write/Protocol) leave the
-    // host's liveness uncertain — the periodic Reconciler is their safety net — so they do
-    // NOT eagerly mark instances EXITED here.
-    if matches!(end, HostSessionEnd::Eof) {
+    // §5.5 host-gone (operator decision): reconcile the connection's still-registered
+    // instances to EXITED (lingering) when the host crashed / was kill-9'd with no clean
+    // `Deregister` — see [`host_session_end_is_host_gone`] for which ends qualify (a bare EOF
+    // OR a failed write to the now-dead socket).
+    if host_session_end_is_host_gone(&end) {
         apply_host_gone(conn, ctx);
     }
     match end {
@@ -99,13 +127,57 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
     }
 }
 
-/// Apply the §5.5 **host-gone** policy for a control connection that ended with a bare EOF
-/// (the host crashed / was kill-9'd, no clean `Deregister`): reconcile the connection's
-/// still-registered instances to EXITED (lingering) in the Registry, then mirror each
-/// transition into the durable Store (best-effort — the in-memory Registry is canonical).
+/// Whether a host control session's end means the **host is gone** — crashed / kill-9'd with
+/// no clean `Deregister` — so its still-registered instances must be reconciled to EXITED
+/// (lingering, §5.5). True for:
+/// - [`HostSessionEnd::Eof`] — the host closed the connection; and
+/// - [`HostSessionEnd::Write`] **only when the i/o error kind is genuinely peer-gone**
+///   (EPIPE/ECONNRESET/… on the local AF_UNIX socket, [`is_peer_gone`]).
 ///
-/// AIDEV-NOTE: This fires only on a genuine per-connection EOF while the accept loop is
-/// live. On Coordinator shutdown the process `exit`s and **abandons** the connection tasks
+/// AIDEV-NOTE: `Write` matters specifically because of the line-77 coordinator→host push
+/// channel: when a host has just crashed and a viewer enqueues a `Terminate`/`ApplyMetadata`/
+/// `FinalizeExited`, [`host_session`]'s `select!` may take the **outbound** arm and fail the
+/// write (surfacing the death as `Write`) before the inbound arm observes the EOF. Both ends
+/// must then reconcile, or a host-gone instance would be left owned by a dead connection (and a
+/// `Kill` could even have returned a success `Ack`) until the next periodic Reconciler pass.
+///
+/// But a `Write` failure is **not always** peer-gone: a `LengthDelimitedCodec` rejection of an
+/// over-cap outbound frame surfaces as a local `ErrorKind::InvalidInput`, with the host still
+/// alive (see [`send_frame`], which now skips over-cap frames before the write so this is
+/// belt-and-suspenders). Classifying that as host-gone would falsely reconcile a live host —
+/// so only genuine peer-gone kinds qualify. The other ends (`Frame`/`Decode`/`Encode`/
+/// `Protocol`) are cases where **we** close on a possibly-still-alive host (a framing/protocol
+/// violation), leaving its liveness uncertain — the periodic Reconciler is their safety net —
+/// so they do NOT eagerly mark instances EXITED.
+fn host_session_end_is_host_gone(end: &HostSessionEnd) -> bool {
+    match end {
+        HostSessionEnd::Eof => true,
+        HostSessionEnd::Write(e) => is_peer_gone(e.kind()),
+        _ => false,
+    }
+}
+
+/// Whether an i/o error kind from a failed socket write means the **peer is gone** (so the host
+/// is gone, §5.5) — EPIPE/ECONNRESET/etc. on the local AF_UNIX control socket — as opposed to a
+/// **local** error (e.g. a codec frame-size rejection, `InvalidInput`). Deliberately
+/// conservative: an unrecognized kind is treated as **not** peer-gone, so the periodic
+/// Reconciler stays the safety net rather than risk reconciling a still-alive host to EXITED.
+fn is_peer_gone(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    matches!(
+        kind,
+        BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+    )
+}
+
+/// Apply the §5.5 **host-gone** policy for a control connection that ended because the host is
+/// gone ([`host_session_end_is_host_gone`] — a bare EOF, or a peer-gone write failure):
+/// reconcile the connection's still-registered instances to EXITED (lingering) in the Registry,
+/// then mirror each transition into the durable Store (best-effort — the in-memory Registry is
+/// canonical).
+///
+/// AIDEV-NOTE: This fires only on a genuine per-connection host-gone end while the accept loop
+/// is live. On Coordinator shutdown the process `exit`s and **abandons** the connection tasks
 /// at their `.await` points, so this never runs for every host at once and cannot mass-mark
 /// live instances EXITED. When the graceful per-connection drain (the JoinSet AIDEV-TODO in
 /// [`crate::serve`]) lands, it MUST keep distinguishing a Coordinator-initiated close from a
@@ -124,7 +196,7 @@ fn apply_host_gone(conn: ConnId, ctx: &CoordContext) {
     tracing::info!(
         conn,
         count = lost.len(),
-        "host-gone (EOF): reconciling the connection's instances to EXITED (lingering)"
+        "host-gone: reconciling the connection's instances to EXITED (lingering)"
     );
     // Mirror each transition into the durable Store, if persistence is available. A missing
     // handle (Store open failed / test context) leaves the in-memory transition intact.
@@ -151,46 +223,95 @@ fn apply_host_gone(conn: ConnId, ctx: &CoordContext) {
     }
 }
 
-/// The host control message loop. Returns how it ended.
+/// The host control message loop. Reads inbound host requests **and** forwards
+/// coordinator→host pushes (operator `ApplyMetadata`/`Terminate`/`FinalizeExited`, M4
+/// line 77) enqueued on `hrx` by the ViewerHandler — both over the one framed connection,
+/// multiplexed with [`tokio::select!`] (both `Framed::next` and `recv` are cancel-safe).
+/// Returns how it ended.
 async fn host_session(
     framed: &mut CoordFramed,
     codec: CodecId,
     conn: ConnId,
+    mut hrx: Receiver<CoordToHost>,
     ctx: &CoordContext,
 ) -> HostSessionEnd {
     // `host_id` is bound at the first ReserveId/Register and is the routing context for
     // this connection's subsequent (host_id-less) per-instance messages (§9.1).
     let mut bound_host: Option<HostId> = None;
 
-    while let Some(item) = framed.next().await {
-        let bytes = match item {
-            Ok(bytes) => bytes,
-            Err(e) => return HostSessionEnd::Frame(e),
-        };
-        let msg = match decode_body::<HostToCoord>(&bytes, codec) {
-            Ok(msg) => msg,
-            Err(e) => return HostSessionEnd::Decode(e),
-        };
-        let deregistered = matches!(msg, HostToCoord::Deregister { .. });
+    loop {
+        tokio::select! {
+            // Inbound: a host request frame (or EOF).
+            item = framed.next() => {
+                let Some(item) = item else { return HostSessionEnd::Eof };
+                let bytes = match item {
+                    Ok(bytes) => bytes,
+                    Err(e) => return HostSessionEnd::Frame(e),
+                };
+                let msg = match decode_body::<HostToCoord>(&bytes, codec) {
+                    Ok(msg) => msg,
+                    Err(e) => return HostSessionEnd::Decode(e),
+                };
+                let deregistered = matches!(msg, HostToCoord::Deregister { .. });
 
-        let replies = match handle_host_msg(&msg, conn, &mut bound_host, ctx) {
-            MsgOutcome::Reply(replies) => replies,
-            MsgOutcome::Fatal(reason) => return HostSessionEnd::Protocol(reason),
-        };
-        for reply in replies {
-            let payload = match encode_body(&reply, codec) {
-                Ok(payload) => payload,
-                Err(e) => return HostSessionEnd::Encode(e),
-            };
-            if let Err(e) = framed.send(Bytes::from(payload)).await {
-                return HostSessionEnd::Write(e);
+                let replies = match handle_host_msg(&msg, conn, &mut bound_host, ctx) {
+                    MsgOutcome::Reply(replies) => replies,
+                    MsgOutcome::Fatal(reason) => return HostSessionEnd::Protocol(reason),
+                };
+                for reply in replies {
+                    if let Err(end) = send_frame(framed, &reply, codec).await {
+                        return end;
+                    }
+                }
+                if deregistered {
+                    return HostSessionEnd::Deregistered;
+                }
+            }
+            // Outbound: an operator push to forward to the host. `recv` yields `None` only
+            // once every sender is dropped — but this connection's sender lives in the
+            // context until the session ends, so that does not happen mid-loop (the branch
+            // simply disables if it ever does, leaving the inbound arm to detect EOF).
+            Some(push) = hrx.recv() => {
+                if let Err(end) = send_frame(framed, &push, codec).await {
+                    return end;
+                }
             }
         }
-        if deregistered {
-            return HostSessionEnd::Deregistered;
-        }
     }
-    HostSessionEnd::Eof
+}
+
+/// Encode a `CoordToHost` with the negotiated codec and write it as one length-delimited
+/// frame. Maps an (unrealistic) body-encode failure / a write failure (the host went away
+/// mid-exchange) to the matching [`HostSessionEnd`] so the caller closes the connection.
+///
+/// An **over-cap** frame is skipped (logged), not sent — and the connection is **kept alive**.
+/// The `LengthDelimitedCodec` would reject it on write with a local `ErrorKind::InvalidInput`
+/// (NOT a peer-gone error), so sending it would either falsely reconcile a live host to EXITED
+/// (`Write` → host-gone) or leave its record stuck owned by a dead conn. The only `CoordToHost`
+/// frame that can grow is `ApplyMetadata` (operator `name` + `description`); `Terminate`/
+/// `FinalizeExited` are tiny. Reachable only with an absurd operator name+description whose
+/// combined `ApplyMetadata` overflows the 4 MiB cap — the host simply keeps its current
+/// metadata (the operator edit still stands in the Registry, D17).
+async fn send_frame(
+    framed: &mut CoordFramed,
+    msg: &CoordToHost,
+    codec: CodecId,
+) -> Result<(), HostSessionEnd> {
+    let payload = encode_body(msg, codec).map_err(HostSessionEnd::Encode)?;
+    let cap = framed.codec().max_frame_length();
+    if payload.len() > cap {
+        tracing::warn!(
+            len = payload.len(),
+            cap,
+            "skipping an over-cap CoordToHost frame (connection kept alive)"
+        );
+        return Ok(());
+    }
+    framed
+        .send(Bytes::from(payload))
+        .await
+        .map_err(HostSessionEnd::Write)?;
+    Ok(())
 }
 
 /// The `host_id` an id-bearing request carries (`ReserveId`/`Register`); `None` for the
@@ -348,29 +469,459 @@ fn handle_host_msg(
     MsgOutcome::Reply(replies)
 }
 
-/// Serve a `VIEWER_COORD` dashboard connection (STUB — see the module docs). `codec` is
-/// the body codec negotiated at `Hello`; the real ViewerHandler decodes its frames with
-/// it (M4 line 77).
+/// How a viewer dashboard session ended (for the trace).
+#[derive(Debug)]
+enum ViewerSessionEnd {
+    /// The viewer closed the connection (clean EOF).
+    Eof,
+    /// A one-shot `Query` was answered with a `Dashboard`; the connection is closed (§9.2).
+    QueryComplete,
+    /// A frame-level read error (e.g. an over-budget frame rejected by the codec).
+    Frame(std::io::Error),
+    /// A message body failed to decode with the negotiated codec — a protocol violation.
+    Decode(BodyError),
+    /// A reply failed to encode (should-never-happen) — the connection is dropped.
+    Encode(BodyError),
+    /// Writing a reply failed (the viewer went away mid-exchange).
+    Write(std::io::Error),
+}
+
+/// Serve a `VIEWER_COORD` dashboard connection (§5.2/§9.2; M4 line 77). `codec` is the body
+/// codec negotiated at `Hello`. Handles the operator's mutating requests (each `req_id`-
+/// `Ack`'d), `GetHistory`, and the **initial** `Subscribe`/`Query` `Dashboard` snapshot.
+///
+/// AIDEV-NOTE: the **delta fan-out** (`InstanceAdded`/`InstanceUpdated`/`InstanceRemoved`
+/// pushed on the Coordinator's dashboard tick) + the AttentionModel that derives
+/// `attention_reason` are M4 line 78 — so `Subscribe` sends one snapshot and then this
+/// connection only services further requests; it does not yet stream deltas. A viewer is
+/// **not** a host: operator edits are **Coordinator-authority** (by key, not connection-
+/// owned), so unlike [`run_host`] there is no per-connection ownership to release on end.
 pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
-    // AIDEV-TODO(M4 line 77): the ViewerHandler — Subscribe/Query dashboard fan-out +
-    // SetName/SetDescription/SetNote/SetManualLabel/Kill/Dismiss (req_id-Ack'd), decoding
-    // frames with `codec`.
-    let mut frames: u64 = 0;
-    while let Some(item) = framed.next().await {
-        match item {
-            Ok(_frame) => frames += 1,
-            Err(e) => {
-                tracing::debug!(coord_pid = ctx.pid(), ?codec, frames, error = %e, "VIEWER_COORD frame error");
-                return;
-            }
+    let end = viewer_session(&mut framed, codec, ctx).await;
+    match end {
+        ViewerSessionEnd::Eof => {
+            tracing::debug!(
+                coord_pid = ctx.pid(),
+                "VIEWER_COORD connection closed (EOF)"
+            )
+        }
+        ViewerSessionEnd::QueryComplete => {
+            tracing::debug!(
+                coord_pid = ctx.pid(),
+                "VIEWER_COORD one-shot Query complete"
+            )
+        }
+        ViewerSessionEnd::Frame(e) => {
+            tracing::debug!(coord_pid = ctx.pid(), error = %e, "VIEWER_COORD frame error")
+        }
+        ViewerSessionEnd::Decode(e) => {
+            tracing::warn!(coord_pid = ctx.pid(), error = %e, "VIEWER_COORD message decode failed; dropping")
+        }
+        ViewerSessionEnd::Encode(e) => {
+            tracing::warn!(coord_pid = ctx.pid(), error = %e, "VIEWER_COORD reply encode failed; dropping")
+        }
+        ViewerSessionEnd::Write(e) => {
+            tracing::debug!(coord_pid = ctx.pid(), error = %e, "VIEWER_COORD write failed")
         }
     }
-    tracing::debug!(
-        coord_pid = ctx.pid(),
-        ?codec,
-        frames,
-        "VIEWER_COORD connection closed (EOF)"
+}
+
+/// The viewer dashboard message loop. Returns how it ended.
+async fn viewer_session(
+    framed: &mut CoordFramed,
+    codec: CodecId,
+    ctx: &CoordContext,
+) -> ViewerSessionEnd {
+    while let Some(item) = framed.next().await {
+        let bytes = match item {
+            Ok(bytes) => bytes,
+            Err(e) => return ViewerSessionEnd::Frame(e),
+        };
+        let msg = match decode_body::<ViewerToCoord>(&bytes, codec) {
+            Ok(msg) => msg,
+            Err(e) => return ViewerSessionEnd::Decode(e),
+        };
+
+        // Each arm computes the reply frame(s); the registry lock is taken only inside the
+        // synchronous helpers and is **never** held across the `.await` send / the Store
+        // round-trip (GetHistory).
+        match msg {
+            // `Subscribe` → one full snapshot now; ongoing deltas are M4 line 78. The
+            // connection stays open to service further requests.
+            ViewerToCoord::Subscribe => {
+                let reply = CoordToViewer::Dashboard {
+                    instances: dashboard_snapshot(ctx),
+                };
+                if let Err(end) = send_viewer(framed, &reply, codec).await {
+                    return end;
+                }
+            }
+            // `Query` → one-shot snapshot, then close (used to resolve `<name|id>`, §9.2).
+            ViewerToCoord::Query => {
+                let reply = CoordToViewer::Dashboard {
+                    instances: dashboard_snapshot(ctx),
+                };
+                if let Err(end) = send_viewer(framed, &reply, codec).await {
+                    return end;
+                }
+                return ViewerSessionEnd::QueryComplete;
+            }
+            ViewerToCoord::SetName {
+                req_id,
+                host_id,
+                instance_id,
+                name,
+            } => {
+                let ack = apply_set_name(ctx, host_id, instance_id, name, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::SetDescription {
+                req_id,
+                host_id,
+                instance_id,
+                description,
+            } => {
+                let ack = apply_set_description(ctx, host_id, instance_id, description, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::SetNote {
+                req_id,
+                host_id,
+                instance_id,
+                note,
+            } => {
+                let ack = apply_set_note(ctx, host_id, instance_id, note, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::SetManualLabel {
+                req_id,
+                host_id,
+                instance_id,
+                label,
+            } => {
+                let ack = apply_set_manual_label(ctx, host_id, instance_id, label, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::Kill {
+                req_id,
+                host_id,
+                instance_id,
+                force,
+            } => {
+                let ack = apply_kill(ctx, host_id, instance_id, force, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::Dismiss {
+                req_id,
+                host_id,
+                instance_id,
+            } => {
+                let ack = apply_dismiss(ctx, host_id, instance_id, req_id);
+                if let Err(end) = send_viewer(framed, &ack, codec).await {
+                    return end;
+                }
+            }
+            ViewerToCoord::GetHistory {
+                host_id,
+                instance_id,
+                limit,
+            } => {
+                let events = history_events(ctx, host_id, &instance_id, limit).await;
+                let reply = CoordToViewer::History {
+                    host_id,
+                    instance_id,
+                    events,
+                };
+                if let Err(end) = send_viewer(framed, &reply, codec).await {
+                    return end;
+                }
+            }
+            // No deltas to stop yet (line 78); a no-op until the fan-out lands. No reply
+            // (Unsubscribe carries no `req_id`).
+            ViewerToCoord::Unsubscribe => {}
+        }
+    }
+    ViewerSessionEnd::Eof
+}
+
+/// Encode a `CoordToViewer` with the negotiated codec and write it as one length-delimited
+/// frame, mapping an encode/write failure to the matching [`ViewerSessionEnd`].
+async fn send_viewer(
+    framed: &mut CoordFramed,
+    msg: &CoordToViewer,
+    codec: CodecId,
+) -> Result<(), ViewerSessionEnd> {
+    let payload = encode_body(msg, codec).map_err(ViewerSessionEnd::Encode)?;
+    framed
+        .send(Bytes::from(payload))
+        .await
+        .map_err(ViewerSessionEnd::Write)?;
+    Ok(())
+}
+
+/// The current dashboard snapshot (every registered instance → its `VIEWER_COORD` row). A
+/// poisoned registry mutex degrades to an empty snapshot rather than propagating the panic.
+fn dashboard_snapshot(ctx: &CoordContext) -> Vec<InstanceInfo> {
+    match ctx.registry().lock() {
+        Ok(reg) => reg.records().map(viewmap::instance_info).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A success `Ack` echoing `req_id`.
+fn ack_ok(req_id: ReqId) -> CoordToViewer {
+    CoordToViewer::Ack {
+        req_id,
+        ok: true,
+        message: None,
+    }
+}
+
+/// A failure `Ack` echoing `req_id`, carrying an operator-facing reason.
+fn ack_fail(req_id: ReqId, message: &str) -> CoordToViewer {
+    CoordToViewer::Ack {
+        req_id,
+        ok: false,
+        message: Some(message.to_string()),
+    }
+}
+
+/// `SetName` (D17): set the operator name + provenance, then push `ApplyMetadata` so a live
+/// host adopts the rename immediately (a host re-`Register` would adopt it anyway via the
+/// registry's [`RegisterOutcome`] push, but a running host needs it now). Metadata-edit
+/// **persistence** is M4 line 80/81 (see the line-77 scope note).
+fn apply_set_name(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    name: String,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let key = (host_id, instance_id.clone());
+    let owner = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        if !reg.set_operator_name(&key, name.clone()) {
+            return ack_fail(req_id, "unknown instance");
+        }
+        reg.owner_conn(&key)
+    };
+    push_apply_metadata(ctx, owner, instance_id, Some(name), None);
+    ack_ok(req_id)
+}
+
+/// `SetDescription` (D17), the description twin of [`apply_set_name`].
+fn apply_set_description(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    description: String,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let key = (host_id, instance_id.clone());
+    let owner = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        if !reg.set_operator_description(&key, description.clone()) {
+            return ack_fail(req_id, "unknown instance");
+        }
+        reg.owner_conn(&key)
+    };
+    push_apply_metadata(ctx, owner, instance_id, None, Some(description));
+    ack_ok(req_id)
+}
+
+/// Push `ApplyMetadata` to the owning host connection (if any) so it adopts an operator
+/// edit. A push to [`UNOWNED_CONN`] or a gone host simply finds no sender — the edit still
+/// stands in the Registry and is re-pushed on the host's next `Register`.
+fn push_apply_metadata(
+    ctx: &CoordContext,
+    owner: Option<ConnId>,
+    instance_id: crawmux_core::ids::InstanceId,
+    name: Option<String>,
+    description: Option<String>,
+) {
+    if let Some(conn) = owner {
+        if conn != UNOWNED_CONN {
+            // Best-effort: a gone host re-adopts the edit on its next `Register` anyway.
+            let _ = ctx.push_to_host(
+                conn,
+                CoordToHost::ApplyMetadata {
+                    instance_id,
+                    name,
+                    description,
+                },
+            );
+        }
+    }
+}
+
+/// `SetNote` — a Coordinator-owned field (never pushed to the host).
+fn apply_set_note(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    note: String,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let Ok(mut reg) = ctx.registry().lock() else {
+        return ack_fail(req_id, "coordinator registry unavailable");
+    };
+    if reg.set_note(&(host_id, instance_id), note) {
+        ack_ok(req_id)
+    } else {
+        ack_fail(req_id, "unknown instance")
+    }
+}
+
+/// `SetManualLabel` — a Coordinator-owned field (§8.5), the note twin of [`apply_set_note`].
+fn apply_set_manual_label(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    label: String,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let Ok(mut reg) = ctx.registry().lock() else {
+        return ack_fail(req_id, "coordinator registry unavailable");
+    };
+    if reg.set_manual_label(&(host_id, instance_id), label) {
+        ack_ok(req_id)
+    } else {
+        ack_fail(req_id, "unknown instance")
+    }
+}
+
+/// `Kill` → `Terminate`: deliver a teardown request to the owning host (which signals the
+/// child, escalating to SIGKILL after the grace — the host-side reaction is M4 line 80).
+/// A running instance whose host connection is gone, an already-EXITED instance, or an
+/// unknown id each yields a failure `Ack` so the operator sees why nothing happened.
+fn apply_kill(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    force: bool,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let key = (host_id, instance_id.clone());
+    let owner = {
+        let Ok(reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        match reg.get(&key) {
+            None => return ack_fail(req_id, "unknown instance"),
+            Some(rec) if rec.status == Status::Exited => {
+                return ack_fail(req_id, "instance has already exited; dismiss it instead");
+            }
+            Some(rec) => rec.owner_conn(),
+        }
+    };
+    if owner == UNOWNED_CONN {
+        return ack_fail(req_id, "the instance's host connection is gone");
+    }
+    let grace_ms = u32::try_from(ctx.config().kill_grace().as_millis()).unwrap_or(u32::MAX);
+    let delivered = ctx.push_to_host(
+        owner,
+        CoordToHost::Terminate {
+            instance_id,
+            grace_ms,
+            force,
+        },
     );
+    if delivered {
+        ack_ok(req_id)
+    } else {
+        // `push_to_host` failed: the host is gone, or connected but wedged (its bounded push
+        // queue is full because it is not draining coord.sock).
+        ack_fail(
+            req_id,
+            "could not deliver to the instance's host (gone or not responding)",
+        )
+    }
+}
+
+/// `Dismiss` → `FinalizeExited`: by Coordinator authority, remove an EXITED-lingering
+/// instance from the Registry, finalize it in the durable Store (the id-no-reuse tombstone,
+/// §12), and notify the still-live host (if any) so it unlinks + exits (host reaction is M4
+/// line 80). A running or unknown instance yields a failure `Ack`.
+fn apply_dismiss(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: crawmux_core::ids::InstanceId,
+    req_id: ReqId,
+) -> CoordToViewer {
+    let key = (host_id, instance_id.clone());
+    let removed = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        match reg.dismiss(&key) {
+            DismissOutcome::Unknown => return ack_fail(req_id, "unknown instance"),
+            DismissOutcome::NotExited => {
+                return ack_fail(req_id, "instance is still running; kill it first");
+            }
+            DismissOutcome::Dismissed(record) => record,
+        }
+    };
+    // Finalize in the durable Store (best-effort; the in-memory removal is canonical).
+    if let Some(store) = ctx.store() {
+        store.send(StoreCmd::Finalize {
+            host_id: removed.host_id.to_string(),
+            instance_id: removed.instance_id.as_str().to_string(),
+            finalized_at: i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX),
+        });
+    }
+    // Notify the still-live host (a host-reported linger keeps its connection); a host-gone
+    // linger is already disowned (`UNOWNED_CONN`) so there is nothing to notify. Best-effort
+    // — the in-memory removal + Store finalize are the authoritative dismiss.
+    if removed.owner_conn() != UNOWNED_CONN {
+        let _ = ctx.push_to_host(
+            removed.owner_conn(),
+            CoordToHost::FinalizeExited { instance_id },
+        );
+    }
+    ack_ok(req_id)
+}
+
+/// Read an instance's status history from the Store (chronological), mapping each persisted
+/// event to a wire [`HistoryEvent`]. A row with an unparseable status is skipped; with no
+/// Store (in-memory-only / a test context) the history is empty. Status-event **append** is
+/// M4 line 80, so this returns empty until status persistence lands — the read path is wired
+/// end-to-end now.
+async fn history_events(
+    ctx: &CoordContext,
+    host_id: HostId,
+    instance_id: &crawmux_core::ids::InstanceId,
+    limit: Option<u32>,
+) -> Vec<HistoryEvent> {
+    let Some(store) = ctx.store() else {
+        return Vec::new();
+    };
+    let events = store
+        .get_history(host_id.to_string(), instance_id.as_str().to_string(), limit)
+        .await;
+    events
+        .into_iter()
+        .filter_map(|e| {
+            Status::parse(&e.status).map(|status| HistoryEvent {
+                // A negative persisted ts (never written by us) floors to 0.
+                ts: u64::try_from(e.ts).unwrap_or(0),
+                status,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -788,5 +1339,638 @@ mod tests {
             "the connection must be closed after a host_id switch (no reply)"
         );
         handler.await.unwrap();
+    }
+
+    #[test]
+    fn host_session_end_is_host_gone_distinguishes_peer_gone_from_local_write_errors() {
+        use std::io::{Error, ErrorKind};
+        // A bare EOF is host-gone → the §5.5 reconcile fires (the line-77 push channel can also
+        // surface a host crash as a Write instead of an EOF, depending on which select! arm
+        // fires first).
+        assert!(host_session_end_is_host_gone(&HostSessionEnd::Eof));
+        // A write failure is host-gone ONLY for genuinely peer-gone error kinds.
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(
+                host_session_end_is_host_gone(&HostSessionEnd::Write(Error::from(kind))),
+                "{kind:?} means the peer is gone"
+            );
+        }
+        // A LOCAL framing error — the codec rejecting an over-cap outbound frame with
+        // InvalidInput — is NOT host-gone: it must never reconcile a still-alive host to EXITED.
+        assert!(!host_session_end_is_host_gone(&HostSessionEnd::Write(
+            Error::from(ErrorKind::InvalidInput)
+        )));
+        // The ends where WE close on a possibly-still-alive host are NOT host-gone (the
+        // periodic Reconciler is their safety net).
+        assert!(!host_session_end_is_host_gone(
+            &HostSessionEnd::Deregistered
+        ));
+        assert!(!host_session_end_is_host_gone(&HostSessionEnd::Protocol(
+            "x"
+        )));
+        assert!(!host_session_end_is_host_gone(&HostSessionEnd::Frame(
+            Error::from(ErrorKind::InvalidData)
+        )));
+        assert!(!host_session_end_is_host_gone(&HostSessionEnd::Decode(
+            BodyError::TrailingBytes(0)
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_push_racing_a_host_crash_still_reconciles_the_instance() {
+        // Regression (line 77): when the host has crashed, the session may end via the
+        // outbound push branch (HostSessionEnd::Write) instead of a bare EOF, depending on
+        // which select! arm fires first. BOTH are host-gone, so whichever ends the session the
+        // instance must be reconciled to EXITED (lingering) and disowned — never left owned by
+        // a dead conn (which would also have let a Kill return a success Ack with no effect).
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(&ctx);
+        let handle =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+        let conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+
+        // The host vanishes, then an operator Kill enqueues a Terminate push at the dead conn.
+        drop(c);
+        let _ = ctx.push_to_host(
+            conn,
+            CoordToHost::Terminate {
+                instance_id: iid(),
+                grace_ms: 5000,
+                force: false,
+            },
+        );
+        handle.await.unwrap();
+
+        let reg = ctx.registry().lock().unwrap();
+        let rec = reg
+            .get(&key)
+            .expect("a host-gone instance is kept (lingering), not left owned by a dead conn");
+        assert_eq!(rec.status, Status::Exited);
+        assert_eq!(rec.exit_reason, Some(ExitReason::Other));
+        assert_eq!(
+            rec.owner_conn(),
+            UNOWNED_CONN,
+            "the dead connection is disowned"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_over_cap_apply_metadata_is_skipped_and_keeps_the_host_connection_alive() {
+        // Confirm-round regression (Codex): a combined ApplyMetadata{name+description} from very
+        // large operator edits can exceed the 4 MiB frame cap even though each field was accepted
+        // independently. send_frame must SKIP it (a LOCAL framing limit, NOT a peer-gone error)
+        // and keep the connection alive — never close + reconcile a live host to EXITED, and
+        // never leave its record stuck owned by a dead conn.
+        use crawmux_proto::codec::COORD_MAX_FRAME;
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(&ctx);
+        let handle =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+
+        // Each field fits the cap alone (3/4), but the combined ApplyMetadata overflows it.
+        let huge = "n".repeat(COORD_MAX_FRAME * 3 / 4);
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            assert!(reg.set_operator_name(&key, huge.clone()));
+            assert!(reg.set_operator_description(&key, huge));
+        }
+
+        // The host re-registers → the Coordinator would push ApplyMetadata{name+description},
+        // which is over-cap and is skipped. The host still gets its register Ack...
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+
+        // ...and the connection is still alive: a follow-up request gets its reply (the over-cap
+        // ApplyMetadata was skipped, not sent, so it is not sitting in the stream either).
+        let other = InstanceId::parse("BBBBBBBB").unwrap();
+        send(
+            &mut c,
+            &HostToCoord::ReserveId {
+                host_id: host,
+                instance_id: other,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::IdResult { ok: true, .. }
+        ));
+
+        // The instance is intact — NOT reconciled to EXITED, NOT disowned.
+        {
+            let reg = ctx.registry().lock().unwrap();
+            let rec = reg
+                .get(&key)
+                .expect("the live instance survives the over-cap push");
+            assert_ne!(
+                rec.status,
+                Status::Exited,
+                "a live host must not be reconciled to EXITED by an over-cap frame"
+            );
+            assert_ne!(
+                rec.owner_conn(),
+                UNOWNED_CONN,
+                "the live connection still owns its record"
+            );
+        }
+        drop(c);
+        handle.await.unwrap();
+    }
+
+    // ----- ViewerHandler (M4 line 77) -----
+
+    /// Send a `ViewerToCoord` as a postcard length-delimited frame (the viewer side).
+    async fn vsend(framed: &mut CoordFramed, msg: &ViewerToCoord) {
+        let bytes = encode_body(msg, CodecId::Postcard).unwrap();
+        framed.send(Bytes::from(bytes)).await.unwrap();
+    }
+
+    /// Read the next `CoordToViewer` reply frame (the viewer side).
+    async fn vrecv(framed: &mut CoordFramed) -> CoordToViewer {
+        let f = framed
+            .next()
+            .await
+            .expect("a reply frame")
+            .expect("a readable frame");
+        decode_body(&f, CodecId::Postcard).unwrap()
+    }
+
+    fn reg_fields(name: &str) -> RegisterFields {
+        RegisterFields {
+            host_label: "laptop".into(),
+            name: name.into(),
+            description: "desc".into(),
+            host_pid: 4242,
+            program: "claude".into(),
+            argv_repr: ArgvRepr::Redacted {
+                program_basename: "claude".into(),
+                argc: 1,
+            },
+            cwd: "/home/u/proj".into(),
+            started_at: 1_700_000_000_000,
+            attach_endpoint: AttachEndpoint::LocalSocket("/run/x.sock".into()),
+        }
+    }
+
+    /// Spawn a ViewerHandler against `ctx`; returns the viewer client + its join handle.
+    fn spawn_viewer(ctx: &Arc<CoordContext>) -> (CoordFramed, tokio::task::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(ctx);
+        let handle =
+            tokio::spawn(async move { run_viewer(frame(server), CodecId::Postcard, &ctx2).await });
+        (frame(client), handle)
+    }
+
+    /// Spawn a HostHandler that has registered `iid()` under a fresh host. Returns the host
+    /// client (to assert coordinator→host pushes), the join handle, and the host id.
+    async fn spawn_registered_host(
+        ctx: &Arc<CoordContext>,
+    ) -> (CoordFramed, tokio::task::JoinHandle<()>, HostId) {
+        let host = HostId::generate();
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(ctx);
+        let handle =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+        (c, handle, host)
+    }
+
+    #[tokio::test]
+    async fn subscribe_streams_the_initial_dashboard_snapshot() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (h1, h2) = (HostId::generate(), HostId::generate());
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            reg.register(&(h1, iid()), 1, reg_fields("alpha"), 1000);
+            reg.register(&(h2, iid()), 2, reg_fields("beta"), 1000);
+        }
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        match vrecv(&mut v).await {
+            CoordToViewer::Dashboard { instances } => {
+                assert_eq!(instances.len(), 2);
+                let names: Vec<&str> = instances.iter().map(|i| i.name.as_str()).collect();
+                assert!(names.contains(&"alpha") && names.contains(&"beta"));
+                // attention_reason is derived at line 78; the snapshot carries None for now.
+                assert!(instances.iter().all(|i| i.attention_reason.is_none()));
+            }
+            other => panic!("expected Dashboard, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_returns_one_dashboard_then_closes_the_connection() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        ctx.registry().lock().unwrap().register(
+            &(HostId::generate(), iid()),
+            1,
+            reg_fields("solo"),
+            1000,
+        );
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Query).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { instances } if instances.len() == 1
+        ));
+        // One-shot: the handler closes after the snapshot, so the next frame is EOF.
+        assert!(
+            v.next().await.is_none(),
+            "Query closes the connection after one Dashboard"
+        );
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_note_and_manual_label_are_acked_and_stored_coordinator_side() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("n"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetNote {
+                req_id: ReqId(1),
+                host_id: host,
+                instance_id: iid(),
+                note: "flaky".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(1),
+                ok: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            ctx.registry()
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("flaky")
+        );
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetManualLabel {
+                req_id: ReqId(2),
+                host_id: host,
+                instance_id: iid(),
+                label: "blocked".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(2),
+                ok: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            ctx.registry()
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .manual_label
+                .as_deref(),
+            Some("blocked")
+        );
+
+        // An edit to an unknown instance is a failure Ack (req_id echoed).
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetName {
+                req_id: ReqId(3),
+                host_id: HostId::generate(),
+                instance_id: iid(),
+                name: "x".into(),
+            },
+        )
+        .await;
+        match vrecv(&mut v).await {
+            CoordToViewer::Ack {
+                req_id,
+                ok,
+                message,
+            } => {
+                assert_eq!(req_id, ReqId(3));
+                assert!(!ok, "an unknown instance is a failure Ack");
+                assert!(message.is_some());
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_name_acks_and_pushes_apply_metadata_to_the_owning_host() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetName {
+                req_id: ReqId(7),
+                host_id: host,
+                instance_id: iid(),
+                name: "renamed".into(),
+            },
+        )
+        .await;
+        // The viewer is acked...
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(7),
+                ok: true,
+                ..
+            }
+        ));
+        // ...and the owning host is pushed ApplyMetadata for live adoption (D17).
+        match recv(&mut host_c).await {
+            CoordToHost::ApplyMetadata {
+                name, description, ..
+            } => {
+                assert_eq!(name.as_deref(), Some("renamed"));
+                assert_eq!(description, None);
+            }
+            other => panic!("expected ApplyMetadata, got {other:?}"),
+        }
+        assert_eq!(
+            ctx.registry()
+                .lock()
+                .unwrap()
+                .get(&(host, iid()))
+                .unwrap()
+                .name(),
+            "renamed"
+        );
+
+        drop(v);
+        vhandle.await.unwrap();
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_acks_and_routes_terminate_to_the_owning_host() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::Kill {
+                req_id: ReqId(1),
+                host_id: host,
+                instance_id: iid(),
+                force: false,
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(1),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut host_c).await {
+            CoordToHost::Terminate {
+                instance_id,
+                grace_ms,
+                force,
+            } => {
+                assert_eq!(instance_id, iid());
+                assert!(!force);
+                assert_eq!(grace_ms, 5000, "default kill_grace is 5s");
+            }
+            other => panic!("expected Terminate, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_of_an_exited_instance_is_rejected() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            reg.register(&key, 1, reg_fields("x"), 1000);
+            reg.apply_status(
+                &key,
+                1,
+                StatusFields {
+                    status: Status::Exited,
+                    status_summary: None,
+                    exit_code: Some(0),
+                    exit_reason: Some(ExitReason::NonzeroExit),
+                },
+                1500,
+            );
+        }
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(
+            &mut v,
+            &ViewerToCoord::Kill {
+                req_id: ReqId(9),
+                host_id: host,
+                instance_id: iid(),
+                force: true,
+            },
+        )
+        .await;
+        match vrecv(&mut v).await {
+            CoordToViewer::Ack {
+                req_id,
+                ok,
+                message,
+            } => {
+                assert_eq!(req_id, ReqId(9));
+                assert!(!ok, "killing an already-exited instance fails");
+                assert!(message.unwrap().contains("exited"));
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dismiss_finalizes_an_exited_instance_and_notifies_the_live_host() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let key: InstanceKey = (host, iid());
+        // Drive it to EXITED-lingering, owned by its (still live) host connection.
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            let conn = reg.owner_conn(&key).unwrap();
+            reg.apply_status(
+                &key,
+                conn,
+                StatusFields {
+                    status: Status::Exited,
+                    status_summary: None,
+                    exit_code: Some(0),
+                    exit_reason: Some(ExitReason::NonzeroExit),
+                },
+                1500,
+            );
+        }
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(
+            &mut v,
+            &ViewerToCoord::Dismiss {
+                req_id: ReqId(3),
+                host_id: host,
+                instance_id: iid(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(3),
+                ok: true,
+                ..
+            }
+        ));
+        // The host is told to finalize (unlink + exit — the host reaction is line 80).
+        match recv(&mut host_c).await {
+            CoordToHost::FinalizeExited { instance_id } => assert_eq!(instance_id, iid()),
+            other => panic!("expected FinalizeExited, got {other:?}"),
+        }
+        assert!(
+            !ctx.registry().lock().unwrap().is_registered(&key),
+            "a dismissed instance is removed from the Registry"
+        );
+        drop(v);
+        vhandle.await.unwrap();
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dismiss_of_a_running_instance_is_rejected() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("running"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(
+            &mut v,
+            &ViewerToCoord::Dismiss {
+                req_id: ReqId(4),
+                host_id: host,
+                instance_id: iid(),
+            },
+        )
+        .await;
+        match vrecv(&mut v).await {
+            CoordToViewer::Ack { req_id, ok, .. } => {
+                assert_eq!(req_id, ReqId(4));
+                assert!(!ok, "a running instance cannot be dismissed");
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        assert!(
+            ctx.registry().lock().unwrap().is_registered(&key),
+            "a running instance survives a dismiss"
+        );
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_history_replies_with_an_empty_history_without_a_store() {
+        // With no durable Store (in-memory-only / test context) GetHistory is wired
+        // end-to-end but returns empty (status-event *append* is M4 line 80).
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&(host, iid()), 1, reg_fields("x"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(
+            &mut v,
+            &ViewerToCoord::GetHistory {
+                host_id: host,
+                instance_id: iid(),
+                limit: Some(50),
+            },
+        )
+        .await;
+        match vrecv(&mut v).await {
+            CoordToViewer::History {
+                host_id: h,
+                instance_id,
+                events,
+            } => {
+                assert_eq!(h, host);
+                assert_eq!(instance_id, iid());
+                assert!(events.is_empty(), "no Store → empty history");
+            }
+            other => panic!("expected History, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
     }
 }
