@@ -21,8 +21,32 @@ use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId};
 /// for the late-`Register` re-check (§5.2 COMP-r7) and reservation release on EOF.
 pub type ConnId = u64;
 
+/// The sentinel "no live connection owns this record" id, given to records **seeded from
+/// persistence** at Coordinator startup (§5.5 restart-load). No real connection is ever
+/// allocated `0` ([`crate::context::CoordContext`] hands out ids from `1`), so the
+/// connection-owned ops ([`Registry::apply_status`]/[`Registry::touch`]/
+/// [`Registry::deregister`]) never match a seeded record until a reconnecting host
+/// re-`Register`s it (which rebinds ownership) — and a foreign connection can never mutate
+/// it by key alone (§13).
+pub const UNOWNED_CONN: ConnId = 0;
+
 /// The Registry key (§5.2): `(host_id, instance_id)`.
 pub type InstanceKey = (HostId, InstanceId);
+
+/// Whether the Coordinator has heard from an instance's host **recently** (§5.5). This is
+/// **orthogonal to [`Status`]** (liveness ≠ status): a `Working` instance can be `Stale`
+/// (its host stopped heartbeating) while its last-known status is unchanged. Recomputed
+/// on the Coordinator's liveness tick ([`Registry::recompute_liveness`]); it is **never**
+/// derived from, nor written back into, `status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// Heard from within the staleness window (a fresh `Heartbeat`/`StatusUpdate`/
+    /// `Register`), or still inside the restart grace for a seeded record.
+    Live,
+    /// No contact for `missed_heartbeat_threshold × heartbeat` (a live instance), or no
+    /// reconnect within the restart grace (a record seeded from persistence) — §5.5.
+    Stale,
+}
 
 /// Which editable metadata field values the Coordinator currently holds, with their
 /// **provenance** — an operator edit (via `VIEWER_COORD`, M4 line 77) takes precedence
@@ -91,6 +115,17 @@ pub struct InstanceRecord {
     pub exit_code: Option<i32>,
     pub exit_reason: Option<ExitReason>,
 
+    // --- liveness (§5.5; orthogonal to `status`) ---
+    /// Whether the host has been heard from recently. Recomputed on the Coordinator's
+    /// liveness tick; **never** entangled with `status` (liveness ≠ status).
+    pub liveness: Liveness,
+    /// `true` for a record **seeded from persistence at Coordinator startup** that is
+    /// waiting for its host to reconnect (§5.5 restart grace). While set, the record is
+    /// re-establishable by a fresh control connection ([`Registry::register`]) and is
+    /// staled by the **restart grace** (not the heartbeat rule). Cleared the instant the
+    /// host re-`Register`s (or it is reconciled to EXITED).
+    awaiting_reconnect: bool,
+
     // --- Coordinator-stamped clock (§79; display/ordering rules formalized at line 79) ---
     /// When the Coordinator first registered this instance (its own wall clock).
     pub first_seen: u64,
@@ -109,6 +144,13 @@ impl InstanceRecord {
     #[must_use]
     pub fn description(&self) -> &str {
         &self.meta.description
+    }
+
+    /// Whether this record was seeded from persistence and is still awaiting its host's
+    /// reconnect (§5.5). The Coordinator's Reconciler and liveness tick read this.
+    #[must_use]
+    pub fn awaiting_reconnect(&self) -> bool {
+        self.awaiting_reconnect
     }
 }
 
@@ -179,6 +221,57 @@ pub enum RegisterOutcome {
     Collision,
 }
 
+/// A record restored from the durable Store at Coordinator startup (§12 restart-load),
+/// passed to [`Registry::seed_persisted`]. It carries only the **persisted** fields; the
+/// live-only fields an instance needs (`host_pid`, `attach_endpoint`, `host_label`, …) are
+/// filled with placeholders until the host re-`Register`s (§5.5). `name`/`description` are
+/// seeded with **host provenance** — persisted-operator-edit precedence surviving a
+/// restart (D17) is the line-81 DoD, which needs a provenance column the Store does not
+/// carry yet.
+#[derive(Debug, Clone)]
+pub struct PersistedInstance {
+    pub host_id: HostId,
+    pub instance_id: InstanceId,
+    pub name: String,
+    pub description: String,
+    pub manual_label: Option<String>,
+    pub program: String,
+    pub argv_repr: ArgvRepr,
+    pub cwd: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub status: Status,
+    pub exit_code: Option<i32>,
+    pub exit_reason: Option<ExitReason>,
+    /// `true` for a `lingering` (EXITED, not-dismissed) row — terminal, **not** awaiting
+    /// reconnect; `false` for an `active` row, seeded `awaiting_reconnect` (§5.5).
+    pub lingering: bool,
+}
+
+/// What [`Registry::reconcile_connection_lost`] did to one of a lost connection's
+/// registrations (so the caller persists the matching Store write — the registry is itself
+/// store-free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostAction {
+    /// A **running** instance was reconciled to EXITED (lingering, host-gone) and kept in
+    /// the Registry for the operator to see/dismiss → the caller `upsert`s it lingering.
+    ReconciledExited,
+    /// An **already-lingering** (EXITED) instance was removed (its host, which was keeping
+    /// the linger alive, is gone) → the caller `finalize_exited`s it in the Store.
+    Finalized,
+}
+
+/// One registration affected by a host-gone connection loss
+/// ([`Registry::reconcile_connection_lost`]). `record` is the post-transition record for a
+/// [`LostAction::ReconciledExited`] (to persist) and the removed record for a
+/// [`LostAction::Finalized`].
+#[derive(Debug, Clone)]
+pub struct LostInstance {
+    pub key: InstanceKey,
+    pub action: LostAction,
+    pub record: InstanceRecord,
+}
+
 /// The authoritative directory of instances + reservations (§5.2).
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -205,6 +298,42 @@ impl Registry {
     #[must_use]
     pub fn is_quiescent(&self, now: u64) -> bool {
         self.instances.is_empty() && self.reservations.values().all(|r| !r.is_active(now))
+    }
+
+    /// Recompute every record's [`Liveness`] from the Coordinator's clock (§5.5). A record
+    /// is `Stale` when:
+    /// - it is **awaiting reconnect** (seeded at startup) and the **restart grace** has
+    ///   elapsed since the Coordinator started
+    ///   (`now > coord_started_at_ms + restart_grace_ms`); or
+    /// - otherwise, no contact within the heartbeat window
+    ///   (`now > last_seen + missed_threshold × heartbeat_ms`).
+    ///
+    /// Otherwise `Live`. This writes **only** `liveness` — never `status` (liveness ≠
+    /// status, §5.5): a stale `Working` instance keeps showing `Working`; the EXITED
+    /// transition is the dead-host reconcile's job ([`Self::reconcile_to_exited`]), not
+    /// this tick. All arithmetic saturates, so a pathological clock can never panic.
+    pub fn recompute_liveness(
+        &mut self,
+        now: u64,
+        heartbeat_ms: u64,
+        missed_threshold: u32,
+        restart_grace_ms: u64,
+        coord_started_at_ms: u64,
+    ) {
+        let window = heartbeat_ms.saturating_mul(u64::from(missed_threshold));
+        let reconnect_deadline = coord_started_at_ms.saturating_add(restart_grace_ms);
+        for rec in self.instances.values_mut() {
+            let stale = if rec.awaiting_reconnect {
+                now > reconnect_deadline
+            } else {
+                now > rec.last_seen.saturating_add(window)
+            };
+            rec.liveness = if stale {
+                Liveness::Stale
+            } else {
+                Liveness::Live
+            };
+        }
     }
 
     /// Whether `(host_id, instance_id)` is registered.
@@ -260,9 +389,13 @@ impl Registry {
         fields: RegisterFields,
         now: u64,
     ) -> RegisterOutcome {
-        // 1) An existing registration: idempotent re-establish iff it is ours.
+        // 1) An existing registration: idempotent re-establish iff it is ours — OR it is
+        //    a record **seeded from persistence** still awaiting reconnect (§5.5), which a
+        //    fresh control connection re-establishes after a Coordinator restart (rebinding
+        //    ownership below). A live record owned by a *different* connection still
+        //    collides (§5.2/§13: one owner per registration).
         if let Some(existing) = self.instances.get(key) {
-            if existing.conn != conn {
+            if existing.conn != conn && !existing.awaiting_reconnect {
                 return RegisterOutcome::Collision;
             }
         } else if let Some(resv) = self.reservations.get(key) {
@@ -322,6 +455,10 @@ impl Registry {
             status_summary: existing.as_ref().and_then(|r| r.status_summary.clone()),
             exit_code: existing.as_ref().and_then(|r| r.exit_code),
             exit_reason: existing.as_ref().and_then(|r| r.exit_reason),
+            // A (re-)`Register` is fresh contact → Live, and clears the seeded
+            // awaiting-reconnect flag: the host has reconnected and now owns the record.
+            liveness: Liveness::Live,
+            awaiting_reconnect: false,
             first_seen,
             last_seen: now,
         };
@@ -360,6 +497,8 @@ impl Registry {
             if fields.exit_reason.is_some() {
                 rec.exit_reason = fields.exit_reason;
             }
+            // Fresh contact from the owner → Live (recovers a transiently-stale record).
+            rec.liveness = Liveness::Live;
             rec.last_seen = now;
         }
     }
@@ -370,6 +509,7 @@ impl Registry {
     pub fn touch(&mut self, key: &InstanceKey, conn: ConnId, now: u64) {
         if let Some(rec) = self.instances.get_mut(key) {
             if rec.conn == conn {
+                rec.liveness = Liveness::Live;
                 rec.last_seen = now;
             }
         }
@@ -412,11 +552,140 @@ impl Registry {
 
     /// Release everything a control connection owns when it ends (EOF/abort, §5.2): drop
     /// its still-unpromoted **reservations** so a reserved-but-spawn-aborted id frees
-    /// immediately. Registrations owned by the connection are NOT removed here — a clean
-    /// EOF of a *registered* host is the liveness/deregister path (M4 line 76, with the
-    /// §5.5 restart grace), not a reservation release.
+    /// immediately. Registrations owned by the connection are NOT removed here — the
+    /// host-gone policy for a *registered* host is [`Self::reconcile_connection_lost`].
     pub fn release_connection(&mut self, conn: ConnId) {
         self.reservations.retain(|_, resv| resv.conn != conn);
+    }
+
+    /// Seed the Registry from durable persistence at Coordinator startup (§12/§5.5
+    /// restart-load). Each `active` row becomes an `awaiting_reconnect` record (owned by
+    /// [`UNOWNED_CONN`] until its host re-`Register`s within the restart grace); each
+    /// `lingering` row becomes a terminal EXITED record. Returns how many records were
+    /// inserted. Intended to run **once** on an empty Registry — an existing key is left
+    /// untouched (a live registration always wins over a stale persisted row).
+    pub fn seed_persisted(&mut self, rows: impl IntoIterator<Item = PersistedInstance>) -> usize {
+        let mut seeded = 0;
+        for p in rows {
+            let key = (p.host_id, p.instance_id.clone());
+            if self.instances.contains_key(&key) {
+                continue; // a live record already owns this id — never clobber it
+            }
+            let record = InstanceRecord {
+                host_id: p.host_id,
+                instance_id: p.instance_id,
+                conn: UNOWNED_CONN,
+                // Live-only fields are placeholders until the host re-`Register`s (§5.5).
+                host_label: String::new(),
+                program: p.program,
+                argv_repr: p.argv_repr,
+                cwd: p.cwd,
+                host_pid: 0,
+                started_at: p.first_seen,
+                attach_endpoint: AttachEndpoint::LocalSocket(String::new()),
+                meta: EditableMeta {
+                    name: p.name,
+                    name_operator_set: false,
+                    description: p.description,
+                    description_operator_set: false,
+                },
+                note: None,
+                manual_label: p.manual_label,
+                status: p.status,
+                status_summary: None,
+                exit_code: p.exit_code,
+                exit_reason: p.exit_reason,
+                // Within the restart grace a seeded record reads Live; the first liveness
+                // tick after the grace stales an active row whose host never reconnected.
+                liveness: Liveness::Live,
+                awaiting_reconnect: !p.lingering,
+                first_seen: p.first_seen,
+                last_seen: p.last_seen,
+            };
+            self.instances.insert(key, record);
+            seeded += 1;
+        }
+        seeded
+    }
+
+    /// Reconcile an instance to **EXITED (lingering)** by **Coordinator authority** — the
+    /// dead-host paths (the periodic Reconciler and a host-gone control-connection EOF),
+    /// NOT a host message. Unlike [`Self::apply_status`] this is deliberately **not**
+    /// connection-owned (a dead host has no connection). Idempotent: a record already
+    /// `Exited` keeps its original exit fields (`reconcile` won't overwrite the real exit
+    /// reason/code with a later host-gone). Always clears `awaiting_reconnect` and marks
+    /// `Stale`. Returns `true` iff the record existed and was transitioned from a
+    /// non-terminal status.
+    pub fn reconcile_to_exited(
+        &mut self,
+        key: &InstanceKey,
+        now: u64,
+        exit_reason: ExitReason,
+    ) -> bool {
+        let Some(rec) = self.instances.get_mut(key) else {
+            return false;
+        };
+        rec.awaiting_reconnect = false;
+        rec.liveness = Liveness::Stale;
+        if rec.status == Status::Exited {
+            return false; // already terminal — preserve the original exit
+        }
+        rec.status = Status::Exited;
+        rec.exit_reason = Some(exit_reason);
+        rec.last_seen = now;
+        true
+    }
+
+    /// Apply the §5.5 **host-gone** policy when a control connection ends with a bare EOF
+    /// — the host crashed / was kill-9'd with no clean `Deregister` (operator decision).
+    /// For each registration owned by `conn`:
+    /// - a **running** (non-EXITED) instance is reconciled to EXITED (lingering, host-gone)
+    ///   and **kept** for the operator to see + dismiss ([`LostAction::ReconciledExited`]);
+    /// - an **already-lingering** (EXITED) instance is **removed** — its exit was already
+    ///   shown and the host that lingered it is gone ([`LostAction::Finalized`]).
+    ///
+    /// Returns what happened for each, so the caller mirrors it into the Store (upsert /
+    /// finalize) — the registry itself is store-free. The orphaned child reap + descriptor
+    /// cleanup is the Reconciler's job, not this one's.
+    pub fn reconcile_connection_lost(
+        &mut self,
+        conn: ConnId,
+        now: u64,
+        exit_reason: ExitReason,
+    ) -> Vec<LostInstance> {
+        // Collect the owned keys first — we mutate `instances` in the loop below.
+        let owned: Vec<InstanceKey> = self
+            .instances
+            .iter()
+            .filter(|(_, r)| r.conn == conn)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(owned.len());
+        for key in owned {
+            let already_exited = self
+                .instances
+                .get(&key)
+                .is_some_and(|r| r.status == Status::Exited);
+            if already_exited {
+                if let Some(record) = self.instances.remove(&key) {
+                    out.push(LostInstance {
+                        key,
+                        action: LostAction::Finalized,
+                        record,
+                    });
+                }
+            } else {
+                self.reconcile_to_exited(&key, now, exit_reason);
+                if let Some(record) = self.instances.get(&key).cloned() {
+                    out.push(LostInstance {
+                        key,
+                        action: LostAction::ReconciledExited,
+                        record,
+                    });
+                }
+            }
+        }
+        out
     }
 }
 
@@ -686,6 +955,189 @@ mod tests {
         assert!(r.deregister(&k, 1).is_some());
         assert!(!r.is_registered(&k));
         assert_eq!(r.live_instance_count(), 0);
+    }
+
+    fn persisted(n: u8, lingering: bool, status: Status) -> PersistedInstance {
+        let (host, iid) = key(n);
+        PersistedInstance {
+            host_id: host,
+            instance_id: iid,
+            name: "seeded".into(),
+            description: "d".into(),
+            manual_label: None,
+            program: "claude".into(),
+            argv_repr: ArgvRepr::Redacted {
+                program_basename: "claude".into(),
+                argc: 1,
+            },
+            cwd: "/p".into(),
+            first_seen: 1000,
+            last_seen: 1000,
+            status,
+            exit_code: None,
+            exit_reason: None,
+            lingering,
+        }
+    }
+
+    #[test]
+    fn recompute_liveness_stales_after_the_heartbeat_window() {
+        // §5.5: window = missed_threshold × heartbeat = 3 × 5000 = 15000ms.
+        let mut r = Registry::new();
+        let k = key(1);
+        r.register(&k, 1, fields("x"), 10_000);
+        assert_eq!(
+            r.get(&k).unwrap().liveness,
+            Liveness::Live,
+            "fresh register is Live"
+        );
+        // Just inside the window (10_000 + 15_000 = 25_000) → Live.
+        r.recompute_liveness(24_000, 5_000, 3, 10_000, 0);
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Live);
+        // Past the window → Stale (status untouched).
+        r.recompute_liveness(26_000, 5_000, 3, 10_000, 0);
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Stale);
+        assert_eq!(
+            r.get(&k).unwrap().status,
+            Status::Starting,
+            "liveness tick never touches status"
+        );
+        // A fresh heartbeat recovers it.
+        r.touch(&k, 1, 30_000);
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Live);
+        r.recompute_liveness(40_000, 5_000, 3, 10_000, 0); // 30_000 + 15_000 = 45_000 > 40_000
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Live);
+    }
+
+    #[test]
+    fn seeded_record_uses_the_restart_grace_then_stales() {
+        // A persisted active row is seeded awaiting_reconnect; the restart grace runs from
+        // the Coordinator's start (not the ancient persisted last_seen), §5.5.
+        let mut r = Registry::new();
+        assert_eq!(r.seed_persisted([persisted(1, false, Status::Working)]), 1);
+        let k = key(1);
+        assert!(r.get(&k).unwrap().awaiting_reconnect());
+        // coord started at 100_000, grace 10_000 → reconnect deadline 110_000.
+        // Within the grace → Live, even though last_seen (1000) is ancient.
+        r.recompute_liveness(105_000, 5_000, 3, 10_000, 100_000);
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Live);
+        // Past the grace, no reconnect → Stale; status is preserved (liveness ≠ status).
+        r.recompute_liveness(115_000, 5_000, 3, 10_000, 100_000);
+        assert_eq!(r.get(&k).unwrap().liveness, Liveness::Stale);
+        assert_eq!(r.get(&k).unwrap().status, Status::Working);
+    }
+
+    #[test]
+    fn a_lingering_row_is_seeded_terminal_not_awaiting_reconnect() {
+        let mut r = Registry::new();
+        r.seed_persisted([persisted(1, true, Status::Exited)]);
+        let k = key(1);
+        let rec = r.get(&k).unwrap();
+        assert_eq!(rec.status, Status::Exited);
+        assert!(
+            !rec.awaiting_reconnect(),
+            "a lingering row is terminal, not awaiting reconnect"
+        );
+        // seed_persisted never clobbers a live record already at the key.
+        r.register(&key(2), 1, fields("live"), 1000);
+        assert_eq!(r.seed_persisted([persisted(2, false, Status::Working)]), 0);
+        assert_eq!(r.get(&key(2)).unwrap().name(), "live");
+    }
+
+    #[test]
+    fn a_seeded_record_is_reestablished_by_a_reconnecting_host() {
+        // §5.5: a fresh control connection re-Registers a seeded awaiting_reconnect record
+        // — accepted (not a collision), ownership rebinds, the flag clears, first_seen kept.
+        let mut r = Registry::new();
+        r.seed_persisted([persisted(1, false, Status::Working)]);
+        let k = key(1);
+        let outcome = r.register(&k, 7, fields("host-name"), 200_000);
+        assert!(matches!(outcome, RegisterOutcome::Accepted { .. }));
+        {
+            let rec = r.get(&k).unwrap();
+            assert!(
+                !rec.awaiting_reconnect(),
+                "reconnect clears the awaiting flag"
+            );
+            assert_eq!(rec.liveness, Liveness::Live);
+            assert_eq!(
+                rec.first_seen, 1000,
+                "persisted first_seen survives the restart"
+            );
+            assert_eq!(
+                rec.status,
+                Status::Working,
+                "the running status is preserved"
+            );
+        }
+        // It is now owned by conn 7.
+        r.touch(&k, 7, 210_000);
+        assert_eq!(r.get(&k).unwrap().last_seen, 210_000);
+    }
+
+    #[test]
+    fn reconcile_to_exited_is_idempotent_and_preserves_the_original_exit() {
+        let mut r = Registry::new();
+        let k = key(1);
+        r.register(&k, 1, fields("x"), 1000);
+        // Running → reconciled to EXITED (host-gone).
+        assert!(r.reconcile_to_exited(&k, 2000, ExitReason::Other));
+        {
+            let rec = r.get(&k).unwrap();
+            assert_eq!(rec.status, Status::Exited);
+            assert_eq!(rec.exit_reason, Some(ExitReason::Other));
+            assert_eq!(rec.liveness, Liveness::Stale);
+        }
+        // A second reconcile (e.g. EOF then the Reconciler) is a no-op that does NOT
+        // clobber the original exit reason with a later host-gone.
+        assert!(!r.reconcile_to_exited(&k, 3000, ExitReason::Signal));
+        assert_eq!(r.get(&k).unwrap().exit_reason, Some(ExitReason::Other));
+        // A reconcile of an unknown id is a benign false.
+        assert!(!r.reconcile_to_exited(&key(9), 4000, ExitReason::Other));
+    }
+
+    #[test]
+    fn reconcile_connection_lost_applies_the_host_gone_policy() {
+        // conn 1 owns a RUNNING instance (k1) and an already-LINGERING (EXITED) one (k2).
+        let mut r = Registry::new();
+        let (k1, k2) = (key(1), key(2));
+        r.register(&k1, 1, fields("running"), 1000);
+        r.register(&k2, 1, fields("lingering"), 1000);
+        r.apply_status(
+            &k2,
+            1,
+            StatusFields {
+                status: Status::Exited,
+                status_summary: None,
+                exit_code: Some(0),
+                exit_reason: Some(ExitReason::NonzeroExit),
+            },
+            1500,
+        );
+
+        let lost = r.reconcile_connection_lost(1, 2000, ExitReason::Other);
+        assert_eq!(lost.len(), 2);
+        // Running → ReconciledExited, KEPT (lingering) for the operator to see/dismiss.
+        let running = lost.iter().find(|l| l.key == k1).unwrap();
+        assert_eq!(running.action, LostAction::ReconciledExited);
+        assert_eq!(running.record.status, Status::Exited);
+        assert_eq!(running.record.exit_reason, Some(ExitReason::Other));
+        assert!(
+            r.is_registered(&k1),
+            "a reconciled-running instance is kept lingering"
+        );
+        // Already-lingering → Finalized, REMOVED (its host that lingered it is gone).
+        let lingering = lost.iter().find(|l| l.key == k2).unwrap();
+        assert_eq!(lingering.action, LostAction::Finalized);
+        assert_eq!(
+            lingering.record.exit_reason,
+            Some(ExitReason::NonzeroExit),
+            "original exit kept"
+        );
+        assert!(
+            !r.is_registered(&k2),
+            "the lingering instance is removed on host-gone"
+        );
     }
 
     #[test]

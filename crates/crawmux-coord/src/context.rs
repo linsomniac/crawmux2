@@ -38,6 +38,11 @@ pub const ACCEPTED_CODECS: &[CodecId] = &[CodecId::Postcard, CodecId::JsonDebug]
 #[derive(Debug)]
 pub struct CoordContext {
     pid: u32,
+    /// The Coordinator's own wall-clock start time (ms since the Unix epoch), stamped at
+    /// construction. The liveness tick measures the §5.5 **restart grace** for records
+    /// seeded from persistence from this instant (a seeded host has until
+    /// `started_at_ms + restart_grace` to reconnect before it goes `Stale`).
+    started_at_ms: u64,
     config: Config,
     registry: Mutex<Registry>,
     /// Monotonic source of per-connection ids (see [`Self::next_conn_id`]).
@@ -54,6 +59,7 @@ impl CoordContext {
     pub fn new(config: Config) -> Self {
         Self {
             pid: std::process::id(),
+            started_at_ms: current_wall_ms(),
             config,
             registry: Mutex::new(Registry::new()),
             next_conn: AtomicU64::new(1),
@@ -65,6 +71,13 @@ impl CoordContext {
     #[must_use]
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The Coordinator's wall-clock start time (ms since the Unix epoch), the origin of the
+    /// §5.5 restart grace for records seeded from persistence ([`Self::started_at_ms`]).
+    #[must_use]
+    pub fn started_at_ms(&self) -> u64 {
+        self.started_at_ms
     }
 
     /// The resolved configuration (frame caps, `hello_deadline`, `reserve_id_ttl`, …).
@@ -92,9 +105,7 @@ impl CoordContext {
     /// `first_seen`/`last_seen` (§79 clock domain). A pre-epoch clock saturates to `0`.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        current_wall_ms()
     }
 
     /// The count of live (registered) instances, advertised in a `HelloAck` (§9 operator
@@ -159,4 +170,13 @@ impl Drop for OwnedConnectionGuard {
     fn drop(&mut self) {
         self.ctx.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The current wall-clock time in milliseconds since the Unix epoch (the Coordinator clock,
+/// §79). A pre-epoch clock saturates to `0`. Shared by [`CoordContext::new`] (start stamp)
+/// and [`CoordContext::now_ms`].
+fn current_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
