@@ -241,6 +241,12 @@ fn run_daemon(
             let _ = std::fs::remove_file(&sock_path);
             return 1;
         }
+        // §5.5 periodic background tasks: the liveness tick recomputes Live/Stale every
+        // `heartbeat`; the Reconciler scans `$RT/*.json` for dead-host orphans at startup
+        // (the first interval tick fires immediately) and every `reconciler` interval. Both
+        // are idempotent and detached — abandoned on the process `exit` at shutdown.
+        spawn_liveness_tick(Arc::clone(&ctx));
+        spawn_reconciler(Arc::clone(&ctx), runtime_dir);
         serve_accept_loop(listener, ctx, shutdown).await;
         // Unlink our socket BEFORE releasing the flock, so a replacement that is polling
         // for the freed lock binds a fresh socket rather than racing our stale one.
@@ -250,6 +256,49 @@ fn run_daemon(
     });
 
     std::process::exit(code);
+}
+
+/// Spawn the §5.5 **liveness tick**: every `heartbeat`, recompute each record's Live/Stale
+/// (an awaiting-reconnect record stales after the restart grace; a live one after
+/// `missed_heartbeat_threshold × heartbeat`). Liveness ≠ status — the tick never touches
+/// `status`. Detached: it loops until the process `exit`s at shutdown.
+fn spawn_liveness_tick(ctx: Arc<CoordContext>) {
+    let heartbeat = ctx.config().heartbeat();
+    let hb_ms = u64::try_from(heartbeat.as_millis()).unwrap_or(u64::MAX);
+    let missed = ctx.config().missed_heartbeat_threshold;
+    let grace_ms = u64::try_from(ctx.config().restart_grace().as_millis()).unwrap_or(u64::MAX);
+    // Guard a pathological zero `heartbeat` from busy-looping the tick.
+    let period = heartbeat.max(Duration::from_millis(100));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = ctx.now_ms();
+            let started = ctx.started_at_ms();
+            if let Ok(mut reg) = ctx.registry().lock() {
+                reg.recompute_liveness(now, hb_ms, missed, grace_ms, started);
+            }
+        }
+    });
+}
+
+/// Spawn the §5.2/§4.5 **Reconciler**: a dead-host scan of `$RT/*.json` at startup (the
+/// first interval tick fires immediately) and every `reconciler` interval thereafter. It
+/// runs under `coord.lock` by construction — only the elected daemon reaches here. Detached:
+/// it loops until the process `exit`s at shutdown.
+fn spawn_reconciler(ctx: Arc<CoordContext>, runtime_dir: std::path::PathBuf) {
+    // Guard a pathological zero `reconciler` interval from busy-looping the scan.
+    let period = ctx.config().reconciler().max(Duration::from_secs(1));
+    let grace = ctx.config().kill_grace();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await; // fires immediately on the first tick → the startup pass
+            crate::reconcile::reconcile_pass(&ctx, &runtime_dir, grace).await;
+        }
+    });
 }
 
 /// Build the shutdown trigger: resolves on SIGTERM or SIGINT, on the idle-shutdown

@@ -10,9 +10,13 @@
 //! migration + the network-FS persistence policy, line 74); and the **[`election`]** —
 //! the `coord.lock` `flock` held for the serve lifetime, the two-phase `starting → ready`
 //! marker, `--replace`/`--replace --force` takeover, and the auto-started-Coordinator
-//! idle-shutdown, wired into the detached daemon startup (line 75). Still to come: the
-//! startup load-into-Registry, liveness/Reconciler, ViewerHandler, AttentionModel, and
-//! the host-side `CoordinatorClient`.
+//! idle-shutdown, wired into the detached daemon startup (line 75); and **liveness +
+//! reconciliation** (line 76) — the [`Liveness`](crawmux_core::status::Liveness) tick
+//! (`liveness ≠ status`, §5.5), the startup **restart-load** that seeds the Registry from
+//! the durable [`store`] via a dedicated owner thread ([`store_task`]), the §5.5 host-gone
+//! control-connection-EOF reconcile, and the periodic cross-instance [`reconcile`]r that
+//! reaps dead-host orphans (§5.2/§4.5). Still to come: the ViewerHandler, AttentionModel,
+//! the clock-domain formalization, and the host-side `CoordinatorClient`.
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
@@ -26,6 +30,8 @@ pub mod daemon;
 pub mod election;
 #[cfg(unix)]
 pub mod handlers;
+#[cfg(unix)]
+pub mod reconcile;
 #[cfg(unix)]
 pub mod registry;
 #[cfg(unix)]
@@ -43,6 +49,8 @@ pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};
 pub use daemon::{detach_and_serve, DetachOutcome};
 #[cfg(unix)]
 pub use election::{CoordLock, ElectionError, LockMarker, LockState, ReplaceMode};
+#[cfg(unix)]
+pub use reconcile::reconcile_pass;
 #[cfg(unix)]
 pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 #[cfg(unix)]

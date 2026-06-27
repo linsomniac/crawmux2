@@ -1,0 +1,357 @@
+//! The Coordinator's cross-instance **Reconciler** (spec §5.2 / §4.5).
+//!
+//! Periodically — and once at startup — it scans `$RT/*.json` for session descriptors whose
+//! **host is dead** and cleans them up: reap the orphaned child's process group (guarded so
+//! a recycled pid is never signalled, §13), reconcile the instance to EXITED (lingering) in
+//! the Registry + durable Store, and unlink the stale files. This is the cross-instance
+//! counterpart to the host's own-orphan reconcile (§4.2, [`crawmux_host`]); the security
+//! guards and the validated-group derivation are the **shared** primitives in
+//! [`crawmux_core::reconcile`], so the two callers cannot drift.
+//!
+//! It runs **under `coord.lock`** (only the elected Coordinator reconciles — the daemon
+//! holds the lock for its whole lifetime), so it never fights another Coordinator over the
+//! same files. It is **idempotent**: a re-scan of an already-reconciled instance is a no-op
+//! (the descriptor is gone; an already-EXITED record is left as-is), and it is safe to run
+//! concurrently with the host-gone EOF path (both transitions are registry-mutex-guarded and
+//! idempotent).
+//!
+//! [`crawmux_host`]: https://docs.rs/crawmux-host
+
+#![cfg(unix)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crawmux_core::descriptor::{self, Descriptor};
+use crawmux_core::process::{self, BootId};
+use crawmux_core::reconcile::{
+    child_is_live_and_ours, host_is_alive, pid_exists, unlink_instance_files, validated_child_group,
+};
+use crawmux_core::status::Status;
+use crawmux_core::wire::ExitReason;
+use nix::sys::signal::{killpg, Signal};
+
+use crate::context::CoordContext;
+use crate::rowmap;
+use crate::store_task::StoreCmd;
+
+/// Run one full reconcile pass over `runtime_dir`: every **dead-host** descriptor is reaped,
+/// reconciled to EXITED (lingering), and unlinked. `grace` bounds the orphan-child
+/// SIGTERM→SIGKILL reap (the §14 `kill_grace`). A live host's descriptor is left untouched
+/// (it owns its files). Errors on an individual descriptor are logged and skipped — one bad
+/// file never aborts the pass.
+pub async fn reconcile_pass(ctx: &Arc<CoordContext>, runtime_dir: &Path, grace: Duration) {
+    let current_boot = match process::boot_id() {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "reconciler: cannot read boot_id; skipping pass");
+            return;
+        }
+    };
+    let entries = match std::fs::read_dir(runtime_dir) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %runtime_dir.display(), "reconciler: cannot scan runtime dir");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Only `<id>.json` descriptors — never `coord.lock` / `coord.sock` / the
+        // `<id>.json.tmp.<pid>` write temps (those don't end in `.json`).
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let desc = match descriptor::read(&path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // raced removal
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "reconciler: unreadable descriptor; skipping");
+                continue;
+            }
+        };
+        if host_is_alive(&desc, &current_boot) {
+            continue; // the host owns its files; genuinely in use
+        }
+        reconcile_dead_host(ctx, runtime_dir, &desc, &current_boot, grace).await;
+    }
+}
+
+/// Reconcile one **dead-host** descriptor: reap the orphan child group (if provably still
+/// ours), transition the Registry/Store record to EXITED (lingering), and unlink the stale
+/// files.
+async fn reconcile_dead_host(
+    ctx: &Arc<CoordContext>,
+    runtime_dir: &Path,
+    desc: &Descriptor,
+    current_boot: &BootId,
+    grace: Duration,
+) {
+    // 1) Reap the orphaned child's group only if it is provably the SAME live child owned by
+    //    us (boot + start_time + uid, §13). The recorded `child_pgid` is NOT trusted — the
+    //    reap re-derives the group from the validated pid (a stale/poisoned descriptor could
+    //    otherwise point at an unrelated group). Awaits BEFORE the registry lock below.
+    if let (Some(child_pid), Some(_), Some(child_start)) = (
+        desc.child_pid,
+        desc.child_pgid,
+        desc.child_start_time.as_ref(),
+    ) {
+        if child_is_live_and_ours(child_pid, child_start, &desc.boot_id, current_boot) {
+            reap_orphan_group(child_pid, grace).await;
+        }
+    }
+
+    // 2) Reconcile the in-memory record to EXITED (lingering) + mirror to the Store. The
+    //    transition is Coordinator-authority (NOT connection-owned) and idempotent. Only a
+    //    *known* record is persisted (full register persistence is line 77/80); an unknown
+    //    descriptor still gets its child reaped + files unlinked below. The lock is a short
+    //    synchronous critical section — never held across the reap above or the send below.
+    let now = ctx.now_ms();
+    let key = (desc.host_id, desc.instance_id.clone());
+    let row = match ctx.registry().lock() {
+        Ok(mut reg) => {
+            reg.reconcile_to_exited(&key, now, ExitReason::Other);
+            reg.get(&key)
+                .filter(|r| r.status == Status::Exited)
+                .map(rowmap::lingering_row)
+        }
+        Err(_) => return, // poisoned → leave the files for the next pass
+    };
+    if let (Some(row), Some(store)) = (row, ctx.store()) {
+        store.send(StoreCmd::Upsert(Box::new(row)));
+    }
+
+    // 3) Unlink the stale descriptor + sockets (idempotent).
+    unlink_instance_files(runtime_dir, &desc.instance_id);
+    tracing::info!(instance = %desc.instance_id, "reconciler: cleaned up a dead-host instance (EXITED)");
+}
+
+/// Best-effort terminate the orphaned child's process group (§4.5), mirroring the host's
+/// own-orphan reap. The validated group (the live-derived `setsid` leader, never the recorded
+/// `child_pgid`, §13) gets SIGTERM, then SIGKILL after `grace`. We are **not** the child's
+/// parent (the dead host was), so we poll its liveness rather than `wait()`; once dead, an
+/// orphan is reaped by init.
+async fn reap_orphan_group(child_pid: u32, grace: Duration) {
+    let Some(group) = validated_child_group(child_pid) else {
+        return; // gone, or a reused non-leader pid → do not signal
+    };
+    let _ = killpg(group, Signal::SIGTERM);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !pid_exists(child_pid) {
+            return; // gone (and reaped by init)
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+
+    use crawmux_core::config::Config;
+    use crawmux_core::ids::InstanceId;
+    use crawmux_core::process::StartTime;
+    use crawmux_core::wire::{ArgvRepr, AttachEndpoint, HostId};
+
+    use crate::registry::RegisterFields;
+    use crate::store::Store;
+    use crate::store_task::spawn_store_owner;
+
+    /// A secure 0700 root under `$XDG_RUNTIME_DIR` (the system tempdir is 1777 and fails the
+    /// §13 ancestor walk); `runtime_dir()` is the root itself, `state_dir()` a child the
+    /// Store creates. `None` → skip. Removed on drop.
+    struct SecureRoot {
+        root: PathBuf,
+    }
+    impl SecureRoot {
+        fn new(tag: &str) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+            let root = base.join(format!("crawmux-recon-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).ok()?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok()?;
+            Some(Self { root })
+        }
+        fn runtime_dir(&self) -> &Path {
+            &self.root
+        }
+        fn state_dir(&self) -> PathBuf {
+            self.root.join("state")
+        }
+    }
+    impl Drop for SecureRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A spawned orphan child in **its own process group** (`process_group(0)` → pgid == pid,
+    /// the same `setsid`-leader invariant a real launch has, with no `unsafe`/PTY). It stands
+    /// in for the instance's child that outlived its dead host. Killed + reaped on drop.
+    struct Orphan {
+        child: Child,
+        pid: u32,
+        start_time: StartTime,
+    }
+    impl Orphan {
+        fn spawn() -> Self {
+            let child = Command::new("sleep")
+                .arg("300")
+                .process_group(0) // new group → getpgid(pid) == pid (validated_child_group)
+                .spawn()
+                .expect("spawn orphan sleep");
+            let pid = child.id();
+            let start_time = process::start_time(pid).expect("orphan start_time");
+            Self {
+                child,
+                pid,
+                start_time,
+            }
+        }
+        fn is_alive(&mut self) -> bool {
+            matches!(self.child.try_wait(), Ok(None))
+        }
+    }
+    impl Drop for Orphan {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn wrong_start_time() -> StartTime {
+        serde_json::from_str("1").unwrap()
+    }
+
+    fn register_running(ctx: &Arc<CoordContext>, key: &(HostId, InstanceId)) {
+        ctx.registry().lock().unwrap().register(
+            key,
+            1,
+            RegisterFields {
+                host_label: "laptop".into(),
+                name: "build".into(),
+                description: "d".into(),
+                host_pid: u32::MAX,
+                program: "claude".into(),
+                argv_repr: ArgvRepr::Redacted {
+                    program_basename: "claude".into(),
+                    argc: 1,
+                },
+                cwd: "/p".into(),
+                started_at: 1_700_000_000_000,
+                attach_endpoint: AttachEndpoint::LocalSocket("/run/x.sock".into()),
+            },
+            1_000,
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_pass_reaps_a_dead_host_orphan_and_marks_exited() {
+        // §18 DoD (cross-instance kill -9 orphan → EXITED): a descriptor whose host is dead,
+        // with a still-live orphan child, is reaped + reconciled to EXITED (lingering) +
+        // unlinked, and the transition is persisted to the Store.
+        let Some(secure) = SecureRoot::new("reap") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the reconciler test");
+            return;
+        };
+        let runtime_dir = secure.runtime_dir();
+
+        // A Coordinator with a real durable Store.
+        let store = Store::open(&secure.state_dir()).unwrap();
+        let (handle, _join) = spawn_store_owner(store).unwrap();
+        let ctx = Arc::new(CoordContext::with_store(Config::default(), handle));
+
+        let host_id = HostId::generate();
+        let instance_id = InstanceId::generate();
+        let key = (host_id, instance_id.clone());
+        register_running(&ctx, &key);
+
+        // A live orphan child + a descriptor recording a DEAD host (host_pid u32::MAX →
+        // start_time NotFound → dead) at the current boot (so the child is reapable).
+        let mut orphan = Orphan::spawn();
+        let current_boot = process::boot_id().unwrap();
+        let mut desc = Descriptor::new_host_phase(
+            u32::MAX,
+            wrong_start_time(),
+            current_boot,
+            host_id,
+            instance_id.clone(),
+            &["claude".to_string()],
+            "/p".into(),
+            false,
+        );
+        desc.set_child(orphan.pid, orphan.pid, orphan.start_time);
+        let desc_path = runtime_dir.join(format!("{instance_id}.json"));
+        descriptor::write_new(&desc_path, &desc).unwrap();
+
+        reconcile_pass(&ctx, runtime_dir, Duration::from_millis(400)).await;
+
+        // The orphan was signalled (sleep dies on SIGTERM); reap the zombie to confirm.
+        assert!(
+            !orphan.is_alive(),
+            "the dead host's orphan child must be reaped"
+        );
+        // The descriptor (and sockets) are unlinked.
+        assert!(!desc_path.exists(), "the stale descriptor must be unlinked");
+        // The registry record is now EXITED (lingering), host-gone.
+        {
+            let reg = ctx.registry().lock().unwrap();
+            let rec = reg.get(&key).expect("the instance is kept (lingering)");
+            assert_eq!(rec.status, Status::Exited);
+            assert_eq!(rec.exit_reason, Some(ExitReason::Other));
+        }
+
+        // The EXITED transition is durable: reopen the Store and find a lingering row.
+        // (Drop the handle first so the owner thread drains its queue.)
+        drop(ctx);
+        let store = Store::open(&secure.state_dir()).unwrap();
+        let dash = store.load_dashboard().unwrap();
+        assert_eq!(
+            dash.len(),
+            1,
+            "the reconciled instance is persisted (lingering)"
+        );
+        assert_eq!(dash[0].instance_id, instance_id.as_str());
+        assert_eq!(dash[0].last_status, "exited");
+    }
+
+    #[tokio::test]
+    async fn reconcile_pass_leaves_a_live_host_alone() {
+        let Some(secure) = SecureRoot::new("live") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the reconciler test");
+            return;
+        };
+        let runtime_dir = secure.runtime_dir();
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+
+        let host_id = HostId::generate();
+        let instance_id = InstanceId::generate();
+        // host_pid = THIS test process, host_start = its real start → the host is ALIVE.
+        let desc = Descriptor::new_host_phase(
+            std::process::id(),
+            process::self_start_time().unwrap(),
+            process::boot_id().unwrap(),
+            host_id,
+            instance_id.clone(),
+            &["claude".to_string()],
+            "/p".into(),
+            false,
+        );
+        let desc_path = runtime_dir.join(format!("{instance_id}.json"));
+        descriptor::write_new(&desc_path, &desc).unwrap();
+
+        reconcile_pass(&ctx, runtime_dir, Duration::from_millis(100)).await;
+
+        assert!(
+            desc_path.exists(),
+            "a LIVE host's descriptor must be left intact (the host owns its files)"
+        );
+    }
+}

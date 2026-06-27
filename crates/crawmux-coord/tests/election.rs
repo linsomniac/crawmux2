@@ -1,6 +1,7 @@
-//! M4 line-75 integration tests: the **Coordinator election** (§5.4) and the
-//! **auto-started idle-shutdown** (§5.3/§14), driven through the `coord_serve_harness`
-//! (a detached daemon) and the `coord_lock_holder` (a wedged-but-alive lock owner).
+//! M4 line-75/76 integration tests: the **Coordinator election** (§5.4), the
+//! **auto-started idle-shutdown** (§5.3/§14), and the **startup Reconciler** (§5.2/§4.5),
+//! driven through the `coord_serve_harness` (a detached daemon) and the
+//! `coord_lock_holder` (a wedged-but-alive lock owner).
 //!
 //! Proven here:
 //! - a second **plain** `serve` against a live Coordinator loses the election and
@@ -13,16 +14,21 @@
 //!   an error pointing to `--force`, and `--replace --force` then **SIGKILLs** it and
 //!   takes over;
 //! - an **auto-started** Coordinator with `coordinator_idle_shutdown` self-exits once
-//!   idle, but **not while a connection is held**.
+//!   idle, but **not while a connection is held**;
+//! - the **startup Reconciler** of a real daemon reaps a dead-host's orphaned child and
+//!   unlinks the stale descriptor (line 76 — the §13-guarded cross-instance cleanup wired
+//!   into the daemon runtime).
 //!
-//! (The fuller §18 concurrency matrix — winner-dies-mid-bind re-election, reservation
-//! dedup under load — is the M4 line-81 DoD.)
+//! (The fuller §18 concurrency/persistence matrix — winner-dies-mid-bind re-election,
+//! reservation dedup under load, the kill-9-orphan→EXITED-via-the-running-daemon DoD, and
+//! Coordinator restart-reload — is the M4 line-81 DoD.)
 
 #![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt; // `process_group` for the orphan child
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -445,4 +451,109 @@ fn describe(l: &Launch) -> String {
         Launch::Failed { message } => format!("FAILED({message})"),
         Launch::Other(s) => format!("OTHER({s})"),
     }
+}
+
+// ---------- line 76: the startup Reconciler in a real daemon ----------
+
+/// A live orphan child in **its own process group** (`process_group(0)` → pgid == pid, the
+/// `setsid`-leader invariant a real launch has — no PTY/`unsafe`). Stands in for an
+/// instance's child that outlived its kill-9'd host. Killed + reaped on drop.
+struct Orphan {
+    child: Child,
+    pid: u32,
+    start_time: crawmux_core::process::StartTime,
+}
+impl Orphan {
+    fn spawn() -> Self {
+        let child = Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .expect("spawn orphan sleep");
+        let pid = child.id();
+        let start_time = crawmux_core::process::start_time(pid).expect("orphan start_time");
+        Self {
+            child,
+            pid,
+            start_time,
+        }
+    }
+}
+impl Drop for Orphan {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Write a `$RT/<id>.json` descriptor recording a **dead** host (`host_pid = u32::MAX` →
+/// `start_time` NotFound → dead) at the current boot, with `orphan` as the live child.
+fn write_dead_host_descriptor(rt: &Path, id: &crawmux_core::ids::InstanceId, orphan: &Orphan) {
+    use crawmux_core::descriptor::{self, Descriptor};
+    let wrong_start: crawmux_core::process::StartTime = serde_json::from_str("1").unwrap();
+    let current_boot = crawmux_core::process::boot_id().unwrap();
+    let mut desc = Descriptor::new_host_phase(
+        u32::MAX,
+        wrong_start,
+        current_boot,
+        crawmux_core::wire::HostId::generate(),
+        id.clone(),
+        &["claude".to_string()],
+        "/p".into(),
+        false,
+    );
+    desc.set_child(orphan.pid, orphan.pid, orphan.start_time);
+    descriptor::write_new(&rt.join(format!("{id}.json")), &desc).unwrap();
+}
+
+#[test]
+fn the_startup_reconciler_reaps_a_dead_host_orphan() {
+    let rt = rt_or_skip!("recon");
+    // A live orphan + a dead-host descriptor pointing at it (a kill-9'd host's leftover).
+    let mut orphan = Orphan::spawn();
+    let id = crawmux_core::ids::InstanceId::generate();
+    write_dead_host_descriptor(rt.path(), &id, &orphan);
+    let desc_path = rt.path().join(format!("{id}.json"));
+    assert!(
+        desc_path.exists(),
+        "the descriptor must exist before the daemon starts"
+    );
+
+    // Spawn the real daemon. Its startup Reconciler pass (the first reconciler tick fires
+    // immediately) must reap the orphan + unlink the stale descriptor. Isolate the durable
+    // Store under the rt root (XDG_STATE_HOME) and use a short kill grace so the reap (which
+    // polls the not-yet-reaped zombie for the grace) is fast.
+    let sock = match run_harness(
+        rt.path(),
+        &[
+            ("HARNESS_KILL_GRACE_SECS", "1"),
+            ("XDG_STATE_HOME", rt.path().to_str().unwrap()),
+        ],
+    ) {
+        Launch::Ready { sock } => sock,
+        other => panic!("daemon must be READY: {}", describe(&other)),
+    };
+    let dpid = daemon_pid(&sock);
+    let _guard = DaemonGuard(dpid);
+
+    // The startup Reconciler unlinks the dead-host descriptor within a few seconds.
+    wait_until_gone(&desc_path, Duration::from_secs(10));
+    assert!(
+        !desc_path.exists(),
+        "the startup Reconciler must unlink the dead-host descriptor"
+    );
+    // And it signalled the orphan's group (sleep dies on SIGTERM) — reap the zombie + confirm.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reaped = false;
+    while Instant::now() < deadline {
+        if matches!(orphan.child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reaped,
+        "the startup Reconciler must terminate the dead-host's orphaned child"
+    );
 }
