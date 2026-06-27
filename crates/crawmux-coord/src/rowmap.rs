@@ -52,8 +52,14 @@ pub fn lingering_row(rec: &InstanceRecord) -> InstanceRow {
         program: rec.program.clone(),
         // `ArgvRepr` is a small plain enum; serialization cannot realistically fail, but
         // fall back to a basename-only redaction rather than panicking if it somehow does.
+        // Construct + serialize the value (don't hand-write JSON) so the fallback can never
+        // drift from the `#[serde(rename_all = "kebab-case")]` wire form.
         argv_repr: serde_json::to_string(&rec.argv_repr).unwrap_or_else(|_| {
-            "{\"Redacted\":{\"program_basename\":\"\",\"argc\":0}}".to_string()
+            serde_json::to_string(&ArgvRepr::Redacted {
+                program_basename: String::new(),
+                argc: 0,
+            })
+            .unwrap_or_default()
         }),
         cwd: rec.cwd.clone(),
         first_seen: to_i64(rec.first_seen),
@@ -67,10 +73,17 @@ pub fn lingering_row(rec: &InstanceRecord) -> InstanceRow {
 
 /// Rebuild the typed [`PersistedInstance`] seed from a durable [`InstanceRow`] for the
 /// startup restart-load (§12/§5.5). Returns `None` for a row whose key columns cannot be
-/// parsed (a corrupt `host_id`/`instance_id`/`last_status`) — the daemon logs and skips it
-/// rather than aborting the whole load.
+/// parsed (a corrupt `host_id`/`instance_id`/`last_status`) **or whose lifecycle is
+/// `Finalized`** — a dismissed/timed-out instance must never be re-seeded onto the dashboard
+/// (the §12 HIGH-r7 anti-resurrection guarantee). The sole caller already passes only
+/// `load_dashboard` rows (active/lingering), so this is defence-in-depth, matching the
+/// module's other fail-closed mappings.
 #[must_use]
 pub fn persisted_from_row(row: InstanceRow) -> Option<PersistedInstance> {
+    match row.lifecycle {
+        Lifecycle::Active | Lifecycle::Lingering => {}
+        Lifecycle::Finalized => return None, // never resurrect a dismissed instance (§12)
+    }
     let host_id = HostId::parse(&row.host_id)?;
     let instance_id = InstanceId::parse(&row.instance_id).ok()?;
     let status = Status::parse(&row.last_status)?;
@@ -95,7 +108,6 @@ pub fn persisted_from_row(row: InstanceRow) -> Option<PersistedInstance> {
         // An out-of-`i32` persisted exit code (never written by us) is dropped to `None`.
         exit_code: row.exit_code.and_then(|c| i32::try_from(c).ok()),
         exit_reason: None,
-        lingering: row.lifecycle == Lifecycle::Lingering,
     })
 }
 
@@ -154,17 +166,32 @@ mod tests {
         assert_eq!(back.name, "build");
         assert_eq!(back.status, Status::Exited);
         assert_eq!(back.first_seen, 1_000);
-        assert!(back.lingering);
         // The argv redaction survives the JSON round-trip.
         assert!(matches!(back.argv_repr, ArgvRepr::Redacted { argc: 2, .. }));
 
-        // And it seeds back into a fresh Registry as a terminal lingering record.
+        // And it seeds back into a fresh Registry as a lingering (EXITED) record that the
+        // host can still re-establish on reconnect (§5.5), so it carries awaiting_reconnect.
         let mut r2 = Registry::new();
         assert_eq!(r2.seed_persisted([back]), 1);
         let seeded = r2.get(&(rec.host_id, rec.instance_id.clone())).unwrap();
         assert_eq!(seeded.status, Status::Exited);
         assert_eq!(seeded.liveness, Liveness::Live); // recomputed by the first tick
-        assert!(!seeded.awaiting_reconnect());
+        assert!(seeded.awaiting_reconnect());
+    }
+
+    #[test]
+    fn persisted_from_row_never_resurrects_a_finalized_row() {
+        // §12 HIGH-r7 anti-resurrection: a dismissed/timed-out (finalized) row must never be
+        // re-seeded onto the dashboard, even if a future caller feeds it one (defence in
+        // depth — the production caller already SQL-filters finalized rows out).
+        let rec = a_reconciled_record();
+        let mut row = lingering_row(&rec);
+        row.lifecycle = Lifecycle::Finalized;
+        row.finalized_at = Some(9_999);
+        assert!(
+            persisted_from_row(row).is_none(),
+            "a finalized row must never be re-seeded (anti-resurrection, §12)"
+        );
     }
 
     #[test]

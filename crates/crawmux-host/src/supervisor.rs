@@ -167,7 +167,7 @@ fn now_ms() -> u64 {
 /// Run the §4.4 post-fork launch ordering, returning the running session's handles.
 ///
 /// **All-or-nothing:** if any step after a socket/descriptor/child is created fails,
-/// a [`LaunchCleanup`] drop-guard tears it back down — the just-spawned child is
+/// a `LaunchCleanup` drop-guard tears it back down — the just-spawned child is
 /// killed and reaped (never orphaned) and the descriptor/socket files are unlinked —
 /// before the error is returned. (A fuller grace/exit-reason teardown is M2 line 58.)
 pub async fn launch<C: CoordinatorClient>(

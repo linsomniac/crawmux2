@@ -24,9 +24,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crawmux_core::descriptor::{self, Descriptor};
-use crawmux_core::process::{self, BootId};
+use crawmux_core::process::{self, BootId, StartTime};
 use crawmux_core::reconcile::{
-    child_is_live_and_ours, host_is_alive, pid_exists, unlink_instance_files, validated_child_group,
+    child_is_live_and_ours, host_is_alive, live_owned_group, pid_exists, unlink_instance_files,
 };
 use crawmux_core::status::Status;
 use crawmux_core::wire::ExitReason;
@@ -42,20 +42,42 @@ use crate::store_task::StoreCmd;
 /// (it owns its files). Errors on an individual descriptor are logged and skipped — one bad
 /// file never aborts the pass.
 pub async fn reconcile_pass(ctx: &Arc<CoordContext>, runtime_dir: &Path, grace: Duration) {
+    // The directory scan is **blocking** filesystem work (`read_dir` + a `descriptor::read`
+    // per entry + the `/proc` liveness reads in `host_is_alive`), and the runtime dir may be
+    // a network mount (§12/§13) where these can stall for the FS timeout. Run it on a
+    // blocking thread so it never holds a tokio worker (the same discipline the
+    // [`crate::store_task`] owner thread applies to SQLite). It returns the boot id +
+    // dead-host descriptors; the per-descriptor reap (which awaits) runs back on the runtime.
+    let runtime_dir_owned = runtime_dir.to_path_buf();
+    let scanned = tokio::task::spawn_blocking(move || scan_dead_hosts(&runtime_dir_owned)).await;
+    let Ok(Some((current_boot, dead_hosts))) = scanned else {
+        return; // boot_id/read_dir failed (already logged), or the blocking task panicked
+    };
+    for desc in dead_hosts {
+        reconcile_dead_host(ctx, runtime_dir, &desc, &current_boot, grace).await;
+    }
+}
+
+/// The **blocking** half of a reconcile pass (runs on a `spawn_blocking` thread): read the
+/// boot id, scan `$RT/*.json`, and return the descriptors whose **host is dead** (a live
+/// host owns its own files and is skipped). `None` → the boot id or the directory could not
+/// be read (logged); the pass is skipped.
+fn scan_dead_hosts(runtime_dir: &Path) -> Option<(BootId, Vec<Descriptor>)> {
     let current_boot = match process::boot_id() {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "reconciler: cannot read boot_id; skipping pass");
-            return;
+            return None;
         }
     };
     let entries = match std::fs::read_dir(runtime_dir) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(error = %e, dir = %runtime_dir.display(), "reconciler: cannot scan runtime dir");
-            return;
+            return None;
         }
     };
+    let mut dead = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         // Only `<id>.json` descriptors — never `coord.lock` / `coord.sock` / the
@@ -74,8 +96,9 @@ pub async fn reconcile_pass(ctx: &Arc<CoordContext>, runtime_dir: &Path, grace: 
         if host_is_alive(&desc, &current_boot) {
             continue; // the host owns its files; genuinely in use
         }
-        reconcile_dead_host(ctx, runtime_dir, &desc, &current_boot, grace).await;
+        dead.push(desc);
     }
+    Some((current_boot, dead))
 }
 
 /// Reconcile one **dead-host** descriptor: reap the orphan child group (if provably still
@@ -91,14 +114,16 @@ async fn reconcile_dead_host(
     // 1) Reap the orphaned child's group only if it is provably the SAME live child owned by
     //    us (boot + start_time + uid, §13). The recorded `child_pgid` is NOT trusted — the
     //    reap re-derives the group from the validated pid (a stale/poisoned descriptor could
-    //    otherwise point at an unrelated group). Awaits BEFORE the registry lock below.
+    //    otherwise point at an unrelated group), and **re-validates identity before every
+    //    signal** so a pid recycled during the kill grace is never signalled. Awaits BEFORE
+    //    the registry lock below.
     if let (Some(child_pid), Some(_), Some(child_start)) = (
         desc.child_pid,
         desc.child_pgid,
         desc.child_start_time.as_ref(),
     ) {
         if child_is_live_and_ours(child_pid, child_start, &desc.boot_id, current_boot) {
-            reap_orphan_group(child_pid, grace).await;
+            reap_orphan_group(child_pid, child_start, &desc.boot_id, current_boot, grace).await;
         }
     }
 
@@ -122,8 +147,14 @@ async fn reconcile_dead_host(
         store.send(StoreCmd::Upsert(Box::new(row)));
     }
 
-    // 3) Unlink the stale descriptor + sockets (idempotent).
-    unlink_instance_files(runtime_dir, &desc.instance_id);
+    // 3) Unlink the stale descriptor + sockets (idempotent). `remove_file` is blocking and
+    //    the runtime dir may be a network mount, so keep it off the tokio workers too.
+    let runtime_dir_owned = runtime_dir.to_path_buf();
+    let instance_id = desc.instance_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        unlink_instance_files(&runtime_dir_owned, &instance_id);
+    })
+    .await;
     tracing::info!(instance = %desc.instance_id, "reconciler: cleaned up a dead-host instance (EXITED)");
 }
 
@@ -132,19 +163,38 @@ async fn reconcile_dead_host(
 /// `child_pgid`, §13) gets SIGTERM, then SIGKILL after `grace`. We are **not** the child's
 /// parent (the dead host was), so we poll its liveness rather than `wait()`; once dead, an
 /// orphan is reaped by init.
-async fn reap_orphan_group(child_pid: u32, grace: Duration) {
-    let Some(group) = validated_child_group(child_pid) else {
-        return; // gone, or a reused non-leader pid → do not signal
+///
+/// **§13 escalation safety:** identity (boot + `start_time` + uid) is re-validated via
+/// [`live_owned_group`] before the SIGTERM, on every poll, and again immediately before the
+/// SIGKILL — so a child that exits and has its pid recycled during the (multi-second) kill
+/// grace is never signalled by its number (`pid_exists` alone cannot tell a recycled pid
+/// from the original).
+async fn reap_orphan_group(
+    child_pid: u32,
+    child_start: &StartTime,
+    desc_boot: &BootId,
+    current_boot: &BootId,
+    grace: Duration,
+) {
+    let Some(group) = live_owned_group(child_pid, child_start, desc_boot, current_boot) else {
+        return; // gone, reused, or a non-leader pid → do not signal
     };
     let _ = killpg(group, Signal::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if !pid_exists(child_pid) {
-            return; // gone (and reaped by init)
+        // Stop the moment it is gone OR its identity changed (a reused pid) — never wait out
+        // the grace tracking a stranger, and never escalate to one.
+        if !pid_exists(child_pid)
+            || live_owned_group(child_pid, child_start, desc_boot, current_boot).is_none()
+        {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = killpg(group, Signal::SIGKILL);
+    // Re-validate identity + re-derive the group IMMEDIATELY before the SIGKILL escalation.
+    if let Some(group) = live_owned_group(child_pid, child_start, desc_boot, current_boot) {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
 }
 
 #[cfg(test)]
@@ -156,7 +206,6 @@ mod tests {
 
     use crawmux_core::config::Config;
     use crawmux_core::ids::InstanceId;
-    use crawmux_core::process::StartTime;
     use crawmux_core::wire::{ArgvRepr, AttachEndpoint, HostId};
 
     use crate::registry::RegisterFields;

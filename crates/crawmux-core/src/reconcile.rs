@@ -85,7 +85,31 @@ pub fn validated_child_group(child_pid: u32) -> Option<Pid> {
     }
 }
 
-/// Whether `pid` still exists (`kill(pid, 0)`).
+/// The validated group to signal for `child_pid` **iff it is still provably the same live
+/// child owned by us** — the §13 identity guard ([`child_is_live_and_ours`]: boot +
+/// `start_time` + owner uid) **plus** the live-derived group ([`validated_child_group`]).
+/// `None` → gone / the pid was reused / not a group leader → **do not signal**.
+///
+/// Call this immediately before **every** signal in a reap escalation (not just once up
+/// front): a child that received SIGTERM, exited, and had its pid recycled during the kill
+/// grace must never be SIGKILLed by its number. `pid_exists` alone cannot tell a recycled
+/// pid from the original (both answer `kill(pid, 0)`), so the escalation re-checks identity
+/// here (§13).
+#[must_use]
+pub fn live_owned_group(
+    child_pid: u32,
+    child_start: &StartTime,
+    desc_boot: &BootId,
+    current_boot: &BootId,
+) -> Option<Pid> {
+    if !child_is_live_and_ours(child_pid, child_start, desc_boot, current_boot) {
+        return None;
+    }
+    validated_child_group(child_pid)
+}
+
+/// Whether `pid` still exists (`kill(pid, 0)`). NB: this is identity-blind — a recycled pid
+/// answers the same; use [`live_owned_group`] before signalling (§13).
 #[must_use]
 pub fn pid_exists(pid: u32) -> bool {
     nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_ok()
@@ -155,6 +179,32 @@ mod tests {
         assert!(!child_is_live_and_ours(me, &my_start, &boot_other(), &boot));
         // A nonexistent pid is not live.
         assert!(!child_is_live_and_ours(u32::MAX, &my_start, &boot, &boot));
+    }
+
+    #[test]
+    fn live_owned_group_refuses_a_reused_or_pre_reboot_pid() {
+        // The escalation guard: `live_owned_group` returns None unless the pid is STILL the
+        // same live process owned by us (so a reap never SIGKILLs a recycled pid, §13).
+        let boot = process::boot_id().unwrap();
+        let me = std::process::id();
+        let my_start = process::self_start_time().unwrap();
+        // Wrong start_time → the pid-reuse signature → refuse (None), regardless of group.
+        assert!(live_owned_group(me, &start_wrong(), &boot, &boot).is_none());
+        // Recorded before a reboot → refuse.
+        assert!(live_owned_group(me, &my_start, &boot_other(), &boot).is_none());
+        // A nonexistent pid → refuse.
+        assert!(live_owned_group(u32::MAX, &my_start, &boot, &boot).is_none());
+        // With the RIGHT identity it defers to `validated_child_group` (Some iff a group
+        // leader). The cargo-test process is usually not its own group leader, so we only
+        // assert it never *wrongly* signals — identity-correct + leader ⇒ Some is exercised
+        // by the host/coord integration reaps with a real setsid child.
+        let identity_ok = child_is_live_and_ours(me, &my_start, &boot, &boot);
+        assert!(identity_ok, "our own live pid is live-and-ours");
+        assert_eq!(
+            live_owned_group(me, &my_start, &boot, &boot),
+            validated_child_group(me),
+            "with correct identity, live_owned_group == validated_child_group"
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crawmux_core::descriptor;
 use crawmux_core::ids::InstanceId;
 use crawmux_core::process;
 use crawmux_core::reconcile::{
-    child_is_live_and_ours, host_is_alive, pid_exists, unlink_instance_files, validated_child_group,
+    child_is_live_and_ours, host_is_alive, live_owned_group, pid_exists, unlink_instance_files,
 };
 use crawmux_core::wire::HostId;
 use nix::sys::signal::{killpg, Signal};
@@ -72,7 +72,7 @@ pub async fn reconcile_own_orphan(
         (desc.child_pid, desc.child_pgid, desc.child_start_time)
     {
         if child_is_live_and_ours(child_pid, &child_start, &desc.boot_id, &current_boot) {
-            reap_orphan_group(child_pid, grace).await;
+            reap_orphan_group(child_pid, &child_start, &desc.boot_id, &current_boot, grace).await;
         }
     }
     unlink_instance_files(runtime_dir, instance_id);
@@ -80,23 +80,40 @@ pub async fn reconcile_own_orphan(
 }
 
 /// Best-effort terminate the orphaned child's process group (§4.5). The validated group
-/// to signal is decided by [`validated_child_group`] (the live-derived setsid leader,
-/// never the recorded `child_pgid`, §13). We are NOT the child's parent (the dead host
-/// was) so we cannot `wait()` it — poll its liveness up to `grace`, then force-kill; once
-/// dead, an orphan is reaped by init.
-async fn reap_orphan_group(child_pid: u32, grace: Duration) {
-    let Some(group) = validated_child_group(child_pid) else {
-        return; // gone, or a reused non-leader pid → do not signal
+/// to signal is decided by [`live_owned_group`] (the live-derived setsid leader, never the
+/// recorded `child_pgid`, §13). We are NOT the child's parent (the dead host was) so we
+/// cannot `wait()` it — poll its liveness up to `grace`, then force-kill; once dead, an
+/// orphan is reaped by init.
+///
+/// **§13 escalation safety:** identity (boot + `start_time` + uid) is re-validated before
+/// the SIGTERM, on every poll, and again immediately before the SIGKILL — so a child that
+/// exits and has its pid recycled during the (multi-second) kill grace is never signalled by
+/// its number (`pid_exists` alone cannot distinguish a recycled pid from the original).
+async fn reap_orphan_group(
+    child_pid: u32,
+    child_start: &process::StartTime,
+    desc_boot: &process::BootId,
+    current_boot: &process::BootId,
+    grace: Duration,
+) {
+    let Some(group) = live_owned_group(child_pid, child_start, desc_boot, current_boot) else {
+        return; // gone, reused, or a non-leader pid → do not signal
     };
     let _ = killpg(group, Signal::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if !pid_exists(child_pid) {
-            return; // gone (and reaped by init)
+        // Stop the moment it is gone OR its identity changed (a reused pid).
+        if !pid_exists(child_pid)
+            || live_owned_group(child_pid, child_start, desc_boot, current_boot).is_none()
+        {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = killpg(group, Signal::SIGKILL);
+    // Re-validate identity + re-derive the group IMMEDIATELY before the SIGKILL escalation.
+    if let Some(group) = live_owned_group(child_pid, child_start, desc_boot, current_boot) {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
 }
 
 #[cfg(test)]

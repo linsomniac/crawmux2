@@ -235,9 +235,6 @@ pub struct PersistedInstance {
     pub status: Status,
     pub exit_code: Option<i32>,
     pub exit_reason: Option<ExitReason>,
-    /// `true` for a `lingering` (EXITED, not-dismissed) row — terminal, **not** awaiting
-    /// reconnect; `false` for an `active` row, seeded `awaiting_reconnect` (§5.5).
-    pub lingering: bool,
 }
 
 /// What [`Registry::reconcile_connection_lost`] did to one of a lost connection's
@@ -551,11 +548,13 @@ impl Registry {
     }
 
     /// Seed the Registry from durable persistence at Coordinator startup (§12/§5.5
-    /// restart-load). Each `active` row becomes an `awaiting_reconnect` record (owned by
-    /// [`UNOWNED_CONN`] until its host re-`Register`s within the restart grace); each
-    /// `lingering` row becomes a terminal EXITED record. Returns how many records were
-    /// inserted. Intended to run **once** on an empty Registry — an existing key is left
-    /// untouched (a live registration always wins over a stale persisted row).
+    /// restart-load). Every row becomes an `awaiting_reconnect` record owned by
+    /// [`UNOWNED_CONN`] (until its host re-`Register`s within the restart grace): both
+    /// active and lingering hosts reconnect after a restart (§5.5), so both are
+    /// re-establishable; a lingering row's seeded `status` is simply EXITED. Returns how
+    /// many records were inserted. Intended to run **once** on an empty Registry — an
+    /// existing key is left untouched (a live registration always wins over a stale
+    /// persisted row).
     pub fn seed_persisted(&mut self, rows: impl IntoIterator<Item = PersistedInstance>) -> usize {
         let mut seeded = 0;
         for p in rows {
@@ -588,9 +587,13 @@ impl Registry {
                 exit_code: p.exit_code,
                 exit_reason: p.exit_reason,
                 // Within the restart grace a seeded record reads Live; the first liveness
-                // tick after the grace stales an active row whose host never reconnected.
+                // tick after the grace stales one whose host never reconnected. EVERY seeded
+                // row is `awaiting_reconnect` — both active and lingering hosts reconnect and
+                // re-`Register` after a Coordinator restart (§5.5), so both must be
+                // re-establishable and both get the restart grace (a lingering row's status
+                // is EXITED regardless, so its liveness is moot for display).
                 liveness: Liveness::Live,
-                awaiting_reconnect: !p.lingering,
+                awaiting_reconnect: true,
                 first_seen: p.first_seen,
                 last_seen: p.last_seen,
             };
@@ -608,6 +611,14 @@ impl Registry {
     /// reason/code with a later host-gone). Always clears `awaiting_reconnect` and marks
     /// `Stale`. Returns `true` iff the record existed and was transitioned from a
     /// non-terminal status.
+    ///
+    /// On transition it also **disowns** the record (`conn → UNOWNED_CONN`): the host is
+    /// gone, so no live connection owns it. This is what distinguishes a Coordinator-
+    /// reconciled host-gone EXITED (kept lingering for the operator) from a **host-reported**
+    /// EXITED linger (still owned by the host's live connection) — so the host-gone EOF path
+    /// ([`Self::reconcile_connection_lost`]) finalizes only the latter, and the Reconciler
+    /// racing ahead of an EOF can never have its host-gone linger finalized out from under
+    /// the operator.
     pub fn reconcile_to_exited(
         &mut self,
         key: &InstanceKey,
@@ -620,10 +631,11 @@ impl Registry {
         rec.awaiting_reconnect = false;
         rec.liveness = Liveness::Stale;
         if rec.status == Status::Exited {
-            return false; // already terminal — preserve the original exit
+            return false; // already terminal — preserve the original exit + owner
         }
         rec.status = Status::Exited;
         rec.exit_reason = Some(exit_reason);
+        rec.conn = UNOWNED_CONN; // host gone → no live connection owns it
         rec.last_seen = now;
         true
     }
@@ -949,7 +961,7 @@ mod tests {
         assert_eq!(r.live_instance_count(), 0);
     }
 
-    fn persisted(n: u8, lingering: bool, status: Status) -> PersistedInstance {
+    fn persisted(n: u8, status: Status) -> PersistedInstance {
         let (host, iid) = key(n);
         PersistedInstance {
             host_id: host,
@@ -968,7 +980,6 @@ mod tests {
             status,
             exit_code: None,
             exit_reason: None,
-            lingering,
         }
     }
 
@@ -1006,7 +1017,7 @@ mod tests {
         // A persisted active row is seeded awaiting_reconnect; the restart grace runs from
         // the Coordinator's start (not the ancient persisted last_seen), §5.5.
         let mut r = Registry::new();
-        assert_eq!(r.seed_persisted([persisted(1, false, Status::Working)]), 1);
+        assert_eq!(r.seed_persisted([persisted(1, Status::Working)]), 1);
         let k = key(1);
         assert!(r.get(&k).unwrap().awaiting_reconnect());
         // coord started at 100_000, grace 10_000 → reconnect deadline 110_000.
@@ -1020,19 +1031,37 @@ mod tests {
     }
 
     #[test]
-    fn a_lingering_row_is_seeded_terminal_not_awaiting_reconnect() {
+    fn a_lingering_row_is_seeded_exited_but_still_re_establishable() {
+        // A lingering (EXITED) instance's host also reconnects + re-registers after a
+        // Coordinator restart (§5.5: it keeps heartbeating while lingering), so a seeded
+        // lingering row is EXITED **and** awaiting_reconnect (re-establishable) — not a
+        // terminal dead-end that wrongly collides the reconnecting host.
         let mut r = Registry::new();
-        r.seed_persisted([persisted(1, true, Status::Exited)]);
+        r.seed_persisted([persisted(1, Status::Exited)]);
         let k = key(1);
+        {
+            let rec = r.get(&k).unwrap();
+            assert_eq!(rec.status, Status::Exited);
+            assert!(
+                rec.awaiting_reconnect(),
+                "a lingering row is re-establishable too"
+            );
+        }
+        // The reconnecting host re-registers it — accepted (re-establish), not a collision;
+        // the status stays EXITED (preserved), ownership rebinds so a later EOF finalizes it.
+        let outcome = r.register(&k, 7, fields("host-name"), 200_000);
+        assert!(matches!(outcome, RegisterOutcome::Accepted { .. }));
         let rec = r.get(&k).unwrap();
-        assert_eq!(rec.status, Status::Exited);
-        assert!(
-            !rec.awaiting_reconnect(),
-            "a lingering row is terminal, not awaiting reconnect"
+        assert_eq!(
+            rec.status,
+            Status::Exited,
+            "re-establish preserves the lingering status"
         );
+        assert!(!rec.awaiting_reconnect());
+
         // seed_persisted never clobbers a live record already at the key.
         r.register(&key(2), 1, fields("live"), 1000);
-        assert_eq!(r.seed_persisted([persisted(2, false, Status::Working)]), 0);
+        assert_eq!(r.seed_persisted([persisted(2, Status::Working)]), 0);
         assert_eq!(r.get(&key(2)).unwrap().name(), "live");
     }
 
@@ -1041,7 +1070,7 @@ mod tests {
         // §5.5: a fresh control connection re-Registers a seeded awaiting_reconnect record
         // — accepted (not a collision), ownership rebinds, the flag clears, first_seen kept.
         let mut r = Registry::new();
-        r.seed_persisted([persisted(1, false, Status::Working)]);
+        r.seed_persisted([persisted(1, Status::Working)]);
         let k = key(1);
         let outcome = r.register(&k, 7, fields("host-name"), 200_000);
         assert!(matches!(outcome, RegisterOutcome::Accepted { .. }));
@@ -1130,6 +1159,27 @@ mod tests {
             !r.is_registered(&k2),
             "the lingering instance is removed on host-gone"
         );
+    }
+
+    #[test]
+    fn a_reconciler_reconciled_record_is_not_finalized_by_a_later_eof() {
+        // Race guard (the Reconciler/EOF interleave): the Reconciler marks a running
+        // host-gone instance EXITED and DISOWNS it (conn → UNOWNED); a subsequent EOF on the
+        // original connection must NOT mistake it for a host-reported linger and finalize it
+        // — the operator must still see the host-gone linger.
+        let mut r = Registry::new();
+        let k = key(1);
+        r.register(&k, 1, fields("running"), 1000);
+        assert!(r.reconcile_to_exited(&k, 2000, ExitReason::Other));
+        // conn 1 now EOFs; the record is unowned, so nothing is finalized.
+        let lost = r.reconcile_connection_lost(1, 3000, ExitReason::Other);
+        assert!(
+            lost.is_empty(),
+            "a Reconciler-reconciled (disowned) record is not finalized by the dead conn's EOF"
+        );
+        let rec = r.get(&k).expect("the host-gone linger survives the EOF");
+        assert_eq!(rec.status, Status::Exited);
+        assert_eq!(rec.exit_reason, Some(ExitReason::Other));
     }
 
     #[test]
