@@ -151,11 +151,14 @@ async fn reconcile_dead_host(
     //    the runtime dir may be a network mount, so keep it off the tokio workers too.
     let runtime_dir_owned = runtime_dir.to_path_buf();
     let instance_id = desc.instance_id.clone();
+    // The registry/Store transition (step 2) is the authoritative outcome; the unlink is
+    // best-effort + idempotent (a later pass retries), so log the reconcile regardless of
+    // the blocking task's result.
+    tracing::info!(instance = %desc.instance_id, "reconciler: reconciled a dead-host instance to EXITED (lingering)");
     let _ = tokio::task::spawn_blocking(move || {
         unlink_instance_files(&runtime_dir_owned, &instance_id);
     })
     .await;
-    tracing::info!(instance = %desc.instance_id, "reconciler: cleaned up a dead-host instance (EXITED)");
 }
 
 /// Best-effort terminate the orphaned child's process group (§4.5), mirroring the host's
@@ -168,7 +171,9 @@ async fn reconcile_dead_host(
 /// [`live_owned_group`] before the SIGTERM, on every poll, and again immediately before the
 /// SIGKILL — so a child that exits and has its pid recycled during the (multi-second) kill
 /// grace is never signalled by its number (`pid_exists` alone cannot tell a recycled pid
-/// from the original).
+/// from the original). A transient/indeterminate `/proc` read at a re-validation **fails
+/// safe** (treated as "not provably ours" → no signal) and defers any kill to the next
+/// reconcile pass — the §13 "never signal under uncertainty" tradeoff.
 async fn reap_orphan_group(
     child_pid: u32,
     child_start: &StartTime,

@@ -88,7 +88,9 @@ pub async fn reconcile_own_orphan(
 /// **§13 escalation safety:** identity (boot + `start_time` + uid) is re-validated before
 /// the SIGTERM, on every poll, and again immediately before the SIGKILL — so a child that
 /// exits and has its pid recycled during the (multi-second) kill grace is never signalled by
-/// its number (`pid_exists` alone cannot distinguish a recycled pid from the original).
+/// its number (`pid_exists` alone cannot distinguish a recycled pid from the original). A
+/// transient/indeterminate `/proc` read at a re-validation **fails safe** (no signal),
+/// deferring any kill — the §13 "never signal under uncertainty" tradeoff.
 async fn reap_orphan_group(
     child_pid: u32,
     child_start: &process::StartTime,

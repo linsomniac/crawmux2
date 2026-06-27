@@ -192,8 +192,9 @@ fn run_daemon(
             Some(h) => CoordContext::with_store(config, h),
             None => CoordContext::new(config),
         });
-        // §12/§5.5 restart-load: seed the Registry from the persisted dashboard rows
-        // (active → awaiting-reconnect, lingering → terminal). Corrupt rows are skipped.
+        // §12/§5.5 restart-load: seed the Registry from the persisted dashboard rows. Every
+        // row is seeded awaiting-reconnect (re-establishable + restart grace); a lingering
+        // row is simply seeded EXITED. Corrupt/finalized rows are skipped.
         let mut skipped = 0_usize;
         let persisted: Vec<_> = seed_rows
             .into_iter()
