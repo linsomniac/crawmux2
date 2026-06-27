@@ -56,6 +56,22 @@ impl Status {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Exited)
     }
+
+    /// Parse the canonical kebab-case label produced by [`Self::as_str`] (the inverse
+    /// round-trip), e.g. for the Coordinator's persisted `last_status` column. Returns
+    /// `None` for an unrecognized label.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "starting" => Some(Self::Starting),
+            "working" => Some(Self::Working),
+            "waiting-input" => Some(Self::WaitingInput),
+            "idle" => Some(Self::Idle),
+            "exited" => Some(Self::Exited),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Status {
@@ -274,6 +290,18 @@ mod tests {
         assert_eq!(Status::WaitingInput.as_str(), "waiting-input");
         assert!(Status::Exited.is_terminal());
         assert!(!Status::Working.is_terminal());
+        // `parse` is the inverse round-trip of `as_str` (the persisted last_status column).
+        for s in [
+            Status::Starting,
+            Status::Working,
+            Status::WaitingInput,
+            Status::Idle,
+            Status::Exited,
+            Status::Unknown,
+        ] {
+            assert_eq!(Status::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(Status::parse("nonsense"), None);
     }
 
     #[test]

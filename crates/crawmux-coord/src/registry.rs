@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use crawmux_core::ids::InstanceId;
-use crawmux_core::status::{Status, StatusSummary};
+use crawmux_core::status::{Liveness, Status, StatusSummary};
 use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId};
 
 /// A unique id assigned to each accepted `HOST_COORD` control connection, so a
@@ -33,20 +33,12 @@ pub const UNOWNED_CONN: ConnId = 0;
 /// The Registry key (§5.2): `(host_id, instance_id)`.
 pub type InstanceKey = (HostId, InstanceId);
 
-/// Whether the Coordinator has heard from an instance's host **recently** (§5.5). This is
-/// **orthogonal to [`Status`]** (liveness ≠ status): a `Working` instance can be `Stale`
-/// (its host stopped heartbeating) while its last-known status is unchanged. Recomputed
-/// on the Coordinator's liveness tick ([`Registry::recompute_liveness`]); it is **never**
-/// derived from, nor written back into, `status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Liveness {
-    /// Heard from within the staleness window (a fresh `Heartbeat`/`StatusUpdate`/
-    /// `Register`), or still inside the restart grace for a seeded record.
-    Live,
-    /// No contact for `missed_heartbeat_threshold × heartbeat` (a live instance), or no
-    /// reconnect within the restart grace (a record seeded from persistence) — §5.5.
-    Stale,
-}
+// AIDEV-NOTE: The Registry's per-record liveness is the canonical
+// [`crawmux_core::status::Liveness`] (Live/Stale) — the **same** type the wire
+// `InstanceInfo`/AttentionModel (§8.4, line 78) consume — so the Coordinator's in-memory
+// liveness and what it reports to viewers cannot drift. It is **orthogonal to `Status`**
+// (§5.5 liveness ≠ status): a `Working` record can be `Stale` without its status changing.
+// Recomputed by [`Registry::recompute_liveness`]; never derived from / written into `status`.
 
 /// Which editable metadata field values the Coordinator currently holds, with their
 /// **provenance** — an operator edit (via `VIEWER_COORD`, M4 line 77) takes precedence

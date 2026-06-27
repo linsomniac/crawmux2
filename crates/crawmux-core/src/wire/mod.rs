@@ -39,6 +39,14 @@ impl HostId {
         Self(u)
     }
 
+    /// Parse the canonical [`Display`](fmt::Display) hyphenated-UUID form (the inverse
+    /// round-trip), e.g. the Coordinator's persisted `host_id` column. Returns `None` for
+    /// a string that is not a valid UUID.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Uuid::parse_str(s).ok().map(Self)
+    }
+
     /// The underlying UUID.
     #[must_use]
     pub fn as_uuid(&self) -> Uuid {
@@ -246,6 +254,9 @@ mod tests {
         assert_eq!(bytes.len(), 17);
         assert_eq!(postcard::from_bytes::<HostId>(&bytes).unwrap(), id);
         assert_eq!(id.to_string(), id.as_uuid().to_string());
+        // `parse` is the inverse of `Display` (the persisted host_id column round-trip).
+        assert_eq!(HostId::parse(&id.to_string()), Some(id));
+        assert_eq!(HostId::parse("not-a-uuid"), None);
     }
 
     #[test]

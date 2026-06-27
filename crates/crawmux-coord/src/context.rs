@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crawmux_core::config::Config;
 use crawmux_proto::{ChannelId, CodecId};
 
-use crate::registry::{ConnId, Registry};
+use crate::registry::{ConnId, PersistedInstance, Registry};
+use crate::store_task::StoreHandle;
 
 /// The channels the Coordinator serves on `coord.sock` (§5.2): host control
 /// (`HOST_COORD`) and the viewer dashboard (`VIEWER_COORD`). A `Hello` on any other
@@ -51,12 +52,32 @@ pub struct CoordContext {
     /// so the idle-shutdown watchdog (§5.3/§14, M4 line 75) does not self-exit while a peer
     /// is connected — a connected viewer or a host mid-spawn keeps the Coordinator alive.
     active_connections: AtomicU64,
+    /// A handle to the durable Store's owner thread (§12), or `None` when persistence is
+    /// unavailable (the Store failed to open — the Coordinator degrades to in-memory-only)
+    /// or in tests. The dead-host paths enqueue EXITED-lingering upserts / finalizes here;
+    /// the in-memory [`Registry`] is always canonical, so a missing handle never blocks an
+    /// operation (see the AIDEV-NOTE on [`crate::store::Store`]: the `!Sync` connection is
+    /// confined to that one thread, never shared as `&Store`).
+    store: Option<StoreHandle>,
 }
 
 impl CoordContext {
-    /// Capture this process's identity + the resolved config, with an empty Registry.
+    /// Capture this process's identity + the resolved config, with an empty Registry and
+    /// **no** durable Store (in-memory-only — the default for tests and the persistence-
+    /// disabled fallback). The daemon uses [`Self::with_store`] when a Store is available.
     #[must_use]
     pub fn new(config: Config) -> Self {
+        Self::build(config, None)
+    }
+
+    /// As [`Self::new`], but wired to the durable Store's owner thread (§12), so the
+    /// dead-host paths can persist EXITED-lingering transitions / finalizes.
+    #[must_use]
+    pub fn with_store(config: Config, store: StoreHandle) -> Self {
+        Self::build(config, Some(store))
+    }
+
+    fn build(config: Config, store: Option<StoreHandle>) -> Self {
         Self {
             pid: std::process::id(),
             started_at_ms: current_wall_ms(),
@@ -64,6 +85,7 @@ impl CoordContext {
             registry: Mutex::new(Registry::new()),
             next_conn: AtomicU64::new(1),
             active_connections: AtomicU64::new(0),
+            store,
         }
     }
 
@@ -91,6 +113,25 @@ impl CoordContext {
     #[must_use]
     pub fn registry(&self) -> &Mutex<Registry> {
         &self.registry
+    }
+
+    /// A handle to the durable Store's owner thread, or `None` when persistence is
+    /// unavailable (Store open failed, or a test context). Callers enqueue best-effort
+    /// writes; the in-memory Registry is always canonical.
+    #[must_use]
+    pub fn store(&self) -> Option<&StoreHandle> {
+        self.store.as_ref()
+    }
+
+    /// Seed the Registry from durable persistence at startup (§12/§5.5 restart-load),
+    /// locking the registry for the synchronous insert. Returns how many records were
+    /// seeded. A poisoned registry mutex (a handler panicked while holding it) is degenerate
+    /// at startup — treated as zero seeded.
+    pub fn seed_persisted(&self, rows: impl IntoIterator<Item = PersistedInstance>) -> usize {
+        match self.registry.lock() {
+            Ok(mut reg) => reg.seed_persisted(rows),
+            Err(_) => 0,
+        }
     }
 
     /// Allocate a fresh, unique id for an accepted control connection, so its

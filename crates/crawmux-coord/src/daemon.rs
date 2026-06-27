@@ -11,10 +11,15 @@
 //!    `--replace`/`--replace --force` takeover policy on contention.
 //! 3. **Safe-bind** — `safe_bind` binds a temp `coord.sock` and atomically `rename`s it
 //!    over the published name (replacing any stale node).
-//! 4. **Runtime + accept** — only the surviving daemon builds the runtime; it arms the
-//!    SIGTERM/SIGINT + idle-shutdown triggers, flips the lock marker to `ready`, signals
-//!    readiness, and serves until shutdown — then unlinks the socket and releases the
-//!    `flock`.
+//! 4. **Store + restart-load** — the winner opens the durable Store (§12), reads the
+//!    persisted dashboard to seed the Registry (§5.5 restart-load), and hands the `!Sync`
+//!    connection to its dedicated owner thread. (Still pre-`tokio`: `Store::open`
+//!    `ensure_dir`s the 0700 state dir, umask-global.) A Store failure degrades to
+//!    in-memory-only.
+//! 5. **Runtime + accept** — only the surviving daemon builds the runtime; it seeds the
+//!    Registry, arms the SIGTERM/SIGINT + idle-shutdown triggers, flips the lock marker to
+//!    `ready`, signals readiness, and serves until shutdown — then unlinks the socket and
+//!    releases the `flock`.
 
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -29,7 +34,10 @@ use crawmux_core::socket::safe_bind;
 
 use crate::context::CoordContext;
 use crate::election::{self, ReplaceMode};
+use crate::rowmap;
 use crate::serve::serve_accept_loop;
+use crate::store::Store;
+use crate::store_task::spawn_store_owner;
 
 /// What [`detach_and_serve`] returns in the **original launcher**. The daemon process
 /// never returns this — it runs the accept loop and then `exit`s.
@@ -124,7 +132,41 @@ fn run_daemon(
         std::process::exit(1);
     }
 
-    // 4) Build the multi-threaded runtime IN THE DAEMON — post-fork (§4.5 fork-before-runtime).
+    // 4) §12 durable store (the winner only): open it, load the dashboard to seed the
+    //    Registry, then hand it to its dedicated owner thread — the `!Sync` SQLite
+    //    connection is confined to that one thread and never shared as `&Store` (the
+    //    AIDEV-NOTE on `Store`). This is still **pre-`tokio`/single-threaded**: `Store::open`
+    //    `ensure_dir`s the 0700 state dir, whose umask manipulation is process-global, and
+    //    must precede both the owner thread and the runtime's worker threads. A Store
+    //    failure **degrades to in-memory-only** (a logged error) — it never fails the whole
+    //    Coordinator, so the operator can still run sessions.
+    let state_dir = config.state_dir();
+    let (store_handle, store_owner, seed_rows) = match Store::open(&state_dir) {
+        Ok(store) => {
+            let rows = store.load_dashboard().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "coordinator dashboard load failed; starting with an empty registry");
+                Vec::new()
+            });
+            // `spawn_store_owner` consumes the Store; `rows` were already read above, so a
+            // spawn failure still seeds the Registry (it just disables future writes).
+            match spawn_store_owner(store) {
+                Ok((h, join)) => (Some(h), Some(join), rows),
+                Err(e) => {
+                    tracing::error!(error = %e, "coordinator store owner thread failed to spawn; persistence disabled");
+                    (None, None, rows)
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, path = %state_dir.display(), "coordinator store open failed; persistence disabled");
+            (None, None, Vec::new())
+        }
+    };
+    // Keep the owner thread's handle alive for the serve lifetime (dropping it only
+    // detaches; the thread ends when every `StoreHandle` is dropped / the process exits).
+    let _store_owner = store_owner;
+
+    // 5) Build the multi-threaded runtime IN THE DAEMON — post-fork (§4.5 fork-before-runtime).
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -146,7 +188,31 @@ fn run_daemon(
                 return 1;
             }
         };
-        let ctx = Arc::new(CoordContext::new(config));
+        let ctx = Arc::new(match store_handle {
+            Some(h) => CoordContext::with_store(config, h),
+            None => CoordContext::new(config),
+        });
+        // §12/§5.5 restart-load: seed the Registry from the persisted dashboard rows
+        // (active → awaiting-reconnect, lingering → terminal). Corrupt rows are skipped.
+        let mut skipped = 0_usize;
+        let persisted: Vec<_> = seed_rows
+            .into_iter()
+            .filter_map(|row| {
+                let p = rowmap::persisted_from_row(row);
+                if p.is_none() {
+                    skipped += 1;
+                }
+                p
+            })
+            .collect();
+        let seeded = ctx.seed_persisted(persisted);
+        if seeded > 0 || skipped > 0 {
+            tracing::info!(
+                seeded,
+                skipped,
+                "restart-load seeded the Registry from persistence"
+            );
+        }
         // Arm the SIGTERM/SIGINT + idle-shutdown triggers BEFORE signaling readiness, so
         // a launcher that learns the socket path and immediately signals the daemon (e.g.
         // `--replace --force`, §5.4) hits the handler — a clean unlink — not the default

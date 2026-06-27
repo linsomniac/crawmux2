@@ -16,12 +16,16 @@ use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crawmux_core::wire::host_coord::{CoordToHost, HostToCoord};
-use crawmux_core::wire::HostId;
+use crawmux_core::wire::{ExitReason, HostId};
 use crawmux_proto::codec::{decode_body, encode_body, BodyError};
 use crawmux_proto::CodecId;
 
 use crate::context::CoordContext;
-use crate::registry::{ConnId, RegisterFields, RegisterOutcome, ReserveOutcome, StatusFields};
+use crate::registry::{
+    ConnId, LostAction, RegisterFields, RegisterOutcome, ReserveOutcome, StatusFields,
+};
+use crate::rowmap;
+use crate::store_task::StoreCmd;
 
 /// A `coord.sock` connection framed with the §9 length-delimited codec, after the
 /// `Hello`/`HelloAck` handshake has selected the channel.
@@ -70,6 +74,14 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
     if let Ok(mut reg) = ctx.registry().lock() {
         reg.release_connection(conn);
     }
+    // §5.5 host-gone (operator decision): a **bare EOF** with no clean `Deregister` means
+    // the host crashed / was kill-9'd → reconcile its still-registered instances to EXITED
+    // (lingering). The other abnormal ends (Frame/Decode/Encode/Write/Protocol) leave the
+    // host's liveness uncertain — the periodic Reconciler is their safety net — so they do
+    // NOT eagerly mark instances EXITED here.
+    if matches!(end, HostSessionEnd::Eof) {
+        apply_host_gone(conn, ctx);
+    }
     match end {
         HostSessionEnd::Eof => tracing::debug!(conn, "HOST_COORD connection closed (EOF)"),
         HostSessionEnd::Deregistered => tracing::debug!(conn, "HOST_COORD deregistered"),
@@ -83,6 +95,58 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
         HostSessionEnd::Write(e) => tracing::debug!(conn, error = %e, "HOST_COORD write failed"),
         HostSessionEnd::Protocol(reason) => {
             tracing::warn!(conn, reason, "HOST_COORD protocol violation; closing")
+        }
+    }
+}
+
+/// Apply the §5.5 **host-gone** policy for a control connection that ended with a bare EOF
+/// (the host crashed / was kill-9'd, no clean `Deregister`): reconcile the connection's
+/// still-registered instances to EXITED (lingering) in the Registry, then mirror each
+/// transition into the durable Store (best-effort — the in-memory Registry is canonical).
+///
+/// AIDEV-NOTE: This fires only on a genuine per-connection EOF while the accept loop is
+/// live. On Coordinator shutdown the process `exit`s and **abandons** the connection tasks
+/// at their `.await` points, so this never runs for every host at once and cannot mass-mark
+/// live instances EXITED. When the graceful per-connection drain (the JoinSet AIDEV-TODO in
+/// [`crate::serve`]) lands, it MUST keep distinguishing a Coordinator-initiated close from a
+/// host crash so that invariant survives.
+fn apply_host_gone(conn: ConnId, ctx: &CoordContext) {
+    let now = ctx.now_ms();
+    // Take the transition list under the registry lock, then release it before any Store
+    // I/O (the lock is never held across the channel send).
+    let lost = match ctx.registry().lock() {
+        Ok(mut reg) => reg.reconcile_connection_lost(conn, now, ExitReason::Other),
+        Err(_) => return, // poisoned mutex → degrade (the next op re-locks)
+    };
+    if lost.is_empty() {
+        return;
+    }
+    tracing::info!(
+        conn,
+        count = lost.len(),
+        "host-gone (EOF): reconciling the connection's instances to EXITED (lingering)"
+    );
+    // Mirror each transition into the durable Store, if persistence is available. A missing
+    // handle (Store open failed / test context) leaves the in-memory transition intact.
+    let Some(store) = ctx.store() else {
+        return;
+    };
+    for li in &lost {
+        match li.action {
+            LostAction::ReconciledExited => {
+                store.send(StoreCmd::Upsert(Box::new(rowmap::lingering_row(
+                    &li.record,
+                ))));
+            }
+            LostAction::Finalized => {
+                store.send(StoreCmd::Finalize {
+                    host_id: li.record.host_id.to_string(),
+                    instance_id: li.record.instance_id.as_str().to_string(),
+                    // Clamp the Coordinator ms-clock into the Store's i64 column (a value
+                    // past i64::MAX would need a clock ~292M years past the epoch).
+                    finalized_at: i64::try_from(now).unwrap_or(i64::MAX),
+                });
+            }
         }
     }
 }
@@ -431,6 +495,80 @@ mod tests {
         handler.await.unwrap();
         assert!(!ctx.registry().lock().unwrap().is_registered(&key));
         assert_eq!(ctx.registry().lock().unwrap().live_instance_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_bare_eof_reconciles_a_running_instance_to_exited_lingering() {
+        // §5.5 host-gone (operator decision): the host crashed (bare EOF, no Deregister) →
+        // its running instance is reconciled to EXITED (lingering) and kept for the operator.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(&ctx);
+        let handler =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+
+        // The host vanishes: drop the client with NO Deregister → a bare EOF.
+        drop(c);
+        handler.await.unwrap();
+
+        let reg = ctx.registry().lock().unwrap();
+        let rec = reg
+            .get(&key)
+            .expect("a host-gone running instance is kept (lingering)");
+        assert_eq!(rec.status, crawmux_core::status::Status::Exited);
+        assert_eq!(rec.exit_reason, Some(ExitReason::Other));
+        assert_eq!(rec.liveness, crawmux_core::status::Liveness::Stale);
+    }
+
+    #[tokio::test]
+    async fn a_bare_eof_removes_an_already_lingering_instance() {
+        // A host that crashes while its instance is ALREADY EXITED-lingering → the linger
+        // ends (the host kept it alive); the record is removed (finalized in the Store).
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(&ctx);
+        let handler =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+        // The program exits → EXITED-lingering (the host keeps the control connection).
+        send(
+            &mut c,
+            &HostToCoord::StatusUpdate {
+                instance_id: iid(),
+                status: crawmux_core::status::Status::Exited,
+                status_summary: None,
+                stall_hint: None,
+                exit_code: Some(0),
+                exit_reason: Some(ExitReason::NonzeroExit),
+                activity_at: 1_700_000_000_500,
+            },
+        )
+        .await;
+        // Now the host itself crashes (bare EOF after the buffered StatusUpdate).
+        drop(c);
+        handler.await.unwrap();
+
+        assert!(
+            !ctx.registry().lock().unwrap().is_registered(&key),
+            "an already-lingering instance is removed when its host vanishes"
+        );
     }
 
     #[tokio::test]

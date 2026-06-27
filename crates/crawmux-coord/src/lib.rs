@@ -29,9 +29,13 @@ pub mod handlers;
 #[cfg(unix)]
 pub mod registry;
 #[cfg(unix)]
+pub mod rowmap;
+#[cfg(unix)]
 pub mod serve;
 #[cfg(unix)]
 pub mod store;
+#[cfg(unix)]
+pub mod store_task;
 
 #[cfg(unix)]
 pub use context::{CoordContext, ACCEPTED_CODECS, COORD_CHANNELS};
@@ -45,3 +49,5 @@ pub use registry::{RegisterOutcome, Registry, ReserveOutcome};
 pub use serve::{handshake, serve_accept_loop, HandshakeOutcome, Routed};
 #[cfg(unix)]
 pub use store::{EffectivePersist, InstanceRow, Lifecycle, StatusEvent, Store, StoreError};
+#[cfg(unix)]
+pub use store_task::{spawn_store_owner, StoreCmd, StoreHandle};
