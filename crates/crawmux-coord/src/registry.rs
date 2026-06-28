@@ -5,10 +5,17 @@
 //! This module is pure and synchronous — every method takes `now` (ms since the Unix
 //! epoch) so reservation expiry is testable without a real clock; the async HostHandler
 //! ([`crate::handlers`]) holds it behind a `Mutex` and stamps `now` from the
-//! Coordinator's own wall clock (§79 clock domain). The SQLite Store (M4 line 72) loads
-//! persisted records/metadata into this map at startup; durable persistence + the full
-//! liveness/attention/clock fields are the following M4 items, so this record carries
-//! only what `Register`/`StatusUpdate` and operator edits produce so far.
+//! Coordinator's own wall clock. The SQLite Store (M4 line 72) loads persisted
+//! records/metadata into this map at startup.
+//!
+//! **Clock domain (§79/D39b, M4 line 79):** every Coordinator-stamped timestamp on a record
+//! — `first_seen`, `last_seen`, `last_status_change_at` — comes from the Coordinator's own
+//! wall clock (`now`) at message receipt, the single authoritative clock for the whole
+//! dashboard. The host-authored timestamps that ride the wire (`Register.started_at`,
+//! `StatusUpdate.activity_at`, `Heartbeat.ts`) are **diagnostics-only**: `started_at` is kept
+//! on the record for inspection but never displayed/ordered, and `activity_at`/`ts` are
+//! dropped at the handler. A skewed host clock therefore cannot affect the displayed/ordered
+//! dashboard (§18).
 
 use std::collections::BTreeMap;
 
@@ -123,11 +130,24 @@ pub struct InstanceRecord {
     /// host re-`Register`s (or it is reconciled to EXITED).
     awaiting_reconnect: bool,
 
-    // --- Coordinator-stamped clock (§79; display/ordering rules formalized at line 79) ---
-    /// When the Coordinator first registered this instance (its own wall clock).
+    // --- Coordinator-stamped clock (§79/D39b) ---
+    // These are the **authoritative** displayed/ordered timestamps: the Coordinator's own
+    // wall clock at message receipt (one clock for the whole dashboard). The host-authored
+    // [`Self::started_at`] above / `StatusUpdate.activity_at` / `Heartbeat.ts` are
+    // **diagnostics-only** and never land here, so a skewed host clock cannot corrupt the
+    // dashboard's time view (§18 skew assertion).
+    /// When the Coordinator first registered this instance (its own wall clock). Maps to the
+    /// wire `InstanceInfo.started_at` ([`crate::viewmap`]) and the persisted `first_seen`.
     pub first_seen: u64,
-    /// When the Coordinator last received any message for it (its own wall clock).
+    /// When the Coordinator last received any message for it (its own wall clock). Maps to the
+    /// wire `InstanceInfo.last_activity_at` and the persisted `last_seen`.
     pub last_seen: u64,
+    /// When this record's [`Self::status`] last *changed value* — stamped from the
+    /// Coordinator's wall clock on a status **transition** only (a repeated same-status
+    /// `StatusUpdate` or a `Heartbeat` refreshes [`Self::last_seen`] but not this). **In-memory
+    /// only (§12/§79):** never persisted and never projected to the wire (`InstanceInfo` carries
+    /// no such field) — a Coordinator-local "how long in the current status" diagnostic.
+    pub last_status_change_at: u64,
 }
 
 impl InstanceRecord {
@@ -485,6 +505,11 @@ impl Registry {
             awaiting_reconnect: false,
             first_seen,
             last_seen: now,
+            // §79: a **fresh** register's status is `Starting` — a genuine first transition,
+            // stamped `now`. A **re-establish** preserves the prior status (above), so it
+            // preserves that status's change time: a host reconnecting does not "change" the
+            // status, so the in-memory change clock must not jump forward.
+            last_status_change_at: existing.as_ref().map_or(now, |r| r.last_status_change_at),
         };
         self.instances.insert(key.clone(), record);
 
@@ -510,6 +535,12 @@ impl Registry {
         if let Some(rec) = self.instances.get_mut(key) {
             if rec.conn != conn {
                 return; // not this connection's record
+            }
+            // §79: stamp the in-memory status-change clock from the Coordinator's wall clock
+            // on a real **transition** only — a repeated same-status update is activity
+            // (refreshes `last_seen` below) but not a status change.
+            if rec.status != fields.status {
+                rec.last_status_change_at = now;
             }
             rec.status = fields.status;
             rec.status_summary = fields.status_summary;
@@ -698,6 +729,9 @@ impl Registry {
                 awaiting_reconnect: true,
                 first_seen: p.first_seen,
                 last_seen: p.last_seen,
+                // In-memory only (§12/§79): the true status-change time is never persisted, so
+                // restore a best-effort proxy — the status was last known current at `last_seen`.
+                last_status_change_at: p.last_seen,
             };
             self.instances.insert(key, record);
             seeded += 1;
@@ -739,6 +773,7 @@ impl Registry {
         rec.exit_reason = Some(exit_reason);
         rec.conn = UNOWNED_CONN; // host gone → no live connection owns it
         rec.last_seen = now;
+        rec.last_status_change_at = now; // §79: a real transition (→ EXITED)
         true
     }
 
@@ -824,6 +859,18 @@ mod tests {
     }
 
     const TTL: u64 = 30_000;
+
+    /// A minimal running-status `StatusFields` (no summary/hint/exit) for the cases that
+    /// only vary the `status` value.
+    fn sf(status: Status) -> StatusFields {
+        StatusFields {
+            status,
+            status_summary: None,
+            stall_hint: None,
+            exit_code: None,
+            exit_reason: None,
+        }
+    }
 
     #[test]
     fn is_quiescent_only_when_no_instances_and_no_active_reservation() {
@@ -1066,6 +1113,59 @@ mod tests {
         assert_eq!(r.live_instance_count(), 0);
     }
 
+    #[test]
+    fn last_status_change_at_tracks_only_real_status_transitions() {
+        // §79: the in-memory status-change clock advances on a real **transition** only —
+        // never on a same-status refresh, a heartbeat, or a host reconnect — and always from
+        // the Coordinator clock (`now`), never any host-authored timestamp.
+        let mut r = Registry::new();
+        let k = key(1);
+        // A fresh register starts at `Starting`: a genuine first transition stamped at `now`.
+        r.register(&k, 1, fields("x"), 1_000);
+        assert_eq!(r.get(&k).unwrap().status, Status::Starting);
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 1_000);
+
+        // Starting → Working is a transition → re-stamped.
+        r.apply_status(&k, 1, sf(Status::Working), 2_000);
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 2_000);
+
+        // A repeated Working update is **activity**, not a transition: `last_seen` advances,
+        // the change clock holds.
+        r.apply_status(&k, 1, sf(Status::Working), 3_000);
+        assert_eq!(r.get(&k).unwrap().last_seen, 3_000);
+        assert_eq!(
+            r.get(&k).unwrap().last_status_change_at,
+            2_000,
+            "a same-status update is not a status change"
+        );
+
+        // A heartbeat is liveness only — never a status change.
+        r.touch(&k, 1, 4_000);
+        assert_eq!(r.get(&k).unwrap().last_seen, 4_000);
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 2_000);
+
+        // Working → Idle transitions.
+        r.apply_status(&k, 1, sf(Status::Idle), 5_000);
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 5_000);
+
+        // A host reconnect (re-register, same conn) preserves the status → preserves the
+        // change clock: the status did not change because the host reconnected.
+        r.register(&k, 1, fields("x"), 6_000);
+        assert_eq!(r.get(&k).unwrap().status, Status::Idle);
+        assert_eq!(
+            r.get(&k).unwrap().last_status_change_at,
+            5_000,
+            "a re-establish must not jump the status-change clock forward"
+        );
+
+        // A Coordinator reconcile to EXITED is a real transition.
+        assert!(r.reconcile_to_exited(&k, 7_000, ExitReason::Other));
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 7_000);
+        // An idempotent second reconcile (already EXITED) is a no-op → the clock holds.
+        assert!(!r.reconcile_to_exited(&k, 8_000, ExitReason::Signal));
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 7_000);
+    }
+
     fn persisted(n: u8, status: Status) -> PersistedInstance {
         let (host, iid) = key(n);
         PersistedInstance {
@@ -1125,6 +1225,9 @@ mod tests {
         assert_eq!(r.seed_persisted([persisted(1, Status::Working)]), 1);
         let k = key(1);
         assert!(r.get(&k).unwrap().awaiting_reconnect());
+        // §79: the in-memory status-change clock is never persisted, so a seeded record
+        // restores the best-effort proxy (`last_seen`, here 1_000).
+        assert_eq!(r.get(&k).unwrap().last_status_change_at, 1_000);
         // coord started at 100_000, grace 10_000 → reconnect deadline 110_000.
         // Within the grace → Live, even though last_seen (1000) is ancient.
         r.recompute_liveness(105_000, 5_000, 3, 10_000, 100_000);

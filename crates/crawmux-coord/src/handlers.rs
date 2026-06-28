@@ -1178,6 +1178,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_skewed_host_timestamp_on_the_wire_never_reaches_the_dashboard() {
+        // §79/D39b + §18 end-to-end: the host sends a wildly skewed `started_at` (far-future
+        // `u64::MAX`) on `Register` and a skewed `activity_at` (`1`) on `StatusUpdate`. The
+        // projected dashboard row must carry the **Coordinator's** wall clock for both
+        // `started_at` and `last_activity_at`, never the host-authored values — so a skewed
+        // host clock cannot corrupt the displayed/ordered dashboard.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let ctx2 = Arc::clone(&ctx);
+        let handler =
+            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+        let mut c = frame(client);
+
+        let t0 = ctx.now_ms();
+
+        // Register with a far-future host `started_at`.
+        send(
+            &mut c,
+            &HostToCoord::Register {
+                host_id: host,
+                host_label: "laptop".into(),
+                instance_id: iid(),
+                name: "build".into(),
+                description: "d".into(),
+                host_pid: 4242,
+                program: "claude".into(),
+                argv_repr: ArgvRepr::Redacted {
+                    program_basename: "claude".into(),
+                    argc: 1,
+                },
+                cwd: "/home/u/proj".into(),
+                started_at: u64::MAX, // skewed far-future host clock
+                attach_endpoint: AttachEndpoint::LocalSocket("/run/x.sock".into()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+
+        // A StatusUpdate (no reply) with a skewed host `activity_at`.
+        send(
+            &mut c,
+            &HostToCoord::StatusUpdate {
+                instance_id: iid(),
+                status: crawmux_core::status::Status::Working,
+                status_summary: None,
+                stall_hint: None,
+                exit_code: None,
+                exit_reason: None,
+                activity_at: 1, // skewed past host clock
+            },
+        )
+        .await;
+
+        // Sync barrier: a `ReserveId` for a DIFFERENT id replies, and frames are processed in
+        // order, so by the time its `IdResult` lands the prior StatusUpdate has been applied.
+        // (A 2nd id never touches the registered instance's record.)
+        send(
+            &mut c,
+            &HostToCoord::ReserveId {
+                host_id: host,
+                instance_id: InstanceId::parse("23456789").unwrap(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::IdResult { ok: true, .. }
+        ));
+
+        let t1 = ctx.now_ms();
+
+        // Project the dashboard row and assert the Coordinator clock, never the host values.
+        let info = {
+            let reg = ctx.registry().lock().unwrap();
+            crate::viewmap::instance_info(reg.get(&key).expect("registered"))
+        };
+        assert!(
+            (t0..=t1).contains(&info.started_at),
+            "started_at must be the Coordinator clock ({t0}..={t1}), got {}",
+            info.started_at
+        );
+        assert!(
+            (t0..=t1).contains(&info.last_activity_at),
+            "last_activity_at must be the Coordinator clock ({t0}..={t1}), got {}",
+            info.last_activity_at
+        );
+        assert_ne!(
+            info.started_at,
+            u64::MAX,
+            "the host's far-future started_at must not surface on the dashboard"
+        );
+        assert_ne!(
+            info.last_activity_at, 1,
+            "the host's skewed activity_at must not surface on the dashboard"
+        );
+
+        drop(c);
+        handler.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_bare_eof_reconciles_a_running_instance_to_exited_lingering() {
         // §5.5 host-gone (operator decision): the host crashed (bare EOF, no Deregister) →
         // its running instance is reconciled to EXITED (lingering) and kept for the operator.

@@ -4,11 +4,13 @@
 //! This is the viewer-facing twin of [`crate::rowmap`] (record → durable Store row): it
 //! keeps [`crate::handlers::run_viewer`] free of the field-by-field wire construction.
 //!
-//! **Clock domain (§79/D39b):** the dashboard's `started_at`/`last_activity_at` are the
-//! **Coordinator-stamped** `first_seen`/`last_seen` (its own wall clock at receipt) — never
-//! the host-authored `InstanceRecord::started_at`, which is diagnostics-only and never
-//! displayed/ordered. The §79 mapping is formalized + asserted at line 79; line 77 already
-//! follows it here so the dashboard is correct from the start.
+//! **Clock domain (§79/D39b, formalized at M4 line 79):** the dashboard's
+//! `started_at`/`last_activity_at` are the **Coordinator-stamped** `first_seen`/`last_seen`
+//! (its own wall clock at receipt) — never the host-authored `InstanceRecord::started_at`,
+//! which is diagnostics-only and never displayed/ordered. Because the projected
+//! `started_at`/`last_activity_at` (which the viewer also orders on, §9.2) are the
+//! Coordinator clock, a skewed host clock cannot reorder or misdate the dashboard (§18). The
+//! record's `last_status_change_at` is in-memory only and has no wire field here.
 //!
 //! **`attention_reason`** is the **AttentionModel**'s derivation from
 //! `(status, liveness, stall-hint)` over the closed §8.4 set ([`crate::attention::derive`],
@@ -141,6 +143,68 @@ mod tests {
         assert_eq!(info.exit_code, Some(3));
         // The AttentionModel derives `exited` for a terminal record (§8.4).
         assert_eq!(info.attention_reason, Some(AttentionReason::Exited));
+    }
+
+    #[test]
+    fn a_skewed_host_started_at_never_reaches_or_reorders_the_dashboard() {
+        // §79/D39b + §18: host-authored `started_at` is diagnostics-only. Two instances are
+        // registered in Coordinator-clock order A-then-B (first_seen 1_000 then 2_000), but
+        // the hosts claim the OPPOSITE order via wildly skewed `started_at` (A far-future
+        // `u64::MAX`, B at the epoch `0`). The dashboard must (a) show the Coordinator clock,
+        // never the host value, and (b) order by `started_at` = `first_seen` (Coordinator
+        // clock), so a skewed host clock cannot reorder the rows.
+        let mut r = Registry::new();
+        let id = InstanceId::parse("ABCDEFGH").unwrap();
+        let key_a = (HostId::from_uuid(Uuid::from_u128(1)), id.clone());
+        let key_b = (HostId::from_uuid(Uuid::from_u128(2)), id);
+
+        let mut fa = fields();
+        fa.name = "alpha".into();
+        fa.started_at = u64::MAX; // host claims a far-future start
+        r.register(&key_a, 1, fa, 1_000); // Coordinator first_seen = 1_000
+
+        let mut fb = fields();
+        fb.name = "beta".into();
+        fb.started_at = 0; // host claims an epoch start
+        r.register(&key_b, 2, fb, 2_000); // Coordinator first_seen = 2_000
+
+        // (A skewed host `activity_at` never even reaches the registry — the handler drops
+        // it — so `last_activity_at` is purely the Coordinator clock.)
+        let working = StatusFields {
+            status: Status::Working,
+            status_summary: Some(StatusSummary::Working),
+            stall_hint: None,
+            exit_code: None,
+            exit_reason: None,
+        };
+        r.apply_status(&key_a, 1, working.clone(), 1_500);
+        r.apply_status(&key_b, 2, working, 2_500);
+
+        let a = instance_info(r.get(&key_a).unwrap());
+        let b = instance_info(r.get(&key_b).unwrap());
+
+        // (a) The displayed timestamps are the Coordinator clock, never the host values.
+        assert_eq!(a.started_at, 1_000);
+        assert_eq!(b.started_at, 2_000);
+        assert_eq!(a.last_activity_at, 1_500);
+        assert_eq!(b.last_activity_at, 2_500);
+        assert_ne!(
+            a.started_at,
+            u64::MAX,
+            "host far-future start must not surface"
+        );
+        assert_ne!(b.started_at, 0, "host epoch start must not surface");
+
+        // (b) Ordering by `started_at` follows the Coordinator clock (alpha before beta),
+        // NOT the host-claimed order (which would sort beta's epoch-0 before alpha's
+        // `u64::MAX`). The rows start in the host-claimed order to make the sort meaningful.
+        let mut rows = [b, a];
+        rows.sort_by_key(|i| i.started_at);
+        assert_eq!(
+            rows.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["alpha", "beta"],
+            "the dashboard orders by the Coordinator clock, not the skewed host started_at"
+        );
     }
 
     #[test]
