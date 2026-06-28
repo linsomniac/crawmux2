@@ -1,11 +1,12 @@
 //! Mapping between the in-memory [`InstanceRecord`] / [`PersistedInstance`] (typed) and the
 //! durable [`InstanceRow`] (Strings) — the glue that keeps [`crate::store`] domain-free.
 //!
-//! Line 76 only ever persists an instance once it has been **reconciled to EXITED
-//! (lingering)** (the §5.5 host-gone / Reconciler paths) — full register/status persistence
-//! is lines 77/80 — so the only record→row direction needed here is [`lingering_row`]. The
-//! reverse, [`persisted_from_row`], rebuilds the typed seed for the startup restart-load
-//! ([`Registry::seed_persisted`](crate::registry::Registry::seed_persisted)).
+//! Line 76 first needed only the EXITED-lingering direction (the §5.5 host-gone / Reconciler
+//! paths). Line 81 adds the general live-persistence direction ([`live_row`]: a record persists
+//! `active` while running, `lingering` once EXITED) so a normal `Register`/`StatusUpdate`/
+//! operator-edit is durable, and threads the D17 provenance + operator note through both
+//! directions. The reverse, [`persisted_from_row`], rebuilds the typed seed for the startup
+//! restart-load ([`Registry::seed_persisted`](crate::registry::Registry::seed_persisted)).
 
 use crawmux_core::ids::InstanceId;
 use crawmux_core::status::Status;
@@ -37,12 +38,13 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-/// Build the durable **lingering EXITED** row for a record the Coordinator just reconciled
-/// to EXITED (§5.5 host-gone / the Reconciler). `argv_repr` is serialized as JSON (the
-/// Store treats the column opaquely); it already honors `persist-argv` (the record carries
-/// the redacted-or-full [`ArgvRepr`] the host chose).
-#[must_use]
-pub fn lingering_row(rec: &InstanceRecord) -> InstanceRow {
+/// Build the durable row for `rec` at the given `lifecycle` (the shared core of
+/// [`lingering_row`]/[`live_row`]). `argv_repr` is serialized as JSON (the Store treats the
+/// column opaquely); it already honors `persist-argv` (the record carries the redacted-or-full
+/// [`ArgvRepr`] the host chose). The D17 provenance flags come from the record's editable
+/// metadata. `finalized_at` is always `None` — finalizing is the Store's `finalize_exited`
+/// path only (the §12 invariant), never an upsert.
+fn instance_row(rec: &InstanceRecord, lifecycle: Lifecycle) -> InstanceRow {
     InstanceRow {
         host_id: rec.host_id.to_string(),
         instance_id: rec.instance_id.as_str().to_string(),
@@ -66,9 +68,34 @@ pub fn lingering_row(rec: &InstanceRecord) -> InstanceRow {
         last_seen: to_i64(rec.last_seen),
         last_status: rec.status.as_str().to_string(),
         exit_code: rec.exit_code.map(i64::from),
-        lifecycle: Lifecycle::Lingering,
+        lifecycle,
         finalized_at: None,
+        name_operator_set: rec.name_operator_set(),
+        description_operator_set: rec.description_operator_set(),
     }
+}
+
+/// Build the durable **lingering EXITED** row for a record the Coordinator just reconciled
+/// to EXITED (§5.5 host-gone / the Reconciler) — the lifecycle is forced `lingering`
+/// regardless of the (already-EXITED) status.
+#[must_use]
+pub fn lingering_row(rec: &InstanceRecord) -> InstanceRow {
+    instance_row(rec, Lifecycle::Lingering)
+}
+
+/// Build the durable row reflecting the record's **current** lifecycle — `active` while
+/// running, `lingering` once its status is EXITED (M4 line 81). This is the general
+/// live-persistence path (a host `Register`/`StatusUpdate`, an operator metadata edit): a
+/// restart reloads an `active` row as awaiting-reconnect and an EXITED row as EXITED-lingering
+/// (§5.5/§12), exactly mirroring what the host-gone reconcile path persists.
+#[must_use]
+pub fn live_row(rec: &InstanceRecord) -> InstanceRow {
+    let lifecycle = if rec.status == Status::Exited {
+        Lifecycle::Lingering
+    } else {
+        Lifecycle::Active
+    };
+    instance_row(rec, lifecycle)
 }
 
 /// Rebuild the typed [`PersistedInstance`] seed from a durable [`InstanceRow`] for the
@@ -98,7 +125,14 @@ pub fn persisted_from_row(row: InstanceRow) -> Option<PersistedInstance> {
         instance_id,
         name: row.name.unwrap_or_default(),
         description: row.description.unwrap_or_default(),
+        // D17 provenance: a persisted operator-set name/description re-marks the seeded
+        // record operator-owned, so a host re-`Register` after a restart cannot clobber it.
+        name_operator_set: row.name_operator_set,
+        description_operator_set: row.description_operator_set,
         manual_label: row.manual_label,
+        // The note lives in the separate `notes` table (not on this row); the daemon attaches
+        // it after loading, matched by key (§12). Seeded `None` here.
+        note: None,
         program: row.program,
         argv_repr,
         cwd: row.cwd,
@@ -177,6 +211,84 @@ mod tests {
         assert_eq!(seeded.status, Status::Exited);
         assert_eq!(seeded.liveness, Liveness::Live); // recomputed by the first tick
         assert!(seeded.awaiting_reconnect());
+    }
+
+    #[test]
+    fn live_row_picks_active_or_lingering_by_status() {
+        let mut r = Registry::new();
+        let host = HostId::from_uuid(Uuid::from_u128(11));
+        let id = InstanceId::parse("ABCDEFGH").unwrap();
+        let key = (host, id);
+        r.register(
+            &key,
+            1,
+            crate::registry::RegisterFields {
+                host_label: "laptop".into(),
+                name: "n".into(),
+                description: "d".into(),
+                host_pid: 1,
+                program: "claude".into(),
+                argv_repr: ArgvRepr::Redacted {
+                    program_basename: "claude".into(),
+                    argc: 1,
+                },
+                cwd: "/p".into(),
+                started_at: 1,
+                attach_endpoint: crawmux_core::wire::AttachEndpoint::LocalSocket("/s".into()),
+            },
+            1_000,
+        );
+        // A running record persists `active`.
+        assert_eq!(live_row(r.get(&key).unwrap()).lifecycle, Lifecycle::Active);
+        // Once EXITED it persists `lingering` (a restart reloads it EXITED-lingering, §5.5).
+        r.reconcile_to_exited(&key, 2_000, ExitReason::Other);
+        assert_eq!(
+            live_row(r.get(&key).unwrap()).lifecycle,
+            Lifecycle::Lingering
+        );
+    }
+
+    #[test]
+    fn operator_provenance_round_trips_through_the_row() {
+        // D17: an operator-set name/description carries its provenance into the row and back
+        // out through `persisted_from_row`, so a restart can re-mark the record operator-owned.
+        let mut r = Registry::new();
+        let host = HostId::from_uuid(Uuid::from_u128(13));
+        let id = InstanceId::parse("ABCDEFGH").unwrap();
+        let key = (host, id);
+        r.register(
+            &key,
+            1,
+            crate::registry::RegisterFields {
+                host_label: "laptop".into(),
+                name: "host-name".into(),
+                description: "host-desc".into(),
+                host_pid: 1,
+                program: "claude".into(),
+                argv_repr: ArgvRepr::Redacted {
+                    program_basename: "claude".into(),
+                    argc: 1,
+                },
+                cwd: "/p".into(),
+                started_at: 1,
+                attach_endpoint: crawmux_core::wire::AttachEndpoint::LocalSocket("/s".into()),
+            },
+            1_000,
+        );
+        r.set_operator_name(&key, "operator-name".into());
+
+        let row = live_row(r.get(&key).unwrap());
+        assert!(
+            row.name_operator_set,
+            "operator-set name → provenance on row"
+        );
+        assert!(!row.description_operator_set, "description stays host-set");
+        assert_eq!(row.name.as_deref(), Some("operator-name"));
+
+        let back = persisted_from_row(row).expect("well-formed row");
+        assert!(back.name_operator_set);
+        assert!(!back.description_operator_set);
+        assert_eq!(back.name, "operator-name");
     }
 
     #[test]

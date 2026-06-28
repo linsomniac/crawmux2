@@ -30,8 +30,8 @@ use crawmux_proto::CodecId;
 
 use crate::context::CoordContext;
 use crate::registry::{
-    ConnId, DismissOutcome, LostAction, RegisterFields, RegisterOutcome, ReserveOutcome,
-    StatusFields, UNOWNED_CONN,
+    ConnId, DismissOutcome, InstanceKey, LostAction, RegisterFields, RegisterOutcome, Registry,
+    ReserveOutcome, StatusFields, StatusOutcome, UNOWNED_CONN,
 };
 use crate::store_task::StoreCmd;
 use crate::{rowmap, viewmap};
@@ -184,42 +184,52 @@ fn is_peer_gone(kind: std::io::ErrorKind) -> bool {
 /// host crash so that invariant survives.
 fn apply_host_gone(conn: ConnId, ctx: &CoordContext) {
     let now = ctx.now_ms();
-    // Take the transition list under the registry lock, then release it before any Store
-    // I/O (the lock is never held across the channel send).
-    let lost = match ctx.registry().lock() {
-        Ok(mut reg) => reg.reconcile_connection_lost(conn, now, ExitReason::Other),
-        Err(_) => return, // poisoned mutex → degrade (the next op re-locks)
-    };
-    if lost.is_empty() {
-        return;
-    }
-    tracing::info!(
-        conn,
-        count = lost.len(),
-        "host-gone: reconciling the connection's instances to EXITED (lingering)"
-    );
-    // Mirror each transition into the durable Store, if persistence is available. A missing
-    // handle (Store open failed / test context) leaves the in-memory transition intact.
-    let Some(store) = ctx.store() else {
-        return;
-    };
-    for li in &lost {
-        match li.action {
-            LostAction::ReconciledExited => {
-                store.send(StoreCmd::Upsert(Box::new(rowmap::lingering_row(
-                    &li.record,
-                ))));
-            }
-            LostAction::Finalized => {
-                store.send(StoreCmd::Finalize {
-                    host_id: li.record.host_id.to_string(),
-                    instance_id: li.record.instance_id.as_str().to_string(),
-                    // Clamp the Coordinator ms-clock into the Store's i64 column (a value
-                    // past i64::MAX would need a clock ~292M years past the epoch).
-                    finalized_at: i64::try_from(now).unwrap_or(i64::MAX),
-                });
+    let count = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return; // poisoned mutex → degrade (the next op re-locks)
+        };
+        let lost = reg.reconcile_connection_lost(conn, now, ExitReason::Other);
+        // Mirror each transition into the durable Store WHILE holding the registry lock so the
+        // durable write order matches the canonical mutation order (the store channel is
+        // unbounded → `send` is a non-blocking hand-off, never I/O; see `handle_host_msg`). A
+        // missing handle (Store open failed / test context) leaves the in-memory transition intact.
+        if let Some(store) = ctx.store() {
+            for li in &lost {
+                match li.action {
+                    LostAction::ReconciledExited => {
+                        store.send(StoreCmd::Upsert(Box::new(rowmap::lingering_row(
+                            &li.record,
+                        ))));
+                        // The reconcile is a real transition to EXITED → record it in the durable
+                        // status history, mirroring the host-reported StatusUpdate(EXITED) path.
+                        store.send(StoreCmd::AppendStatus {
+                            host_id: li.record.host_id.to_string(),
+                            instance_id: li.record.instance_id.as_str().to_string(),
+                            ts: i64::try_from(now).unwrap_or(i64::MAX),
+                            status: Status::Exited.as_str().to_string(),
+                        });
+                    }
+                    LostAction::Finalized => {
+                        store.send(StoreCmd::Finalize {
+                            host_id: li.record.host_id.to_string(),
+                            instance_id: li.record.instance_id.as_str().to_string(),
+                            // Clamp the Coordinator ms-clock into the Store's i64 column (a value
+                            // past i64::MAX would need a clock ~292M years past the epoch).
+                            finalized_at: i64::try_from(now).unwrap_or(i64::MAX),
+                        });
+                    }
+                }
             }
         }
+        lost.len()
+    };
+    // Log outside the lock (a subscriber write must not stall the registry critical section).
+    if count > 0 {
+        tracing::info!(
+            conn,
+            count,
+            "host-gone: reconciling the connection's instances to EXITED (lingering)"
+        );
     }
 }
 
@@ -350,6 +360,13 @@ fn handle_host_msg(
 
     let now = ctx.now_ms();
     let ttl_ms = u64::try_from(ctx.config().reserve_id_ttl().as_millis()).unwrap_or(u64::MAX);
+    // Durable writes are accumulated under the registry lock and flushed **while still holding
+    // it** (the store channel is unbounded → `send` is a non-blocking hand-off, so the durable
+    // enqueue order tracks the mutation order — see the flush after the match, and the
+    // AIDEV-NOTE on `spawn_store_owner`). Only built when persistence is available, so the
+    // in-memory-only path stays allocation-free.
+    let persisting = ctx.store().is_some();
+    let mut persist: Vec<StoreCmd> = Vec::new();
     let mut reg = match ctx.registry().lock() {
         Ok(reg) => reg,
         // A poisoned registry (a prior handler panicked while holding it) is degenerate;
@@ -396,6 +413,13 @@ fn handle_host_msg(
             };
             match reg.register(&key, conn, fields, now) {
                 RegisterOutcome::Accepted { apply_metadata } => {
+                    // Persist the (re-)registered instance as a live row so a Coordinator
+                    // restart reloads it (awaiting reconnect) with its D17 provenance (§12).
+                    if persisting {
+                        if let Some(rec) = reg.get(&key) {
+                            persist.push(StoreCmd::Upsert(Box::new(rowmap::live_row(rec))));
+                        }
+                    }
                     let mut replies = vec![CoordToHost::Ack {
                         ok: true,
                         message: None,
@@ -435,7 +459,7 @@ fn handle_host_msg(
         } => {
             if let Some(host_id) = *bound_host {
                 let key = (host_id, instance_id.clone());
-                reg.apply_status(
+                let outcome = reg.apply_status(
                     &key,
                     conn,
                     StatusFields {
@@ -449,6 +473,24 @@ fn handle_host_msg(
                     },
                     now,
                 );
+                // Persist only an update that actually applied (owned by this connection,
+                // §5.2/§13): refresh the durable row, and append a status-history event on a
+                // real transition (a same-status refresh does not bloat the history, §12).
+                if persisting {
+                    if let StatusOutcome::Applied { transitioned } = outcome {
+                        if let Some(rec) = reg.get(&key) {
+                            persist.push(StoreCmd::Upsert(Box::new(rowmap::live_row(rec))));
+                        }
+                        if transitioned {
+                            persist.push(StoreCmd::AppendStatus {
+                                host_id: host_id.to_string(),
+                                instance_id: instance_id.as_str().to_string(),
+                                ts: i64::try_from(now).unwrap_or(i64::MAX),
+                                status: status.as_str().to_string(),
+                            });
+                        }
+                    }
+                }
             }
             Vec::new()
         }
@@ -464,11 +506,35 @@ fn handle_host_msg(
             reason: _,
         } => {
             if let Some(host_id) = *bound_host {
-                reg.deregister(&(host_id, instance_id.clone()), conn);
+                let key = (host_id, instance_id.clone());
+                // A clean `Deregister` REMOVES the canonical in-memory record (not lingering).
+                // Since this slice now persists a live `active` row on Register/StatusUpdate,
+                // the durable row must be converged too — else `load_dashboard` would resurrect
+                // the finished session as an awaiting-reconnect ghost on the next restart (§12
+                // anti-resurrection). Finalize it (mirrors `apply_dismiss`): off the dashboard
+                // load-set, while keeping the id-no-reuse tombstone.
+                if reg.deregister(&key, conn).is_some() && persisting {
+                    persist.push(StoreCmd::Finalize {
+                        host_id: host_id.to_string(),
+                        instance_id: instance_id.as_str().to_string(),
+                        finalized_at: i64::try_from(now).unwrap_or(i64::MAX),
+                    });
+                }
             }
             Vec::new()
         }
     };
+    // Enqueue the durable writes built above while STILL holding the registry lock, so the
+    // channel-enqueue order matches the registry-mutation order. The store channel is
+    // unbounded, so `send` is a non-blocking hand-off (never I/O) — holding the lock across it
+    // is safe and is what prevents a stale row snapshot from a concurrently-mutating handler
+    // landing after a newer mutation (§12: the durable order must track the canonical order).
+    if let Some(store) = ctx.store() {
+        for cmd in persist {
+            store.send(cmd);
+        }
+    }
+    drop(reg);
     MsgOutcome::Reply(replies)
 }
 
@@ -825,10 +891,10 @@ fn ack_fail(req_id: ReqId, message: &str) -> CoordToViewer {
     }
 }
 
-/// `SetName` (D17): set the operator name + provenance, then push `ApplyMetadata` so a live
-/// host adopts the rename immediately (a host re-`Register` would adopt it anyway via the
-/// registry's [`RegisterOutcome`] push, but a running host needs it now). Metadata-edit
-/// **persistence** is M4 line 80/81 (see the line-77 scope note).
+/// `SetName` (D17): set the operator name + provenance, **persist** it (so the rename — and
+/// its operator provenance — survives a Coordinator restart, §12/§18), then push
+/// `ApplyMetadata` so a live host adopts the rename immediately (a host re-`Register` would
+/// adopt it anyway via the registry's [`RegisterOutcome`] push, but a running host needs it now).
 fn apply_set_name(
     ctx: &CoordContext,
     host_id: HostId,
@@ -844,6 +910,10 @@ fn apply_set_name(
         if !reg.set_operator_name(&key, name.clone()) {
             return ack_fail(req_id, "unknown instance");
         }
+        // Persist under the lock so the durable enqueue order matches the mutation order (see
+        // [`persist_under_lock`]) — a concurrent host StatusUpdate cannot land a stale snapshot
+        // after this rename and clobber the operator provenance on disk.
+        persist_under_lock(ctx, &reg, &key);
         reg.owner_conn(&key)
     };
     push_apply_metadata(ctx, owner, instance_id, Some(name), None);
@@ -866,6 +936,7 @@ fn apply_set_description(
         if !reg.set_operator_description(&key, description.clone()) {
             return ack_fail(req_id, "unknown instance");
         }
+        persist_under_lock(ctx, &reg, &key);
         reg.owner_conn(&key)
     };
     push_apply_metadata(ctx, owner, instance_id, None, Some(description));
@@ -897,7 +968,9 @@ fn push_apply_metadata(
     }
 }
 
-/// `SetNote` — a Coordinator-owned field (never pushed to the host).
+/// `SetNote` — a Coordinator-owned field (never pushed to the host). Persisted to the durable
+/// `notes` table (§12), so the note reloads after a restart; an **empty** note clears it
+/// (deleting the row), matching the registry's empty-clears semantics.
 fn apply_set_note(
     ctx: &CoordContext,
     host_id: HostId,
@@ -905,10 +978,28 @@ fn apply_set_note(
     note: String,
     req_id: ReqId,
 ) -> CoordToViewer {
-    let Ok(mut reg) = ctx.registry().lock() else {
-        return ack_fail(req_id, "coordinator registry unavailable");
+    let key = (host_id, instance_id);
+    let updated_at = i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX);
+    let existed = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        if reg.set_note(&key, note.clone()) {
+            // Persist under the lock (the `notes` write order matches the mutation order).
+            if let Some(store) = ctx.store() {
+                store.send(StoreCmd::SetNote {
+                    host_id: key.0.to_string(),
+                    instance_id: key.1.as_str().to_string(),
+                    note,
+                    updated_at,
+                });
+            }
+            true
+        } else {
+            false
+        }
     };
-    if reg.set_note(&(host_id, instance_id), note) {
+    if existed {
         ack_ok(req_id)
     } else {
         ack_fail(req_id, "unknown instance")
@@ -916,6 +1007,7 @@ fn apply_set_note(
 }
 
 /// `SetManualLabel` — a Coordinator-owned field (§8.5), the note twin of [`apply_set_note`].
+/// The label lives on the instance row, so it persists via an `Upsert` (not the `notes` table).
 fn apply_set_manual_label(
     ctx: &CoordContext,
     host_id: HostId,
@@ -923,13 +1015,31 @@ fn apply_set_manual_label(
     label: String,
     req_id: ReqId,
 ) -> CoordToViewer {
-    let Ok(mut reg) = ctx.registry().lock() else {
-        return ack_fail(req_id, "coordinator registry unavailable");
+    let key = (host_id, instance_id);
+    {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return ack_fail(req_id, "coordinator registry unavailable");
+        };
+        if !reg.set_manual_label(&key, label) {
+            return ack_fail(req_id, "unknown instance");
+        }
+        persist_under_lock(ctx, &reg, &key);
+    }
+    ack_ok(req_id)
+}
+
+/// Persist `key`'s current live row to the Store after an operator edit (best-effort). Call
+/// **while still holding the registry lock**: the unbounded store channel makes `send` a
+/// non-blocking hand-off, so enqueuing here (rather than after releasing the lock) makes the
+/// durable write order match the registry-mutation order — a concurrently-mutating handler can
+/// never land a stale row snapshot after this edit and clobber it on disk (§12). A `None` row
+/// (no persistence / vanished record) is a no-op; the clone is skipped when there is no Store.
+fn persist_under_lock(ctx: &CoordContext, reg: &Registry, key: &InstanceKey) {
+    let Some(store) = ctx.store() else {
+        return; // no persistence → skip the clone
     };
-    if reg.set_manual_label(&(host_id, instance_id), label) {
-        ack_ok(req_id)
-    } else {
-        ack_fail(req_id, "unknown instance")
+    if let Some(rec) = reg.get(key) {
+        store.send(StoreCmd::Upsert(Box::new(rowmap::live_row(rec))));
     }
 }
 
@@ -992,26 +1102,30 @@ fn apply_dismiss(
     req_id: ReqId,
 ) -> CoordToViewer {
     let key = (host_id, instance_id.clone());
+    let finalized_at = i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX);
     let removed = {
         let Ok(mut reg) = ctx.registry().lock() else {
             return ack_fail(req_id, "coordinator registry unavailable");
         };
-        match reg.dismiss(&key) {
+        let record = match reg.dismiss(&key) {
             DismissOutcome::Unknown => return ack_fail(req_id, "unknown instance"),
             DismissOutcome::NotExited => {
                 return ack_fail(req_id, "instance is still running; kill it first");
             }
             DismissOutcome::Dismissed(record) => record,
+        };
+        // Finalize in the durable Store under the lock so the finalize enqueues in mutation
+        // order, after any in-flight upsert for this key (best-effort; the in-memory removal is
+        // canonical). `finalize_exited` also reaps the operator note atomically.
+        if let Some(store) = ctx.store() {
+            store.send(StoreCmd::Finalize {
+                host_id: record.host_id.to_string(),
+                instance_id: record.instance_id.as_str().to_string(),
+                finalized_at,
+            });
         }
+        record
     };
-    // Finalize in the durable Store (best-effort; the in-memory removal is canonical).
-    if let Some(store) = ctx.store() {
-        store.send(StoreCmd::Finalize {
-            host_id: removed.host_id.to_string(),
-            instance_id: removed.instance_id.as_str().to_string(),
-            finalized_at: i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX),
-        });
-    }
     // Notify the still-live host (a host-reported linger keeps its connection); a host-gone
     // linger is already disowned (`UNOWNED_CONN`) so there is nothing to notify. Best-effort
     // — the in-memory removal + Store finalize are the authoritative dismiss.
@@ -1026,9 +1140,9 @@ fn apply_dismiss(
 
 /// Read an instance's status history from the Store (chronological), mapping each persisted
 /// event to a wire [`HistoryEvent`]. A row with an unparseable status is skipped; with no
-/// Store (in-memory-only / a test context) the history is empty. Status-event **append** is
-/// M4 line 80, so this returns empty until status persistence lands — the read path is wired
-/// end-to-end now.
+/// Store (in-memory-only / a test context) the history is empty. Status-event **append** lands
+/// on each host `StatusUpdate` transition (M4 line 81 / [`handle_host_msg`]), so this returns
+/// the accumulated transitions for a persisted instance.
 async fn history_events(
     ctx: &CoordContext,
     host_id: HostId,
@@ -2622,5 +2736,211 @@ mod tests {
             "a write stalled past the deadline closes the viewer (got {r:?})"
         );
         drop(client);
+    }
+
+    // ----- durable-persistence wiring (line 81; needs a real on-disk Store) -----
+
+    /// A secure 0700 state dir under `$XDG_RUNTIME_DIR` (the system tempdir is 1777 and fails
+    /// the §13 ancestor walk), removed on drop. `None` → skip (no secure base). The `label`
+    /// keeps concurrent same-process tests from sharing a directory.
+    struct SecureState {
+        root: std::path::PathBuf,
+    }
+    impl SecureState {
+        fn new(label: &str) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+            let root = base.join(format!("crawmux-handlers-{}-{label}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).ok()?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok()?;
+            Some(Self { root })
+        }
+        fn state_dir(&self) -> std::path::PathBuf {
+            self.root.join("crawmux")
+        }
+    }
+    impl Drop for SecureState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn status_update(status: Status) -> HostToCoord {
+        HostToCoord::StatusUpdate {
+            instance_id: iid(),
+            status,
+            status_summary: None,
+            stall_hint: None,
+            exit_code: None,
+            exit_reason: None,
+            activity_at: 1_700_000_000_500,
+        }
+    }
+
+    #[test]
+    fn the_handler_persists_register_status_history_and_operator_edits() {
+        // The §18 durable-persistence wiring, end-to-end through the real handler entrypoints
+        // into a real Store: a Register + status transitions + operator edits must all be
+        // durable, the status history must dedup same-status refreshes, the operator name must
+        // carry D17 provenance, and the note must reload — all surviving a Store reopen.
+        use crate::store::{Lifecycle, Store};
+        use crate::store_task::spawn_store_owner;
+
+        let Some(secure) = SecureState::new("persist-wiring") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk handler test");
+            return;
+        };
+        let state = secure.state_dir();
+        let (handle, join) = spawn_store_owner(Store::open(&state).unwrap()).unwrap();
+        let ctx = CoordContext::with_store(Config::default(), handle);
+
+        let host = HostId::generate();
+        let conn: ConnId = 1;
+        let mut bound: Option<HostId> = None;
+
+        // Register (status Starting) → persisted as a live row; binds the routing host.
+        handle_host_msg(&register_msg(host, "host-name"), conn, &mut bound, &ctx);
+        assert_eq!(bound, Some(host));
+        // Working is a transition (Starting→Working) → one history event; a repeat is a
+        // same-status refresh → no second event (§12 append-only is transitions only).
+        handle_host_msg(&status_update(Status::Working), conn, &mut bound, &ctx);
+        handle_host_msg(&status_update(Status::Working), conn, &mut bound, &ctx);
+        // Operator edits: a rename (D17 provenance) + a note (separate `notes` table).
+        apply_set_name(&ctx, host, iid(), "operator-name".into(), ReqId(1));
+        apply_set_note(&ctx, host, iid(), "remember this".into(), ReqId(2));
+
+        // Drop the ctx (the sole StoreHandle) so the owner thread drains its queue then exits;
+        // joining proves every queued write was applied before we reopen.
+        drop(ctx);
+        join.join().unwrap();
+
+        let store = Store::open(&state).unwrap();
+        let dash = store.load_dashboard().unwrap();
+        assert_eq!(dash.len(), 1, "the registered instance is on the dashboard");
+        let row = &dash[0];
+        assert_eq!(row.lifecycle, Lifecycle::Active, "running → active");
+        assert_eq!(
+            row.name.as_deref(),
+            Some("operator-name"),
+            "the operator rename persisted (D17)"
+        );
+        assert!(row.name_operator_set, "operator provenance persisted");
+        assert!(!row.description_operator_set);
+        assert_eq!(row.last_status, "working");
+
+        let hist: Vec<String> = store
+            .get_history(&host.to_string(), iid().as_str(), None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(
+            hist,
+            vec!["working"],
+            "one event per transition — the same-status refresh did not duplicate"
+        );
+
+        assert_eq!(
+            store.load_notes().unwrap(),
+            vec![(
+                host.to_string(),
+                iid().as_str().to_string(),
+                "remember this".to_string()
+            )],
+            "the operator note persisted to the notes table"
+        );
+    }
+
+    #[test]
+    fn the_handler_persists_an_exit_as_a_lingering_row() {
+        // A host-reported EXITED status persists `lingering` (not `active`), so a restart
+        // reloads it EXITED-lingering — and the EXITED transition lands in the history.
+        use crate::store::{Lifecycle, Store};
+        use crate::store_task::spawn_store_owner;
+
+        let Some(secure) = SecureState::new("persist-exit") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk handler test");
+            return;
+        };
+        let state = secure.state_dir();
+        let (handle, join) = spawn_store_owner(Store::open(&state).unwrap()).unwrap();
+        let ctx = CoordContext::with_store(Config::default(), handle);
+
+        let host = HostId::generate();
+        let conn: ConnId = 1;
+        let mut bound: Option<HostId> = None;
+
+        handle_host_msg(&register_msg(host, "n"), conn, &mut bound, &ctx);
+        handle_host_msg(&status_update(Status::Exited), conn, &mut bound, &ctx);
+
+        drop(ctx);
+        join.join().unwrap();
+
+        let store = Store::open(&state).unwrap();
+        let dash = store.load_dashboard().unwrap();
+        assert_eq!(dash.len(), 1);
+        assert_eq!(
+            dash[0].lifecycle,
+            Lifecycle::Lingering,
+            "an EXITED record persists lingering"
+        );
+        assert_eq!(dash[0].last_status, "exited");
+        let hist: Vec<String> = store
+            .get_history(&host.to_string(), iid().as_str(), None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(hist, vec!["exited"]);
+    }
+
+    #[test]
+    fn a_clean_deregister_does_not_resurrect_as_a_ghost_on_restart() {
+        // §12 anti-resurrection: a host that Registers (persisting a live row) then cleanly
+        // `Deregister`s must NOT reappear on the dashboard after a Coordinator restart. The
+        // Deregister finalizes the durable row (off the dashboard, id-no-reuse tombstone kept).
+        use crate::store::Store;
+        use crate::store_task::spawn_store_owner;
+
+        let Some(secure) = SecureState::new("deregister-ghost") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk handler test");
+            return;
+        };
+        let state = secure.state_dir();
+        let (handle, join) = spawn_store_owner(Store::open(&state).unwrap()).unwrap();
+        let ctx = CoordContext::with_store(Config::default(), handle);
+
+        let host = HostId::generate();
+        let conn: ConnId = 1;
+        let mut bound: Option<HostId> = None;
+
+        handle_host_msg(&register_msg(host, "n"), conn, &mut bound, &ctx);
+        handle_host_msg(&status_update(Status::Working), conn, &mut bound, &ctx);
+        handle_host_msg(
+            &HostToCoord::Deregister {
+                instance_id: iid(),
+                exit_code: Some(0),
+                reason: "done".into(),
+            },
+            conn,
+            &mut bound,
+            &ctx,
+        );
+
+        drop(ctx);
+        join.join().unwrap();
+
+        let store = Store::open(&state).unwrap();
+        assert!(
+            store.load_dashboard().unwrap().is_empty(),
+            "a cleanly-deregistered session must not reappear on the dashboard"
+        );
+        assert!(
+            store
+                .contains_instance(&host.to_string(), iid().as_str())
+                .unwrap(),
+            "but its id stays reserved (the finalized tombstone)"
+        );
     }
 }

@@ -25,14 +25,36 @@ use crate::store::{InstanceRow, StatusEvent, Store};
 /// (`GetHistory`) the ViewerHandler needs (M4 line 77).
 #[derive(Debug)]
 pub enum StoreCmd {
-    /// Persist (insert or refresh) a **live** (active/lingering) row — the
-    /// reconcile-to-EXITED-lingering path (§5.5 host-gone / Reconciler).
+    /// Persist (insert or refresh) a **live** (active/lingering) row. Sent on every durable
+    /// live-state change (M4 line 81): a host `Register`/`StatusUpdate`, an operator metadata
+    /// edit (`SetName`/`SetDescription`/`SetManualLabel`), and the reconcile-to-EXITED-lingering
+    /// paths (§5.5 host-gone / Reconciler).
     Upsert(Box<InstanceRow>),
-    /// Mark an instance `finalized` (the host-gone-of-an-already-lingering path, §11.4).
+    /// Mark an instance `finalized` + reap its note (§12 id-no-reuse tombstone). Sent on an
+    /// operator `Dismiss`, a clean host `Deregister` (the line-81 anti-resurrection path), and
+    /// the host-gone-of-an-already-lingering path (§11.4).
     Finalize {
         host_id: String,
         instance_id: String,
         finalized_at: i64,
+    },
+    /// Append a status-history event on a real status **transition** (a host `StatusUpdate`
+    /// whose status value changed, M4 line 81/§12). `ts` is the Coordinator wall clock at
+    /// receipt (§79). `detail` is intentionally absent here — host-reported status carries no
+    /// persisted detail (the `persist-detail` opt-in is §13/§12, written elsewhere).
+    AppendStatus {
+        host_id: String,
+        instance_id: String,
+        ts: i64,
+        status: String,
+    },
+    /// Upsert (or, when `note` is empty, clear) an instance's operator note (§12 `notes`,
+    /// M4 line 81). `updated_at` is the Coordinator wall clock (§79).
+    SetNote {
+        host_id: String,
+        instance_id: String,
+        note: String,
+        updated_at: i64,
     },
     /// Read an instance's status history (chronological), replying on the one-shot
     /// `reply` channel — a viewer `GetHistory` (§9.2/§12). A dropped `reply` (the viewer
@@ -90,6 +112,13 @@ impl StoreHandle {
 /// Spawn the owner thread, moving `store` into it. Returns the clone-able [`StoreHandle`]
 /// and the thread's [`JoinHandle`] (held by the daemon so the thread is not detached early;
 /// it ends when every `StoreHandle` is dropped).
+///
+/// AIDEV-NOTE: the channel MUST stay **unbounded** (`channel`, not `sync_channel`). Handlers
+/// enqueue `StoreCmd`s **while holding the registry lock** (so the durable write order tracks
+/// the canonical mutation order — line 81); that is only safe because an unbounded `send` is a
+/// non-blocking hand-off. A bounded channel could block the sender while holding the registry
+/// lock and stall the whole Coordinator. The owner thread never takes the registry lock, so
+/// there is no lock-ordering cycle.
 pub fn spawn_store_owner(store: Store) -> std::io::Result<(StoreHandle, JoinHandle<()>)> {
     let (tx, rx) = std::sync::mpsc::channel::<StoreCmd>();
     let join = std::thread::Builder::new()
@@ -131,6 +160,18 @@ fn run_store_owner(store: Store, rx: &Receiver<StoreCmd>) {
             } => store
                 .finalize_exited(host_id, instance_id, *finalized_at)
                 .map(|_| ()),
+            StoreCmd::AppendStatus {
+                host_id,
+                instance_id,
+                ts,
+                status,
+            } => store.append_status_event(host_id, instance_id, *ts, status, None),
+            StoreCmd::SetNote {
+                host_id,
+                instance_id,
+                note,
+                updated_at,
+            } => store.upsert_note(host_id, instance_id, note, *updated_at),
             StoreCmd::GetHistory { .. } => unreachable!("handled above"),
         };
         if let Err(e) = result {
@@ -161,6 +202,8 @@ mod tests {
             exit_code: Some(0),
             lifecycle: Lifecycle::Lingering,
             finalized_at: None,
+            name_operator_set: false,
+            description_operator_set: false,
         }
     }
 
@@ -227,6 +270,59 @@ mod tests {
         assert!(
             store.contains_instance(host, id).unwrap(),
             "the finalized row is retained for id-no-reuse"
+        );
+    }
+
+    #[test]
+    fn owner_thread_applies_append_status_and_set_note() {
+        // The line-81 write commands round-trip through the owner thread: a status append
+        // lands in the history, and a note upsert (then clear) lands in `notes`.
+        let Some(secure) = SecureRoot::new("append-note") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk store-task test");
+            return;
+        };
+        let state = secure.state_dir();
+        let store = Store::open(&state).unwrap();
+        let (handle, join) = spawn_store_owner(store).unwrap();
+
+        let host = "550e8400-e29b-41d4-a716-446655440000";
+        let id = "ABCDEFGH";
+        handle.send(StoreCmd::AppendStatus {
+            host_id: host.into(),
+            instance_id: id.into(),
+            ts: 100,
+            status: "working".into(),
+        });
+        handle.send(StoreCmd::AppendStatus {
+            host_id: host.into(),
+            instance_id: id.into(),
+            ts: 200,
+            status: "exited".into(),
+        });
+        handle.send(StoreCmd::SetNote {
+            host_id: host.into(),
+            instance_id: id.into(),
+            note: "remember this".into(),
+            updated_at: 250,
+        });
+        drop(handle); // drain + stop
+        join.join().unwrap();
+
+        let store = Store::open(&state).unwrap();
+        let statuses: Vec<String> = store
+            .get_history(host, id, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(statuses, vec!["working", "exited"]);
+        assert_eq!(
+            store.load_notes().unwrap(),
+            vec![(
+                host.to_string(),
+                id.to_string(),
+                "remember this".to_string()
+            )]
         );
     }
 

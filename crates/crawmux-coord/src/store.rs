@@ -19,6 +19,11 @@
 //!   (retention), the first **additive migration** (0002: the opt-in `persist-detail`
 //!   column, length-capped), and the §13 network-FS check ([`Store::effective_persist`]
 //!   forces `persist-argv`/`persist-detail` off on a network filesystem).
+//! - **Line 81** — the durable-metadata **wiring** the §18 DoD needs: the second additive
+//!   migration (0003: the D17 **operator-provenance** columns
+//!   `name_operator_set`/`description_operator_set`, so a persisted operator rename survives
+//!   a restart and a host re-`Register` cannot clobber it) and the [`notes`](Store::upsert_note)
+//!   table's first store ops ([`Store::upsert_note`] / [`Store::load_notes`]).
 //!
 //! The load-into-Registry + daemon wiring on startup (line 75) — and the host/viewer
 //! handlers that call these ops (76/77/80) — land in later M4 items.
@@ -132,6 +137,20 @@ CREATE INDEX idx_status_events_instance
 /// migration — proof the [`MIGRATIONS`] scaffolding extends without touching 0001.
 const MIGRATION_0002_PERSIST_DETAIL: &str = "ALTER TABLE status_events ADD COLUMN detail TEXT;";
 
+/// Migration 0003 (line 81): the D17 **operator-provenance** flags. **Released — do not
+/// edit.** Two boolean (`INTEGER` 0/1) columns recording whether the operator has set
+/// `name`/`description` via `VIEWER_COORD` (M4 line 77). They default to `0` (host
+/// provenance) so existing v2 rows back-fill correctly; once `1`, the restart-load re-marks
+/// the seeded record operator-owned (`EditableMeta`), so a host re-`Register` after a
+/// Coordinator restart cannot clobber the persisted operator value (the §18 D17-survives DoD).
+/// The `CHECK (... IN (0, 1))` fails closed on a corrupt/tampered value (STRICT enforces the
+/// `INTEGER` type but not the boolean range), matching the `lifecycle` `CHECK` discipline.
+const MIGRATION_0003_OPERATOR_PROVENANCE: &str = "\
+ALTER TABLE instances ADD COLUMN name_operator_set INTEGER NOT NULL DEFAULT 0
+    CHECK (name_operator_set IN (0, 1));
+ALTER TABLE instances ADD COLUMN description_operator_set INTEGER NOT NULL DEFAULT 0
+    CHECK (description_operator_set IN (0, 1));";
+
 /// The append-only migration list. **GLOBAL RULE: never edit a released entry — only
 /// append.** The last entry's `version` is the current schema version.
 const MIGRATIONS: &[Migration] = &[
@@ -142,6 +161,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: MIGRATION_0002_PERSIST_DETAIL,
+    },
+    Migration {
+        version: 3,
+        sql: MIGRATION_0003_OPERATOR_PROVENANCE,
     },
 ];
 
@@ -367,6 +390,8 @@ impl Store {
                 row.exit_code,
                 row.lifecycle.as_str(),
                 row.finalized_at,
+                row.name_operator_set,
+                row.description_operator_set,
             ],
         )?;
         Ok(())
@@ -382,10 +407,22 @@ impl Store {
         instance_id: &str,
         finalized_at: i64,
     ) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        // Finalize + drop the operator note **atomically**: a finalized instance is gone from
+        // the dashboard forever (id-no-reuse keeps only the tombstone), so its `notes` row is
+        // dead data — deleting it here is the only path that reaps it (the empty-note clear is
+        // operator-driven). Wrapping both in one transaction keeps the §12 invariant that a
+        // finalized instance never leaves a reattachable note behind.
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             FINALIZE_EXITED,
             rusqlite::params![host_id, instance_id, finalized_at],
         )?;
+        if n == 1 {
+            // Only reap the note when this call actually transitioned the row (not on a
+            // re-finalize no-op), so a note is never deleted out from under a still-live row.
+            tx.execute(DELETE_NOTE, rusqlite::params![host_id, instance_id])?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -422,6 +459,46 @@ impl Store {
     pub fn contains_instance(&self, host_id: &str, instance_id: &str) -> Result<bool, StoreError> {
         let mut stmt = self.conn.prepare(EXISTS_INSTANCE)?;
         Ok(stmt.exists(rusqlite::params![host_id, instance_id])?)
+    }
+
+    // ----- operator notes (line 81) -----
+
+    /// Upsert (or clear) an instance's operator note (§12 `notes`, G11). An **empty** note
+    /// **deletes** the row — the natural "remove the note" affordance, mirroring the
+    /// registry's [`set_note`](crate::registry::Registry::set_note) empty-clears semantics —
+    /// so a cleared note never lingers on disk to reappear after a restart. `updated_at` is
+    /// the Coordinator's own wall clock at receipt (§79).
+    pub fn upsert_note(
+        &self,
+        host_id: &str,
+        instance_id: &str,
+        note: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        if note.is_empty() {
+            self.conn
+                .execute(DELETE_NOTE, rusqlite::params![host_id, instance_id])?;
+        } else {
+            self.conn.execute(
+                UPSERT_NOTE,
+                rusqlite::params![host_id, instance_id, note, updated_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Load every persisted operator note as `(host_id, instance_id, note)`, for the restart
+    /// load to re-attach to its seeded record (matched by key, §12). Notes live in their own
+    /// table (not on the `instances` row), so the daemon reads them alongside
+    /// [`Self::load_dashboard`] and threads them into the seed.
+    pub fn load_notes(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(SELECT_NOTES)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+        Ok(out)
     }
 
     // ----- status-event history (line 74) -----
@@ -533,14 +610,16 @@ impl Store {
 /// irrelevant — the reads can't silently bind the wrong column).
 const SELECT_DASHBOARD: &str = "\
 SELECT host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
-       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at
+       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at,
+       name_operator_set, description_operator_set
 FROM instances
 WHERE lifecycle IN ('active', 'lingering')
 ORDER BY first_seen, instance_id";
 
 const SELECT_BY_KEY: &str = "\
 SELECT host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
-       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at
+       first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at,
+       name_operator_set, description_operator_set
 FROM instances
 WHERE host_id = ?1 AND instance_id = ?2";
 
@@ -552,8 +631,9 @@ const EXISTS_INSTANCE: &str =
 const UPSERT_INSTANCE: &str = "\
 INSERT INTO instances
   (host_id, instance_id, name, description, manual_label, program, argv_repr, cwd,
-   first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+   first_seen, last_seen, last_status, exit_code, lifecycle, finalized_at,
+   name_operator_set, description_operator_set)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
 ON CONFLICT(host_id, instance_id) DO UPDATE SET
    name = excluded.name,
    description = excluded.description,
@@ -565,8 +645,22 @@ ON CONFLICT(host_id, instance_id) DO UPDATE SET
    last_status = excluded.last_status,
    exit_code = excluded.exit_code,
    lifecycle = excluded.lifecycle,
-   finalized_at = excluded.finalized_at
+   finalized_at = excluded.finalized_at,
+   name_operator_set = excluded.name_operator_set,
+   description_operator_set = excluded.description_operator_set
 WHERE instances.lifecycle != 'finalized'";
+
+/// Insert-or-refresh an operator note. `updated_at` is the Coordinator wall clock (§79).
+const UPSERT_NOTE: &str = "\
+INSERT INTO notes (host_id, instance_id, note, updated_at)
+VALUES (?1, ?2, ?3, ?4)
+ON CONFLICT(host_id, instance_id) DO UPDATE SET
+   note = excluded.note,
+   updated_at = excluded.updated_at";
+
+const DELETE_NOTE: &str = "DELETE FROM notes WHERE host_id = ?1 AND instance_id = ?2";
+
+const SELECT_NOTES: &str = "SELECT host_id, instance_id, note FROM notes";
 
 const FINALIZE_EXITED: &str = "\
 UPDATE instances SET lifecycle = 'finalized', finalized_at = ?3
@@ -666,6 +760,12 @@ pub struct InstanceRow {
     pub lifecycle: Lifecycle,
     /// Set iff `lifecycle == Finalized` (the §12 invariant); `None` otherwise.
     pub finalized_at: Option<i64>,
+    /// D17 provenance (migration 0003): `true` once an operator `SetName` set `name`, so the
+    /// restart-load re-marks the seeded record operator-owned and a host re-`Register` cannot
+    /// clobber it. Stored as `INTEGER` 0/1.
+    pub name_operator_set: bool,
+    /// D17 provenance twin of [`Self::name_operator_set`] for `description`.
+    pub description_operator_set: bool,
 }
 
 /// One persisted `status_events` row (a status-history entry). `ts` is epoch-ms in the
@@ -746,6 +846,9 @@ fn read_instance_row(row: &rusqlite::Row<'_>) -> Result<InstanceRow, StoreError>
         exit_code: row.get("exit_code")?,
         lifecycle,
         finalized_at,
+        // `INTEGER` 0/1 → `bool` (rusqlite reads any non-zero integer as `true`).
+        name_operator_set: row.get("name_operator_set")?,
+        description_operator_set: row.get("description_operator_set")?,
     })
 }
 
@@ -1165,6 +1268,8 @@ mod tests {
             exit_code: None,
             lifecycle,
             finalized_at: None,
+            name_operator_set: false,
+            description_operator_set: false,
         }
     }
 
@@ -1387,8 +1492,10 @@ mod tests {
 
     #[test]
     fn migration_0002_adds_the_detail_column() {
+        // Apply only through 0002 (not the whole list) so this asserts exactly what 0002
+        // contributes — later migrations append further columns/versions.
         let mut conn = fresh_conn();
-        let v = apply_migrations(&mut conn).unwrap();
+        let v = run_migrations(&mut conn, &MIGRATIONS[..2]).unwrap();
         assert_eq!(
             v, 2,
             "the additive persist-detail migration bumps to version 2"
@@ -1414,8 +1521,9 @@ mod tests {
         )
         .unwrap();
 
-        // Upgrade v1 → v2 (the additive migration runs; v1 is skipped).
-        let v2 = apply_migrations(&mut conn).unwrap();
+        // Upgrade v1 → v2 (the additive migration runs; v1 is skipped). Apply only through
+        // 0002 so the assertion targets exactly the v1→v2 transition.
+        let v2 = run_migrations(&mut conn, &MIGRATIONS[..2]).unwrap();
         assert_eq!(v2, 2);
         assert!(column_names(&conn, "status_events").contains(&"detail".to_string()));
         // The pre-existing row survived and its new `detail` reads NULL.
@@ -1428,6 +1536,158 @@ mod tests {
             .unwrap();
         assert_eq!(status, "working");
         assert_eq!(detail, None, "back-filled column is NULL on the old row");
+    }
+
+    #[test]
+    fn migration_0003_adds_the_operator_provenance_columns() {
+        let mut conn = fresh_conn();
+        let v = apply_migrations(&mut conn).unwrap();
+        assert_eq!(v, 3, "the additive provenance migration bumps to version 3");
+        let cols = column_names(&conn, "instances");
+        assert!(
+            cols.contains(&"name_operator_set".to_string())
+                && cols.contains(&"description_operator_set".to_string()),
+            "migration 0003 adds the two provenance columns"
+        );
+    }
+
+    #[test]
+    fn an_existing_v2_database_upgrades_to_v3_defaulting_provenance_false() {
+        // Simulate a real on-disk v2 DB (migrations 0001+0002 applied) with a pre-v3 instance
+        // row that has no provenance columns, then upgrade — the back-filled flags must be 0
+        // (host provenance) so an old operator-renamed row does not falsely read operator-set.
+        let mut conn = fresh_conn();
+        let v2 = run_migrations(&mut conn, &MIGRATIONS[..2]).unwrap();
+        assert_eq!(v2, 2);
+        assert!(!column_names(&conn, "instances").contains(&"name_operator_set".to_string()));
+        insert_instance(&conn, "h", "old", None).unwrap();
+
+        let v3 = apply_migrations(&mut conn).unwrap();
+        assert_eq!(v3, 3);
+        let (n, d): (i64, i64) = conn
+            .query_row(
+                "SELECT name_operator_set, description_operator_set
+                 FROM instances WHERE host_id='h' AND instance_id='old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (n, d),
+            (0, 0),
+            "back-filled provenance defaults to host (0)"
+        );
+    }
+
+    #[test]
+    fn upsert_round_trips_operator_provenance() {
+        // D17: the operator-set flags survive an upsert→get round-trip, and (like the live
+        // columns) they refresh on a re-write so a later operator edit is not lost.
+        let s = in_memory_store();
+        let mut row = make_row("h", "abc", 100, Lifecycle::Active);
+        row.name_operator_set = true;
+        s.upsert_instance(&row).unwrap();
+        let got = s.get_instance("h", "abc").unwrap().unwrap();
+        assert!(got.name_operator_set);
+        assert!(!got.description_operator_set);
+
+        // A re-write that newly operator-sets the description is reflected.
+        let mut rewrite = make_row("h", "abc", 100, Lifecycle::Active);
+        rewrite.name_operator_set = true;
+        rewrite.description_operator_set = true;
+        s.upsert_instance(&rewrite).unwrap();
+        let got = s.get_instance("h", "abc").unwrap().unwrap();
+        assert!(got.name_operator_set && got.description_operator_set);
+    }
+
+    // ----- operator-notes tests (line 81) -----
+
+    #[test]
+    fn upsert_then_load_notes_round_trips() {
+        let s = in_memory_store();
+        s.upsert_note("h", "a", "first note", 100).unwrap();
+        s.upsert_note("h", "b", "second note", 200).unwrap();
+        let mut notes = s.load_notes().unwrap();
+        notes.sort();
+        assert_eq!(
+            notes,
+            vec![
+                ("h".to_string(), "a".to_string(), "first note".to_string()),
+                ("h".to_string(), "b".to_string(), "second note".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn upsert_note_replaces_and_empty_clears() {
+        let s = in_memory_store();
+        s.upsert_note("h", "a", "v1", 100).unwrap();
+        s.upsert_note("h", "a", "v2", 200).unwrap(); // replace
+        assert_eq!(
+            s.load_notes().unwrap(),
+            vec![("h".to_string(), "a".to_string(), "v2".to_string())]
+        );
+        // An empty note deletes the row (the "remove the note" affordance).
+        s.upsert_note("h", "a", "", 300).unwrap();
+        assert!(
+            s.load_notes().unwrap().is_empty(),
+            "an empty note clears the row, so nothing reloads after a restart"
+        );
+        // Clearing an absent note is a harmless no-op.
+        s.upsert_note("h", "missing", "", 400).unwrap();
+    }
+
+    #[test]
+    fn finalize_reaps_the_operator_note() {
+        // A finalized (dismissed) instance is gone from the dashboard forever, so its note is
+        // dead data — finalize_exited must reap it so it cannot linger on disk or reload.
+        let s = in_memory_store();
+        s.upsert_instance(&make_row("h", "abc", 100, Lifecycle::Lingering))
+            .unwrap();
+        s.upsert_note("h", "abc", "context for abc", 150).unwrap();
+        assert_eq!(s.load_notes().unwrap().len(), 1);
+
+        assert!(s.finalize_exited("h", "abc", 200).unwrap());
+        assert!(
+            s.load_notes().unwrap().is_empty(),
+            "finalizing reaps the operator note"
+        );
+
+        // A note for a different instance is untouched by an unrelated finalize.
+        s.upsert_instance(&make_row("h", "keep", 100, Lifecycle::Lingering))
+            .unwrap();
+        s.upsert_note("h", "keep", "still here", 250).unwrap();
+        s.upsert_instance(&make_row("h", "other", 100, Lifecycle::Lingering))
+            .unwrap();
+        assert!(s.finalize_exited("h", "other", 300).unwrap());
+        assert_eq!(
+            s.load_notes().unwrap(),
+            vec![(
+                "h".to_string(),
+                "keep".to_string(),
+                "still here".to_string()
+            )],
+            "only the finalized instance's note is reaped"
+        );
+    }
+
+    #[test]
+    fn provenance_check_constraint_rejects_out_of_range_values() {
+        // The CHECK fails closed on a corrupt/tampered provenance value (STRICT enforces the
+        // INTEGER type but not the 0/1 boolean range).
+        let mut conn = fresh_conn();
+        apply_migrations(&mut conn).unwrap();
+        insert_instance(&conn, "h", "abc", None).unwrap();
+        let err = conn
+            .execute(
+                "UPDATE instances SET name_operator_set = 2 WHERE host_id='h' AND instance_id='abc'",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::ConstraintViolation),
+            "a non-0/1 provenance value is rejected by the CHECK, got {err:?}"
+        );
     }
 
     #[test]

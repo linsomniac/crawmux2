@@ -141,25 +141,31 @@ fn run_daemon(
     //    failure **degrades to in-memory-only** (a logged error) — it never fails the whole
     //    Coordinator, so the operator can still run sessions.
     let state_dir = config.state_dir();
-    let (store_handle, store_owner, seed_rows) = match Store::open(&state_dir) {
+    let (store_handle, store_owner, seed_rows, seed_notes) = match Store::open(&state_dir) {
         Ok(store) => {
             let rows = store.load_dashboard().unwrap_or_else(|e| {
                 tracing::error!(error = %e, "coordinator dashboard load failed; starting with an empty registry");
                 Vec::new()
             });
-            // `spawn_store_owner` consumes the Store; `rows` were already read above, so a
-            // spawn failure still seeds the Registry (it just disables future writes).
+            // Operator notes live in their own table (§12); load them alongside the dashboard
+            // so the restart-seed can re-attach each to its record (matched by key).
+            let notes = store.load_notes().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "coordinator notes load failed; starting without persisted notes");
+                Vec::new()
+            });
+            // `spawn_store_owner` consumes the Store; `rows`/`notes` were already read above, so
+            // a spawn failure still seeds the Registry (it just disables future writes).
             match spawn_store_owner(store) {
-                Ok((h, join)) => (Some(h), Some(join), rows),
+                Ok((h, join)) => (Some(h), Some(join), rows, notes),
                 Err(e) => {
                     tracing::error!(error = %e, "coordinator store owner thread failed to spawn; persistence disabled");
-                    (None, None, rows)
+                    (None, None, rows, notes)
                 }
             }
         }
         Err(e) => {
             tracing::error!(error = %e, path = %state_dir.display(), "coordinator store open failed; persistence disabled");
-            (None, None, Vec::new())
+            (None, None, Vec::new(), Vec::new())
         }
     };
     // Keep the owner thread's handle alive for the serve lifetime (dropping it only
@@ -196,12 +202,21 @@ fn run_daemon(
         // row is seeded awaiting-reconnect (re-establishable + restart grace); a lingering
         // row is simply seeded EXITED. Corrupt/finalized rows are skipped.
         let mut skipped = 0_usize;
+        // Index the persisted notes by key so each seeded record re-attaches its own (§12).
+        let notes_by_key: std::collections::HashMap<(String, String), String> = seed_notes
+            .into_iter()
+            .map(|(host, id, note)| ((host, id), note))
+            .collect();
         let persisted: Vec<_> = seed_rows
             .into_iter()
             .filter_map(|row| {
-                let p = rowmap::persisted_from_row(row);
-                if p.is_none() {
-                    skipped += 1;
+                let mut p = rowmap::persisted_from_row(row);
+                match &mut p {
+                    Some(pi) => {
+                        let nkey = (pi.host_id.to_string(), pi.instance_id.as_str().to_string());
+                        pi.note = notes_by_key.get(&nkey).cloned();
+                    }
+                    None => skipped += 1,
                 }
                 p
             })

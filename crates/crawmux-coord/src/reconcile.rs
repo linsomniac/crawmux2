@@ -131,20 +131,35 @@ async fn reconcile_dead_host(
     //    transition is Coordinator-authority (NOT connection-owned) and idempotent. Only a
     //    *known* record is persisted (full register persistence is line 77/80); an unknown
     //    descriptor still gets its child reaped + files unlinked below. The lock is a short
-    //    synchronous critical section — never held across the reap above or the send below.
+    //    synchronous critical section — never held across the reap above (real I/O); the store
+    //    sends below stay UNDER the lock so the durable write order matches the mutation order
+    //    (the store channel is unbounded → `send` is a non-blocking hand-off, not I/O).
     let now = ctx.now_ms();
     let key = (desc.host_id, desc.instance_id.clone());
-    let row = match ctx.registry().lock() {
-        Ok(mut reg) => {
-            reg.reconcile_to_exited(&key, now, ExitReason::Other);
-            reg.get(&key)
+    {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return; // poisoned → leave the files for the next pass
+        };
+        let transitioned = reg.reconcile_to_exited(&key, now, ExitReason::Other);
+        if let Some(store) = ctx.store() {
+            if let Some(row) = reg
+                .get(&key)
                 .filter(|r| r.status == Status::Exited)
                 .map(rowmap::lingering_row)
+            {
+                store.send(StoreCmd::Upsert(Box::new(row)));
+                // A real transition to EXITED → record it in the durable history (mirroring the
+                // host-reported and host-gone EXITED paths); an already-exited no-op appends nothing.
+                if transitioned {
+                    store.send(StoreCmd::AppendStatus {
+                        host_id: key.0.to_string(),
+                        instance_id: key.1.as_str().to_string(),
+                        ts: i64::try_from(now).unwrap_or(i64::MAX),
+                        status: Status::Exited.as_str().to_string(),
+                    });
+                }
+            }
         }
-        Err(_) => return, // poisoned → leave the files for the next pass
-    };
-    if let (Some(row), Some(store)) = (row, ctx.store()) {
-        store.send(StoreCmd::Upsert(Box::new(row)));
     }
 
     // 3) Unlink the stale descriptor + sockets (idempotent). `remove_file` is blocking and

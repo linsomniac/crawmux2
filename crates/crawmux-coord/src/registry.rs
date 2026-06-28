@@ -163,6 +163,20 @@ impl InstanceRecord {
         &self.meta.description
     }
 
+    /// Whether the operator has set `name` via `VIEWER_COORD` (D17 provenance) — the durable
+    /// projection ([`crate::rowmap`]) persists this so a restart can re-mark the record
+    /// operator-owned and a host re-`Register` cannot clobber the operator's rename.
+    #[must_use]
+    pub fn name_operator_set(&self) -> bool {
+        self.meta.name_operator_set
+    }
+
+    /// The D17 provenance twin of [`Self::name_operator_set`] for `description`.
+    #[must_use]
+    pub fn description_operator_set(&self) -> bool {
+        self.meta.description_operator_set
+    }
+
     /// Whether this record was seeded from persistence and is still awaiting its host's
     /// reconnect (§5.5). The Coordinator's Reconciler and liveness tick read this.
     #[must_use]
@@ -263,7 +277,15 @@ pub struct PersistedInstance {
     pub instance_id: InstanceId,
     pub name: String,
     pub description: String,
+    /// D17 provenance restored from persistence (line 81): when `true`, the seeded record is
+    /// marked operator-owned, so a host re-`Register` after a Coordinator restart cannot
+    /// clobber the persisted operator name (the §18 D17-survives-restart DoD).
+    pub name_operator_set: bool,
+    pub description_operator_set: bool,
     pub manual_label: Option<String>,
+    /// The operator note restored from the durable `notes` table (line 81), matched to this
+    /// record by key. `None` when the instance has no persisted note.
+    pub note: Option<String>,
     pub program: String,
     pub argv_repr: ArgvRepr,
     pub cwd: String,
@@ -300,6 +322,19 @@ pub enum DismissOutcome {
     NotExited,
     /// No such instance.
     Unknown,
+}
+
+/// The outcome of [`Registry::apply_status`] — for the handler's persistence wiring (line
+/// 81). The handler refreshes the durable instance row whenever the update was `Applied`, and
+/// appends a status-history event only on a real value `Transition` (so a same-status refresh
+/// does not bloat the append-only history, §12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusOutcome {
+    /// The owning connection's update was applied. `transitioned` is whether the status
+    /// **value** changed (vs a same-status activity refresh).
+    Applied { transitioned: bool },
+    /// Ignored: an unknown id, or a non-owning connection (§5.2/§13) — nothing was mutated.
+    Ignored,
 }
 
 /// One registration affected by a host-gone connection loss
@@ -531,34 +566,46 @@ impl Registry {
         conn: ConnId,
         fields: StatusFields,
         now: u64,
-    ) {
-        if let Some(rec) = self.instances.get_mut(key) {
-            if rec.conn != conn {
-                return; // not this connection's record
-            }
-            // §79: stamp the in-memory status-change clock from the Coordinator's wall clock
-            // on a real **transition** only — a repeated same-status update is activity
-            // (refreshes `last_seen` below) but not a status change.
-            if rec.status != fields.status {
-                rec.last_status_change_at = now;
-            }
-            rec.status = fields.status;
-            rec.status_summary = fields.status_summary;
-            // The stall hint is current-state: overwrite it (incl. clearing to `None`), so a
-            // resolved condition stops driving `attention_reason` (§8.4, M4 line 78).
-            rec.stall_hint = fields.stall_hint;
-            // A `None` exit field does not clear a previously-set one (EXITED is terminal
-            // per §5.5/§8, so a later running-status update never legitimately reverts it).
-            if fields.exit_code.is_some() {
-                rec.exit_code = fields.exit_code;
-            }
-            if fields.exit_reason.is_some() {
-                rec.exit_reason = fields.exit_reason;
-            }
-            // Fresh contact from the owner → Live (recovers a transiently-stale record).
-            rec.liveness = Liveness::Live;
-            rec.last_seen = now;
+    ) -> StatusOutcome {
+        let Some(rec) = self.instances.get_mut(key) else {
+            return StatusOutcome::Ignored; // unknown id
+        };
+        if rec.conn != conn {
+            return StatusOutcome::Ignored; // not this connection's record
         }
+        // EXITED is terminal (§5.5/§8): once a record has exited, a later host status update
+        // must never revert it to a running state. Ignoring it keeps the record lingering
+        // (so it cannot be durably de-lingered or re-marked `active`, and no bogus
+        // EXITED→running transition is appended to the history). A repeated terminal refresh is
+        // allowed through (a no-op transition that may carry a late exit code/reason). Expressed
+        // via `Status::is_terminal` so terminality stays single-sourced.
+        if rec.status.is_terminal() && !fields.status.is_terminal() {
+            return StatusOutcome::Ignored;
+        }
+        // §79: stamp the in-memory status-change clock from the Coordinator's wall clock
+        // on a real **transition** only — a repeated same-status update is activity
+        // (refreshes `last_seen` below) but not a status change.
+        let transitioned = rec.status != fields.status;
+        if transitioned {
+            rec.last_status_change_at = now;
+        }
+        rec.status = fields.status;
+        rec.status_summary = fields.status_summary;
+        // The stall hint is current-state: overwrite it (incl. clearing to `None`), so a
+        // resolved condition stops driving `attention_reason` (§8.4, M4 line 78).
+        rec.stall_hint = fields.stall_hint;
+        // A `None` exit field does not clear a previously-set one (EXITED is terminal
+        // per §5.5/§8, so a later running-status update never legitimately reverts it).
+        if fields.exit_code.is_some() {
+            rec.exit_code = fields.exit_code;
+        }
+        if fields.exit_reason.is_some() {
+            rec.exit_reason = fields.exit_reason;
+        }
+        // Fresh contact from the owner → Live (recovers a transiently-stale record).
+        rec.liveness = Liveness::Live;
+        rec.last_seen = now;
+        StatusOutcome::Applied { transitioned }
     }
 
     /// Record liveness contact (a `Heartbeat`) — stamps `last_seen` (§5.5 stale
@@ -706,11 +753,13 @@ impl Registry {
                 attach_endpoint: AttachEndpoint::LocalSocket(String::new()),
                 meta: EditableMeta {
                     name: p.name,
-                    name_operator_set: false,
+                    // D17: restore operator provenance so a host re-`Register` after a restart
+                    // cannot clobber a persisted operator-set name/description (line 81).
+                    name_operator_set: p.name_operator_set,
                     description: p.description,
-                    description_operator_set: false,
+                    description_operator_set: p.description_operator_set,
                 },
-                note: None,
+                note: p.note,
                 manual_label: p.manual_label,
                 status: p.status,
                 status_summary: None,
@@ -1173,7 +1222,10 @@ mod tests {
             instance_id: iid,
             name: "seeded".into(),
             description: "d".into(),
+            name_operator_set: false,
+            description_operator_set: false,
             manual_label: None,
+            note: None,
             program: "claude".into(),
             argv_repr: ArgvRepr::Redacted {
                 program_basename: "claude".into(),
@@ -1302,6 +1354,76 @@ mod tests {
         // It is now owned by conn 7.
         r.touch(&k, 7, 210_000);
         assert_eq!(r.get(&k).unwrap().last_seen, 210_000);
+    }
+
+    #[test]
+    fn seeded_operator_provenance_survives_a_host_re_register() {
+        // §18 D17-survives-restart: a record seeded with operator-set name/description + a
+        // note (the persisted provenance) must NOT be clobbered when its host re-`Register`s
+        // with its own (different) values — instead the host is told to adopt the operator's.
+        let mut r = Registry::new();
+        let mut p = persisted(1, Status::Working);
+        p.name = "operator-name".into();
+        p.name_operator_set = true;
+        p.description = "operator-desc".into();
+        p.description_operator_set = true;
+        p.note = Some("operator note".into());
+        r.seed_persisted([p]);
+        let k = key(1);
+
+        // Sanity: the seed restored provenance + note.
+        {
+            let rec = r.get(&k).unwrap();
+            assert!(rec.name_operator_set() && rec.description_operator_set());
+            assert_eq!(rec.note.as_deref(), Some("operator note"));
+        }
+
+        // The host reconnects with DIFFERENT name/description (its own register values).
+        let outcome = r.register(&k, 7, fields("host-name"), 200_000);
+        match outcome {
+            RegisterOutcome::Accepted {
+                apply_metadata: Some(push),
+            } => {
+                assert_eq!(push.name.as_deref(), Some("operator-name"));
+                assert_eq!(push.description.as_deref(), Some("operator-desc"));
+            }
+            other => panic!("expected Accepted with an ApplyMetadata push, got {other:?}"),
+        }
+        let rec = r.get(&k).unwrap();
+        assert_eq!(
+            rec.name(),
+            "operator-name",
+            "the operator name (D17) survived the restart + re-register"
+        );
+        assert_eq!(rec.description(), "operator-desc");
+        assert!(rec.name_operator_set() && rec.description_operator_set());
+    }
+
+    #[test]
+    fn apply_status_treats_exited_as_terminal() {
+        // EXITED is terminal (§5.5/§8): a later running-status update from the owning host is
+        // ignored, so an exited instance can never be de-lingered (in memory or, via the
+        // persistence wiring, on disk).
+        let mut r = Registry::new();
+        let k = key(1);
+        r.register(&k, 1, fields("x"), 1_000);
+        assert_eq!(
+            r.apply_status(&k, 1, sf(Status::Exited), 2_000),
+            StatusOutcome::Applied { transitioned: true }
+        );
+        // A running update after EXITED is refused and does not change the status.
+        assert_eq!(
+            r.apply_status(&k, 1, sf(Status::Working), 3_000),
+            StatusOutcome::Ignored
+        );
+        assert_eq!(r.get(&k).unwrap().status, Status::Exited, "stays exited");
+        // A repeated EXITED is allowed through as a no-op transition (no status change).
+        assert_eq!(
+            r.apply_status(&k, 1, sf(Status::Exited), 4_000),
+            StatusOutcome::Applied {
+                transitioned: false
+            }
+        );
     }
 
     #[test]
