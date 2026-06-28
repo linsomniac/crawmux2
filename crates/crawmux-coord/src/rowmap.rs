@@ -145,6 +145,36 @@ pub fn persisted_from_row(row: InstanceRow) -> Option<PersistedInstance> {
     })
 }
 
+/// Build the typed restart-load seeds from the durable dashboard rows + notes (§12): map each
+/// row through [`persisted_from_row`] and attach its operator note by key. Returns the seeds and
+/// the count of rows that failed to map (corrupt/finalized — skipped). Shared by the daemon
+/// startup ([`crate::daemon`]) and the §18 restart-reload test so both exercise the same mapping.
+#[must_use]
+pub fn seeds_from_persistence(
+    rows: Vec<InstanceRow>,
+    notes: Vec<(String, String, String)>,
+) -> (Vec<PersistedInstance>, usize) {
+    use std::collections::HashMap;
+    let notes_by_key: HashMap<(String, String), String> =
+        notes.into_iter().map(|(h, i, n)| ((h, i), n)).collect();
+    let mut skipped = 0_usize;
+    let seeds = rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut p = persisted_from_row(row);
+            match &mut p {
+                Some(pi) => {
+                    let key = (pi.host_id.to_string(), pi.instance_id.as_str().to_string());
+                    pi.note = notes_by_key.get(&key).cloned();
+                }
+                None => skipped += 1,
+            }
+            p
+        })
+        .collect();
+    (seeds, skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

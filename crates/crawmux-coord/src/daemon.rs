@@ -201,26 +201,9 @@ fn run_daemon(
         // §12/§5.5 restart-load: seed the Registry from the persisted dashboard rows. Every
         // row is seeded awaiting-reconnect (re-establishable + restart grace); a lingering
         // row is simply seeded EXITED. Corrupt/finalized rows are skipped.
-        let mut skipped = 0_usize;
-        // Index the persisted notes by key so each seeded record re-attaches its own (§12).
-        let notes_by_key: std::collections::HashMap<(String, String), String> = seed_notes
-            .into_iter()
-            .map(|(host, id, note)| ((host, id), note))
-            .collect();
-        let persisted: Vec<_> = seed_rows
-            .into_iter()
-            .filter_map(|row| {
-                let mut p = rowmap::persisted_from_row(row);
-                match &mut p {
-                    Some(pi) => {
-                        let nkey = (pi.host_id.to_string(), pi.instance_id.as_str().to_string());
-                        pi.note = notes_by_key.get(&nkey).cloned();
-                    }
-                    None => skipped += 1,
-                }
-                p
-            })
-            .collect();
+        // Map the durable dashboard rows + notes into typed seeds (notes attached by key, §12);
+        // the same helper backs the §18 restart-reload test so they cannot drift.
+        let (persisted, skipped) = rowmap::seeds_from_persistence(seed_rows, seed_notes);
         let seeded = ctx.seed_persisted(persisted);
         if seeded > 0 || skipped > 0 {
             tracing::info!(

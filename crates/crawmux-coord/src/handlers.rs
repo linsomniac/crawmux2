@@ -2112,6 +2112,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_description_acks_and_pushes_apply_metadata_to_the_owning_host() {
+        // The description twin of `set_name_acks_*` (the one mutating-edit route without a
+        // dedicated Ack+ApplyMetadata test): a `SetDescription` is acked and the owning host is
+        // pushed `ApplyMetadata` carrying only the description (D17 live adoption).
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetDescription {
+                req_id: ReqId(8),
+                host_id: host,
+                instance_id: iid(),
+                description: "redescribed".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(8),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut host_c).await {
+            CoordToHost::ApplyMetadata {
+                name, description, ..
+            } => {
+                assert_eq!(description.as_deref(), Some("redescribed"));
+                assert_eq!(name, None, "only the description was edited");
+            }
+            other => panic!("expected ApplyMetadata, got {other:?}"),
+        }
+        assert_eq!(
+            ctx.registry()
+                .lock()
+                .unwrap()
+                .get(&(host, iid()))
+                .unwrap()
+                .description(),
+            "redescribed"
+        );
+
+        drop(v);
+        vhandle.await.unwrap();
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn kill_acks_and_routes_terminate_to_the_owning_host() {
         let ctx = Arc::new(CoordContext::new(Config::default()));
         let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
@@ -2750,6 +2802,9 @@ mod tests {
         fn new(label: &str) -> Option<Self> {
             use std::os::unix::fs::PermissionsExt;
             let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+            // Skip (not panic) if the base fails the §13 secure-dir check — `Store::open`'s
+            // anchor walk would otherwise reject it. Mirrors the store tests' `secure_base`.
+            crawmux_core::fsval::validate_dir(&base).ok()?;
             let root = base.join(format!("crawmux-handlers-{}-{label}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir(&root).ok()?;
@@ -2942,5 +2997,126 @@ mod tests {
                 .unwrap(),
             "but its id stays reserved (the finalized tombstone)"
         );
+    }
+
+    #[test]
+    fn a_coordinator_restart_reloads_metadata_notes_history_and_d17_precedence() {
+        // The headline §18 durable-persistence DoD, end-to-end across a real Coordinator
+        // restart: drive a full instance lifecycle + every operator edit through the handlers
+        // into a Store, then REOPEN a fresh Coordinator from the same Store dir (replicating the
+        // daemon restart-load) and assert the metadata, note, manual label, status history, and
+        // D17 provenance all reload — and that a host re-`Register` does not clobber the
+        // operator name (D17 survives the restart).
+        use crate::store::Store;
+        use crate::store_task::spawn_store_owner;
+
+        let Some(secure) = SecureState::new("restart-reload") else {
+            eprintln!("skip: no secure $XDG_RUNTIME_DIR for the on-disk handler test");
+            return;
+        };
+        let state = secure.state_dir();
+        let host = HostId::generate();
+        let conn: ConnId = 1;
+
+        // --- First Coordinator: persist a register + two status transitions + every edit. ---
+        {
+            let (handle, join) = spawn_store_owner(Store::open(&state).unwrap()).unwrap();
+            let ctx = CoordContext::with_store(Config::default(), handle);
+            let mut bound: Option<HostId> = None;
+            handle_host_msg(&register_msg(host, "host-name"), conn, &mut bound, &ctx);
+            handle_host_msg(&status_update(Status::Working), conn, &mut bound, &ctx);
+            handle_host_msg(&status_update(Status::Idle), conn, &mut bound, &ctx);
+            apply_set_name(&ctx, host, iid(), "operator-name".into(), ReqId(1));
+            apply_set_description(&ctx, host, iid(), "operator-desc".into(), ReqId(2));
+            apply_set_note(&ctx, host, iid(), "remember this".into(), ReqId(3));
+            apply_set_manual_label(&ctx, host, iid(), "BLOCKED".into(), ReqId(4));
+            drop(ctx); // close the sole StoreHandle → owner drains then exits
+            join.join().unwrap();
+        }
+
+        // --- Coordinator restart: reopen the Store + run the daemon restart-load (load the
+        //     dashboard + notes, rebuild the seeds, attach notes by key, seed a fresh ctx). ---
+        let store2 = Store::open(&state).unwrap();
+        let rows = store2.load_dashboard().unwrap();
+        let notes = store2.load_notes().unwrap();
+        let history: Vec<String> = store2
+            .get_history(&host.to_string(), iid().as_str(), None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        // Build the seeds via the SAME helper the daemon restart-load uses (no copy-drift).
+        let (persisted, skipped) = rowmap::seeds_from_persistence(rows, notes);
+        assert_eq!(skipped, 0, "no row should fail to map");
+
+        let (handle2, join2) = spawn_store_owner(store2).unwrap();
+        let ctx2 = CoordContext::with_store(Config::default(), handle2);
+        assert_eq!(ctx2.seed_persisted(persisted), 1, "the instance reloaded");
+
+        // --- Assert the full reload. ---
+        {
+            let reg = ctx2.registry().lock().unwrap();
+            let rec = reg.get(&(host, iid())).unwrap();
+            assert_eq!(rec.name(), "operator-name", "operator name reloaded");
+            assert_eq!(rec.description(), "operator-desc", "description reloaded");
+            assert_eq!(rec.note.as_deref(), Some("remember this"), "note reloaded");
+            assert_eq!(
+                rec.manual_label.as_deref(),
+                Some("BLOCKED"),
+                "label reloaded"
+            );
+            assert_eq!(rec.status, Status::Idle, "last status reloaded");
+            assert!(
+                rec.name_operator_set() && rec.description_operator_set(),
+                "D17 provenance reloaded"
+            );
+            assert!(
+                rec.awaiting_reconnect(),
+                "a seeded record awaits its host's reconnect (§5.5)"
+            );
+        }
+        assert_eq!(
+            history,
+            vec!["working", "idle"],
+            "status history reloaded — one event per transition (Starting is not appended)"
+        );
+
+        // --- D17 survives: the host re-Registers with its OWN name; the operator name wins. ---
+        let mut bound2: Option<HostId> = None;
+        handle_host_msg(
+            &register_msg(host, "host-name-after-restart"),
+            7,
+            &mut bound2,
+            &ctx2,
+        );
+        {
+            let reg = ctx2.registry().lock().unwrap();
+            let rec = reg.get(&(host, iid())).unwrap();
+            assert_eq!(
+                rec.name(),
+                "operator-name",
+                "D17: the persisted operator name survived the restart + host re-register"
+            );
+            assert_eq!(rec.description(), "operator-desc");
+            assert!(!rec.awaiting_reconnect(), "the host has reconnected");
+        }
+
+        drop(ctx2);
+        join2.join().unwrap();
+
+        // D17 must also survive DURABLY: the re-register's Upsert must not have written the
+        // host's name back to disk (a regression that the in-memory check above would miss
+        // until a second restart). Reopen the Store and assert the row still holds the operator
+        // values + provenance.
+        let store3 = Store::open(&state).unwrap();
+        let dash = store3.load_dashboard().unwrap();
+        assert_eq!(dash.len(), 1);
+        assert_eq!(
+            dash[0].name.as_deref(),
+            Some("operator-name"),
+            "the durable row keeps the operator name after a host re-register (D17)"
+        );
+        assert_eq!(dash[0].description.as_deref(), Some("operator-desc"));
+        assert!(dash[0].name_operator_set && dash[0].description_operator_set);
     }
 }

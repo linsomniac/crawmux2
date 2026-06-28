@@ -445,6 +445,63 @@ fn force_replaces_a_starting_phase_wedged_owner() {
     );
 }
 
+#[test]
+fn a_plain_serve_reclaims_after_the_winner_dies_mid_bind() {
+    // §18 re-election: a winner that dies WHILE BINDING (holds the flock with only the
+    // `starting` marker, never reaching `ready`) releases the flock on death (the kernel drops
+    // the `flock` when the fd closes at process exit). A fresh PLAIN `serve` — no `--replace` —
+    // must then reclaim the free flock and become ready, rather than mistaking the stale
+    // `starting` marker for a live Coordinator (the dead-owner complement of
+    // `a_second_plain_serve_loses_to_a_live_coordinator`).
+    let rt = rt_or_skip!("reclaim-mid-bind");
+
+    // A starting-phase holder wins the flock + writes only the `starting` marker; then we
+    // SIGKILL it (an ungraceful mid-bind death) so the flock auto-releases with a stale marker.
+    let (mut holder, holder_pid) = run_holder(rt.path(), 25, &[("HOLDER_SKIP_READY", "1")]);
+    assert!(pid_is_alive(holder_pid), "starting-phase holder must run");
+    // SAFETY: SIGKILL the holder child we spawned (uncatchable → no graceful unlink).
+    assert_eq!(
+        unsafe { libc::kill(holder_pid, libc::SIGKILL) },
+        0,
+        "SIGKILL of the mid-bind holder must succeed"
+    );
+    // Confirm the holder actually died BY SIGKILL (so the test exercises the claimed ungraceful
+    // death, not an unrelated early exit). `wait` reaps it, releasing the flock.
+    use std::os::unix::process::ExitStatusExt;
+    let status = holder.wait().expect("reap the killed mid-bind holder");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGKILL),
+        "the mid-bind holder must die by SIGKILL (got {status:?})"
+    );
+    // The stale `starting` marker is still on disk (no graceful unlink), but the flock is free.
+    assert!(
+        rt.path().join("coord.lock").exists(),
+        "the stale lock marker remains after the ungraceful death"
+    );
+
+    // A plain serve (no --replace) reclaims the now-free flock and becomes ready. Isolate its
+    // durable Store under the rt root (XDG_STATE_HOME) so the test never writes to the real
+    // ~/.local/state/crawmux; RtGuard cleans it up.
+    let sock = match run_harness(
+        rt.path(),
+        &[
+            ("HARNESS_REPLACE", "none"),
+            ("XDG_STATE_HOME", rt.path().to_str().unwrap()),
+        ],
+    ) {
+        Launch::Ready { sock } => sock,
+        other => panic!(
+            "a plain serve must reclaim a free flock after the winner died mid-bind: {}",
+            describe(&other)
+        ),
+    };
+    let dpid = daemon_pid(&sock);
+    let _guard = DaemonGuard(dpid);
+    assert!(pid_is_alive(dpid), "the reclaiming Coordinator is live");
+    assert_ne!(dpid, holder_pid, "a fresh process won the re-election");
+}
+
 fn describe(l: &Launch) -> String {
     match l {
         Launch::Ready { sock } => format!("READY({})", sock.display()),
