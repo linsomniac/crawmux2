@@ -13,9 +13,10 @@
 // shared by the host and the Coordinator.
 pub use crawmux_core::socket::safe_bind;
 
-// The §13 SEC-2 peer-credential gate (peer_uid + reject_foreign_peer) — in the
-// shared wire layer so the Coordinator/viewer accept loops use the same impl.
-pub use crawmux_proto::handshake::{peer_uid, reject_foreign_peer};
+// The §13 SEC-2 peer-credential gate (peer_uid + reject_foreign_peer) and the §9
+// deadline-bounded `Hello` prelude read — in the shared wire layer so the
+// Coordinator/viewer accept loops use the same impl.
+pub use crawmux_proto::handshake::{peer_uid, read_hello_within, reject_foreign_peer};
 
 #[cfg(test)]
 mod tests {

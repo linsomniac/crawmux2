@@ -53,3 +53,9 @@ pub mod pty_io;
 // The bounded host-local raw-PTY-output ring buffer (M2 line 58 / §4.5).
 #[cfg(unix)]
 pub mod output_ring;
+
+// The §4.2 ViewerHub: the per-instance `<id>.sock` server (VIEWER_HOST, §9.3) —
+// accept loop + peer-cred + Hello handshake + controller/observer arbitration +
+// handoff (M5 line 86); snapshot/delta fan-out + InputEncoder land in later M5 slices.
+#[cfg(unix)]
+pub mod viewer_hub;

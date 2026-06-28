@@ -20,6 +20,9 @@ tokio = { workspace = true }
 # `coord.sock` control connection: the length-delimited codec + Sink/Stream adapters.
 tokio-util = { workspace = true }
 futures = { workspace = true }
+# Structured logging for the ViewerHub accept loop / handshake (M5 line 86); the host
+# emits diagnostics the same way the Coordinator does (§16).
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
