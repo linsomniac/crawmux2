@@ -7,6 +7,10 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// The real `coord.sock`-backed CoordinatorClient (M4 line 80 / §4.2/§5/§9.1).
+#[cfg(unix)]
+pub mod coord_client;
+
 // The §4.4 post-fork launch flow (Supervisor; M2 line 56).
 #[cfg(unix)]
 pub mod supervisor;

@@ -16,6 +16,10 @@ crawmux-proto.workspace = true
 # The host's async runtime — the PtyIo read/write loop wraps the PTY master in an
 # AsyncFd (M2 line 57). Built only in the final post-fork daemon (§4.5).
 tokio = { workspace = true }
+# The real CoordinatorClient (M4 line 80) frames `HostToCoord`/`CoordToHost` over the
+# `coord.sock` control connection: the length-delimited codec + Sink/Stream adapters.
+tokio-util = { workspace = true }
+futures = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
@@ -25,6 +29,13 @@ libc.workspace = true
 tempfile.workspace = true
 # Construct the opaque process-identity tokens (StartTime/BootId) in reconcile tests.
 serde_json.workspace = true
+
+# The real-Coordinator integration test (`tests/coord_client.rs`) is `#![cfg(unix)]`, so its
+# dev-dependency is unix-gated — non-unix builds never pull (or try to compile) the
+# coordinator crate. Dev-only regardless: the runtime graph stays `host → {core, vt, proto}`
+# (coord never depends on host, so there is no cycle).
+[target.'cfg(unix)'.dev-dependencies]
+crawmux-coord.workspace = true
 
 [lints]
 workspace = true

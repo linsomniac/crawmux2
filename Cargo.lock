@@ -318,14 +318,17 @@ dependencies = [
 name = "crawmux-host"
 version = "0.0.0"
 dependencies = [
+ "crawmux-coord",
  "crawmux-core",
  "crawmux-proto",
  "crawmux-vt",
+ "futures",
  "libc",
  "nix",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

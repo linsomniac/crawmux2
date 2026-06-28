@@ -71,6 +71,11 @@ pub enum CoordinatorError {
     /// Transport failure talking to the Coordinator (the real client's socket I/O;
     /// the in-process fake never returns this).
     Transport(std::io::Error),
+    /// A protocol/codec fault on the control connection (the real client only): a
+    /// frame body that would not encode/decode, or an unexpected reply variant where a
+    /// specific one was required. Distinct from [`Self::Transport`] (the bytes moved
+    /// fine) and [`Self::Rejected`] (the Coordinator answered, just unfavourably).
+    Protocol(String),
 }
 
 impl fmt::Display for CoordinatorError {
@@ -78,6 +83,7 @@ impl fmt::Display for CoordinatorError {
         match self {
             Self::Rejected(msg) => write!(f, "coordinator rejected the request: {msg}"),
             Self::Transport(e) => write!(f, "coordinator transport error: {e}"),
+            Self::Protocol(msg) => write!(f, "coordinator protocol error: {msg}"),
         }
     }
 }
@@ -86,7 +92,7 @@ impl std::error::Error for CoordinatorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(e) => Some(e),
-            Self::Rejected(_) => None,
+            Self::Rejected(_) | Self::Protocol(_) => None,
         }
     }
 }
