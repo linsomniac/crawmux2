@@ -428,7 +428,7 @@ fn handle_host_msg(
             instance_id,
             status,
             status_summary,
-            stall_hint: _,
+            stall_hint,
             exit_code,
             exit_reason,
             activity_at: _,
@@ -441,6 +441,9 @@ fn handle_host_msg(
                     StatusFields {
                         status: *status,
                         status_summary: status_summary.clone(),
+                        // The host-supplied stall hint (§8.4) → the AttentionModel derives
+                        // `attention_reason` from it on the dashboard tick (M4 line 78).
+                        stall_hint: *stall_hint,
                         exit_code: *exit_code,
                         exit_reason: *exit_reason,
                     },
@@ -476,6 +479,12 @@ enum ViewerSessionEnd {
     Eof,
     /// A one-shot `Query` was answered with a `Dashboard`; the connection is closed (§9.2).
     QueryComplete,
+    /// A subscribed viewer fell too far behind the dashboard delta stream (the §7.4
+    /// slow-viewer-disconnect analog, M4 line 78); the connection is closed so it can reconnect
+    /// with a fresh subscription. Two paths reach here: the fan-out hub dropped the viewer because
+    /// its bounded queue overflowed (its `next_delta` then yields `None`), or a write to the
+    /// viewer stalled past the `per_viewer_write_deadline` ([`send_viewer`]).
+    Lagged,
     /// A frame-level read error (e.g. an over-budget frame rejected by the codec).
     Frame(std::io::Error),
     /// A message body failed to decode with the negotiated codec — a protocol violation.
@@ -486,16 +495,16 @@ enum ViewerSessionEnd {
     Write(std::io::Error),
 }
 
-/// Serve a `VIEWER_COORD` dashboard connection (§5.2/§9.2; M4 line 77). `codec` is the body
-/// codec negotiated at `Hello`. Handles the operator's mutating requests (each `req_id`-
-/// `Ack`'d), `GetHistory`, and the **initial** `Subscribe`/`Query` `Dashboard` snapshot.
-///
-/// AIDEV-NOTE: the **delta fan-out** (`InstanceAdded`/`InstanceUpdated`/`InstanceRemoved`
-/// pushed on the Coordinator's dashboard tick) + the AttentionModel that derives
-/// `attention_reason` are M4 line 78 — so `Subscribe` sends one snapshot and then this
-/// connection only services further requests; it does not yet stream deltas. A viewer is
-/// **not** a host: operator edits are **Coordinator-authority** (by key, not connection-
-/// owned), so unlike [`run_host`] there is no per-connection ownership to release on end.
+/// Serve a `VIEWER_COORD` dashboard connection (§5.2/§9.2; M4 lines 77–78). `codec` is the
+/// body codec negotiated at `Hello`. Handles the operator's mutating requests (each `req_id`-
+/// `Ack`'d), `GetHistory`, the one-shot `Query` `Dashboard`, and a `Subscribe` that streams the
+/// **delta fan-out**: one full `Dashboard` snapshot then coalesced `InstanceAdded`/
+/// `InstanceUpdated`/`InstanceRemoved` deltas pushed on the Coordinator's dashboard tick (the
+/// AttentionModel derives each row's `attention_reason`, §8.4). A viewer is **not** a host:
+/// operator edits are **Coordinator-authority** (by key, not connection-owned), so unlike
+/// [`run_host`] there is no per-connection ownership to release on end — and the viewer's
+/// dashboard subscription is released implicitly when its delta receiver drops (the next tick
+/// prunes the closed sender).
 pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
     let end = viewer_session(&mut framed, codec, ctx).await;
     match end {
@@ -509,6 +518,12 @@ pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordCont
             tracing::debug!(
                 coord_pid = ctx.pid(),
                 "VIEWER_COORD one-shot Query complete"
+            )
+        }
+        ViewerSessionEnd::Lagged => {
+            tracing::debug!(
+                coord_pid = ctx.pid(),
+                "VIEWER_COORD dashboard delta stream dropped (viewer too slow); closing"
             )
         }
         ViewerSessionEnd::Frame(e) => {
@@ -526,147 +541,261 @@ pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordCont
     }
 }
 
-/// The viewer dashboard message loop. Returns how it ended.
+/// What handling one inbound viewer request decided about the session — kept separate from
+/// the [`tokio::select!`] loop so the inbound *future* (`framed.next()`) never borrows
+/// `deltas`, leaving the delta arm the sole holder of that borrow (no double mutable borrow).
+enum ViewerStep {
+    /// Keep serving (a request was `Ack`'d / answered).
+    Continue,
+    /// A `Subscribe` — start streaming the dashboard delta fan-out from this receiver. `None` on
+    /// the degraded (poisoned-lock) path: the viewer got its snapshot and keeps serving requests
+    /// but receives no live deltas (it is NOT a stream-closed signal).
+    Subscribed(Option<Receiver<CoordToViewer>>),
+    /// An `Unsubscribe` — stop streaming (drop the delta receiver).
+    Unsubscribed,
+    /// End the session with this reason (a one-shot `Query`, or a write/encode failure).
+    End(ViewerSessionEnd),
+}
+
+/// The viewer dashboard message loop (§9.2). Services inbound requests **and** streams the
+/// dashboard delta fan-out once subscribed, multiplexed with [`tokio::select!`] (both
+/// `Framed::next` and `Receiver::recv` are cancel-safe). The delta receiver is `None` until a
+/// `Subscribe` and is dropped on `Unsubscribe`/session end (the next dashboard tick prunes the
+/// now-closed sender). Returns how it ended.
 async fn viewer_session(
     framed: &mut CoordFramed,
     codec: CodecId,
     ctx: &CoordContext,
 ) -> ViewerSessionEnd {
-    while let Some(item) = framed.next().await {
-        let bytes = match item {
-            Ok(bytes) => bytes,
-            Err(e) => return ViewerSessionEnd::Frame(e),
-        };
-        let msg = match decode_body::<ViewerToCoord>(&bytes, codec) {
-            Ok(msg) => msg,
-            Err(e) => return ViewerSessionEnd::Decode(e),
-        };
-
-        // Each arm computes the reply frame(s); the registry lock is taken only inside the
-        // synchronous helpers and is **never** held across the `.await` send / the Store
-        // round-trip (GetHistory).
-        match msg {
-            // `Subscribe` → one full snapshot now; ongoing deltas are M4 line 78. The
-            // connection stays open to service further requests.
-            ViewerToCoord::Subscribe => {
-                let reply = CoordToViewer::Dashboard {
-                    instances: dashboard_snapshot(ctx),
+    let mut deltas: Option<Receiver<CoordToViewer>> = None;
+    // Every write to the viewer is bounded by this deadline (§7.4/§14): a viewer whose socket
+    // stalls past it is disconnected even while the handler is blocked *in the write* — the
+    // realistic slow-viewer wedge, which the bounded delta queue alone cannot catch. Clamp a
+    // pathological zero to a sane floor (mirroring the daemon ticks' `.max(..)` guards) so a
+    // misconfigured `per_viewer_write_deadline_secs = 0` cannot `timeout(ZERO)` and disconnect
+    // every healthy viewer on their first write.
+    let write_deadline = ctx
+        .config()
+        .per_viewer_write_deadline()
+        .max(std::time::Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            // Inbound: a viewer request frame (or EOF). The future borrows only `framed`; the
+            // `deltas` mutation happens in this body, after the delta future below is dropped.
+            item = framed.next() => {
+                let Some(item) = item else { return ViewerSessionEnd::Eof };
+                let bytes = match item {
+                    Ok(bytes) => bytes,
+                    Err(e) => return ViewerSessionEnd::Frame(e),
                 };
-                if let Err(end) = send_viewer(framed, &reply, codec).await {
-                    return end;
-                }
-            }
-            // `Query` → one-shot snapshot, then close (used to resolve `<name|id>`, §9.2).
-            ViewerToCoord::Query => {
-                let reply = CoordToViewer::Dashboard {
-                    instances: dashboard_snapshot(ctx),
+                let msg = match decode_body::<ViewerToCoord>(&bytes, codec) {
+                    Ok(msg) => msg,
+                    Err(e) => return ViewerSessionEnd::Decode(e),
                 };
-                if let Err(end) = send_viewer(framed, &reply, codec).await {
-                    return end;
-                }
-                return ViewerSessionEnd::QueryComplete;
-            }
-            ViewerToCoord::SetName {
-                req_id,
-                host_id,
-                instance_id,
-                name,
-            } => {
-                let ack = apply_set_name(ctx, host_id, instance_id, name, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
+                match handle_viewer_msg(framed, codec, ctx, msg, write_deadline).await {
+                    ViewerStep::Continue => {}
+                    ViewerStep::Subscribed(rx) => deltas = rx,
+                    ViewerStep::Unsubscribed => deltas = None,
+                    ViewerStep::End(end) => return end,
                 }
             }
-            ViewerToCoord::SetDescription {
-                req_id,
-                host_id,
-                instance_id,
-                description,
-            } => {
-                let ack = apply_set_description(ctx, host_id, instance_id, description, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
+            // Outbound: the next dashboard delta to forward to a subscribed viewer. `None`
+            // means the fan-out hub dropped us for falling too far behind (§7.4 analog) →
+            // close so the viewer reconnects with a fresh subscription. When not subscribed
+            // this arm never fires ([`next_delta`] is `pending`).
+            delta = next_delta(&mut deltas) => {
+                match delta {
+                    Some(d) => {
+                        if let Err(end) = send_viewer(framed, &d, codec, write_deadline).await {
+                            return end;
+                        }
+                    }
+                    None => return ViewerSessionEnd::Lagged,
                 }
             }
-            ViewerToCoord::SetNote {
-                req_id,
-                host_id,
-                instance_id,
-                note,
-            } => {
-                let ack = apply_set_note(ctx, host_id, instance_id, note, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
-                }
-            }
-            ViewerToCoord::SetManualLabel {
-                req_id,
-                host_id,
-                instance_id,
-                label,
-            } => {
-                let ack = apply_set_manual_label(ctx, host_id, instance_id, label, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
-                }
-            }
-            ViewerToCoord::Kill {
-                req_id,
-                host_id,
-                instance_id,
-                force,
-            } => {
-                let ack = apply_kill(ctx, host_id, instance_id, force, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
-                }
-            }
-            ViewerToCoord::Dismiss {
-                req_id,
-                host_id,
-                instance_id,
-            } => {
-                let ack = apply_dismiss(ctx, host_id, instance_id, req_id);
-                if let Err(end) = send_viewer(framed, &ack, codec).await {
-                    return end;
-                }
-            }
-            ViewerToCoord::GetHistory {
-                host_id,
-                instance_id,
-                limit,
-            } => {
-                let events = history_events(ctx, host_id, &instance_id, limit).await;
-                let reply = CoordToViewer::History {
-                    host_id,
-                    instance_id,
-                    events,
-                };
-                if let Err(end) = send_viewer(framed, &reply, codec).await {
-                    return end;
-                }
-            }
-            // No deltas to stop yet (line 78); a no-op until the fan-out lands. No reply
-            // (Unsubscribe carries no `req_id`).
-            ViewerToCoord::Unsubscribe => {}
         }
     }
-    ViewerSessionEnd::Eof
 }
 
-/// Encode a `CoordToViewer` with the negotiated codec and write it as one length-delimited
-/// frame, mapping an encode/write failure to the matching [`ViewerSessionEnd`].
+/// Await the next dashboard delta, or never resolve when the viewer is not subscribed — so the
+/// [`viewer_session`] `select!` is driven solely by inbound frames until a `Subscribe`.
+async fn next_delta(deltas: &mut Option<Receiver<CoordToViewer>>) -> Option<CoordToViewer> {
+    match deltas {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Handle one inbound `VIEWER_COORD` request: compute its reply and send it (each mutating
+/// request a `req_id`-`Ack`, §9.2), returning what the session loop should do next. The
+/// registry lock is taken only inside the synchronous `apply_*`/snapshot helpers and is
+/// **never** held across the `.await` send / the `GetHistory` Store round-trip. Deliberately
+/// does **not** take `deltas` — the `Subscribe`/`Unsubscribe` receiver mutation is returned via
+/// [`ViewerStep`] and applied by the caller (so the inbound future never borrows it).
+async fn handle_viewer_msg(
+    framed: &mut CoordFramed,
+    codec: CodecId,
+    ctx: &CoordContext,
+    msg: ViewerToCoord,
+    write_deadline: std::time::Duration,
+) -> ViewerStep {
+    match msg {
+        // `Subscribe` → one full snapshot now, then stream deltas (§9.2). The snapshot is taken
+        // under the dashboard lock that registers this subscriber, so no delta is missed (see
+        // [`crate::dashboard`]); it is sent before any delta because this body runs to
+        // completion before the loop re-enters `select!`.
+        ViewerToCoord::Subscribe => {
+            let (rx, instances) = ctx.subscribe_dashboard();
+            let reply = CoordToViewer::Dashboard { instances };
+            match send_viewer(framed, &reply, codec, write_deadline).await {
+                Ok(()) => ViewerStep::Subscribed(rx),
+                Err(end) => ViewerStep::End(end),
+            }
+        }
+        // `Query` → one-shot snapshot, then close (used to resolve `<name|id>`, §9.2). A fresh
+        // projection (not a subscription) — `attach`/`kill`/`ls` want current state.
+        ViewerToCoord::Query => {
+            let reply = CoordToViewer::Dashboard {
+                instances: dashboard_snapshot(ctx),
+            };
+            match send_viewer(framed, &reply, codec, write_deadline).await {
+                Ok(()) => ViewerStep::End(ViewerSessionEnd::QueryComplete),
+                Err(end) => ViewerStep::End(end),
+            }
+        }
+        ViewerToCoord::SetName {
+            req_id,
+            host_id,
+            instance_id,
+            name,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_set_name(ctx, host_id, instance_id, name, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::SetDescription {
+            req_id,
+            host_id,
+            instance_id,
+            description,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_set_description(ctx, host_id, instance_id, description, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::SetNote {
+            req_id,
+            host_id,
+            instance_id,
+            note,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_set_note(ctx, host_id, instance_id, note, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::SetManualLabel {
+            req_id,
+            host_id,
+            instance_id,
+            label,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_set_manual_label(ctx, host_id, instance_id, label, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::Kill {
+            req_id,
+            host_id,
+            instance_id,
+            force,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_kill(ctx, host_id, instance_id, force, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::Dismiss {
+            req_id,
+            host_id,
+            instance_id,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_dismiss(ctx, host_id, instance_id, req_id),
+            )
+            .await
+        }
+        ViewerToCoord::GetHistory {
+            host_id,
+            instance_id,
+            limit,
+        } => {
+            let events = history_events(ctx, host_id, &instance_id, limit).await;
+            let reply = CoordToViewer::History {
+                host_id,
+                instance_id,
+                events,
+            };
+            send_or_end(framed, codec, write_deadline, &reply).await
+        }
+        // `Unsubscribe` carries no `req_id` (no reply) — just stop streaming deltas.
+        ViewerToCoord::Unsubscribe => ViewerStep::Unsubscribed,
+    }
+}
+
+/// Send one reply frame, mapping the outcome to a [`ViewerStep`] (continue on success, end on a
+/// write/encode/deadline failure) — the common tail of every request-with-one-reply arm.
+async fn send_or_end(
+    framed: &mut CoordFramed,
+    codec: CodecId,
+    write_deadline: std::time::Duration,
+    reply: &CoordToViewer,
+) -> ViewerStep {
+    match send_viewer(framed, reply, codec, write_deadline).await {
+        Ok(()) => ViewerStep::Continue,
+        Err(end) => ViewerStep::End(end),
+    }
+}
+
+/// Encode a `CoordToViewer` with the negotiated codec and write it as one length-delimited frame,
+/// **bounded by `write_deadline`** (§7.4/§14 per-viewer write deadline). An encode/write failure
+/// maps to the matching [`ViewerSessionEnd`]; a write that stalls past the deadline maps to
+/// [`ViewerSessionEnd::Lagged`] (the viewer's socket is wedged — disconnect so it reconnects).
+/// Bounding the write is what makes the slow-viewer disconnect prompt: a handler blocked here on a
+/// wedged socket would otherwise never observe the fan-out hub dropping its (overflowed) queue.
 async fn send_viewer(
     framed: &mut CoordFramed,
     msg: &CoordToViewer,
     codec: CodecId,
+    write_deadline: std::time::Duration,
 ) -> Result<(), ViewerSessionEnd> {
     let payload = encode_body(msg, codec).map_err(ViewerSessionEnd::Encode)?;
-    framed
-        .send(Bytes::from(payload))
-        .await
-        .map_err(ViewerSessionEnd::Write)?;
-    Ok(())
+    match tokio::time::timeout(write_deadline, framed.send(Bytes::from(payload))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ViewerSessionEnd::Write(e)),
+        Err(_elapsed) => Err(ViewerSessionEnd::Lagged),
+    }
 }
 
 /// The current dashboard snapshot (every registered instance → its `VIEWER_COORD` row). A
@@ -1582,7 +1711,7 @@ mod tests {
                 assert_eq!(instances.len(), 2);
                 let names: Vec<&str> = instances.iter().map(|i| i.name.as_str()).collect();
                 assert!(names.contains(&"alpha") && names.contains(&"beta"));
-                // attention_reason is derived at line 78; the snapshot carries None for now.
+                // Freshly-registered (STARTING + live, no stall hint) → no derived attention (§8.4).
                 assert!(instances.iter().all(|i| i.attention_reason.is_none()));
             }
             other => panic!("expected Dashboard, got {other:?}"),
@@ -1817,6 +1946,7 @@ mod tests {
                 StatusFields {
                     status: Status::Exited,
                     status_summary: None,
+                    stall_hint: None,
                     exit_code: Some(0),
                     exit_reason: Some(ExitReason::NonzeroExit),
                 },
@@ -1865,6 +1995,7 @@ mod tests {
                 StatusFields {
                     status: Status::Exited,
                     status_summary: None,
+                    stall_hint: None,
                     exit_code: Some(0),
                     exit_reason: Some(ExitReason::NonzeroExit),
                 },
@@ -1972,5 +2103,417 @@ mod tests {
         }
         drop(v);
         vhandle.await.unwrap();
+    }
+
+    // --- M4 line 78: dashboard delta fan-out (§9.2). The daemon's periodic tick is not
+    //     running in these unit tests, so each drives one tick explicitly via
+    //     `ctx.dashboard_broadcast(..)` for determinism (no real timers). A subscriber is
+    //     registered by the time its initial `Dashboard` snapshot is received, so a tick driven
+    //     after that snapshot always observes it.
+
+    const REFRESH: u64 = crate::dashboard::LAST_ACTIVITY_REFRESH_MS;
+
+    fn status_fields(
+        status: Status,
+        stall_hint: Option<crawmux_core::wire::StallHint>,
+    ) -> StatusFields {
+        StatusFields {
+            status,
+            status_summary: None,
+            stall_hint,
+            exit_code: None,
+            exit_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_then_a_registration_streams_instance_added() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        // The initial snapshot is empty (nothing registered yet) — and confirms we are now
+        // subscribed (the snapshot is sent after `subscribe_dashboard` registers us).
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { instances } if instances.is_empty()
+        ));
+
+        // Register an instance, then drive one dashboard tick → an InstanceAdded delta.
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceAdded { info } => assert_eq!(info.name, "alpha"),
+            other => panic!("expected InstanceAdded, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_changes_between_ticks_coalesces_to_one_update() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { instances } if instances.len() == 1
+        ));
+
+        // Two status changes BETWEEN ticks (Starting → Working → Idle); one tick must collapse
+        // them to a single InstanceUpdated carrying the LATEST state (§9.2 coalescing).
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            reg.apply_status(&key, 1, status_fields(Status::Working, None), 2000);
+            reg.apply_status(&key, 1, status_fields(Status::Idle, None), 2100);
+        }
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceUpdated { info } => {
+                assert_eq!(
+                    info.status,
+                    Status::Idle,
+                    "the latest state, not the intermediate Working"
+                );
+                assert_eq!(
+                    info.attention_reason,
+                    Some(crawmux_core::status::AttentionReason::Idle),
+                    "the AttentionModel derivation flows into the delta"
+                );
+            }
+            other => panic!("expected one InstanceUpdated, got {other:?}"),
+        }
+
+        // No SECOND delta was queued by the burst: a following request's `Ack` is the next frame
+        // (a stray InstanceUpdated would arrive before it).
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetNote {
+                req_id: ReqId(1),
+                host_id: key.0,
+                instance_id: iid(),
+                note: "n".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                vrecv(&mut v).await,
+                CoordToViewer::Ack {
+                    req_id: ReqId(1),
+                    ok: true,
+                    ..
+                }
+            ),
+            "the burst coalesced to exactly one update (no duplicate before the Ack)"
+        );
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stall_hint_streams_an_attention_change() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        // Make it WORKING first so the only change driving the next update is the stall hint.
+        ctx.registry().lock().unwrap().apply_status(
+            &key,
+            1,
+            status_fields(Status::Working, None),
+            1500,
+        );
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { .. }
+        ));
+
+        // A `denied` stall hint arrives → attention_reason becomes `denied` (§8.4) → InstanceUpdated.
+        ctx.registry().lock().unwrap().apply_status(
+            &key,
+            1,
+            status_fields(Status::Working, Some(crawmux_core::wire::StallHint::Denied)),
+            2000,
+        );
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceUpdated { info } => {
+                assert_eq!(info.status, Status::Working);
+                assert_eq!(
+                    info.attention_reason,
+                    Some(crawmux_core::status::AttentionReason::Denied)
+                );
+            }
+            other => panic!("expected InstanceUpdated, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deregistering_an_instance_streams_instance_removed() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { instances } if instances.len() == 1
+        ));
+
+        // The instance leaves the Registry → an InstanceRemoved delta on the next tick.
+        ctx.registry().lock().unwrap().deregister(&key, 1);
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceRemoved {
+                host_id,
+                instance_id,
+            } => {
+                assert_eq!(host_id, key.0);
+                assert_eq!(instance_id, iid());
+            }
+            other => panic!("expected InstanceRemoved, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_subscribed_viewer_still_services_requests() {
+        // The delta stream and the request/reply path coexist on the one connection.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { .. }
+        ));
+
+        // A mutating request is still Ack'd while subscribed...
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetNote {
+                req_id: ReqId(7),
+                host_id: key.0,
+                instance_id: iid(),
+                note: "flaky".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(7),
+                ok: true,
+                ..
+            }
+        ));
+        // ...and the edit then surfaces as a delta on the next tick.
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceUpdated { info } => {
+                assert_eq!(info.note.as_deref(), Some("flaky"))
+            }
+            other => panic!("expected InstanceUpdated, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_activity_only_churn_is_not_streamed_within_the_window() {
+        // §9.2: a heartbeat that bumps only `last_activity_at` must not stream an update within
+        // the refresh window (it would otherwise drive a per-tick storm at the ≥50-session scale).
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("alpha"), 1000);
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Dashboard { .. }
+        ));
+
+        // A heartbeat bumps `last_seen` (→ last_activity_at) only; a tick a moment later (well
+        // within REFRESH) must suppress it.
+        ctx.registry().lock().unwrap().touch(&key, 1, 9_999_999);
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+
+        // Prove nothing was streamed: a following request's Ack is the next frame.
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetNote {
+                req_id: ReqId(3),
+                host_id: key.0,
+                instance_id: iid(),
+                note: "x".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                vrecv(&mut v).await,
+                CoordToViewer::Ack {
+                    req_id: ReqId(3),
+                    ok: true,
+                    ..
+                }
+            ),
+            "a last_activity-only bump within the refresh window must not stream a delta"
+        );
+        drop(v);
+        vhandle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_joiner_does_not_get_a_phantom_row() {
+        // Dual-review regression (MAJOR): a late joiner (Subscribe while another viewer is
+        // already subscribed) must receive deltas against a baseline that EQUALS its snapshot, so
+        // an instance added-then-removed across its subscribe still yields an InstanceRemoved.
+        // The bug was: the late joiner's snapshot was a fresh projection but its diffs ran against
+        // the stale global baseline, so a revert-to-baseline produced no delta → a phantom row.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+
+        // Viewer A subscribes first, to an empty dashboard.
+        let (mut va, vah) = spawn_viewer(&ctx);
+        vsend(&mut va, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut va).await,
+            CoordToViewer::Dashboard { instances } if instances.is_empty()
+        ));
+
+        // An instance appears — but NO tick runs yet, so the global baseline still lacks it.
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("ghost"), 1000);
+
+        // Viewer B subscribes now (a late joiner). Its snapshot includes the instance, and the
+        // fix advances the baseline to current (so A also gets InstanceAdded).
+        let (mut vb, vbh) = spawn_viewer(&ctx);
+        vsend(&mut vb, &ViewerToCoord::Subscribe).await;
+        match vrecv(&mut vb).await {
+            CoordToViewer::Dashboard { instances } => {
+                assert_eq!(
+                    instances.len(),
+                    1,
+                    "B's snapshot includes the late-added instance"
+                );
+            }
+            other => panic!("expected Dashboard, got {other:?}"),
+        }
+
+        // The instance is removed before any further tick.
+        ctx.registry().lock().unwrap().deregister(&key, 1);
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+
+        // B MUST receive InstanceRemoved (no phantom). With the pre-fix baseline asymmetry B's
+        // diff would have been absent-vs-absent → nothing, leaving B's snapshot row forever.
+        match vrecv(&mut vb).await {
+            CoordToViewer::InstanceRemoved {
+                host_id,
+                instance_id,
+            } => {
+                assert_eq!(host_id, key.0);
+                assert_eq!(instance_id, iid());
+            }
+            other => panic!("late joiner must get InstanceRemoved, not a phantom; got {other:?}"),
+        }
+        drop(va);
+        drop(vb);
+        vah.await.unwrap();
+        vbh.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_subscribers_both_receive_a_delta() {
+        // §9.2 'broadcasts to EVERY subscriber' end-to-end: two live viewers each receive the
+        // same InstanceAdded after one tick.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (mut va, vah) = spawn_viewer(&ctx);
+        let (mut vb, vbh) = spawn_viewer(&ctx);
+        vsend(&mut va, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut va).await,
+            CoordToViewer::Dashboard { .. }
+        ));
+        vsend(&mut vb, &ViewerToCoord::Subscribe).await;
+        assert!(matches!(
+            vrecv(&mut vb).await,
+            CoordToViewer::Dashboard { .. }
+        ));
+
+        let key: InstanceKey = (HostId::generate(), iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("shared"), 1000);
+        ctx.dashboard_broadcast(ctx.now_ms(), REFRESH);
+
+        for v in [&mut va, &mut vb] {
+            match vrecv(v).await {
+                CoordToViewer::InstanceAdded { info } => assert_eq!(info.name, "shared"),
+                other => panic!("each subscriber must receive InstanceAdded, got {other:?}"),
+            }
+        }
+        drop(va);
+        drop(vb);
+        vah.await.unwrap();
+        vbh.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_viewer_times_out_on_a_wedged_socket() {
+        // Dual-review regression (MAJOR): a viewer whose socket is wedged (peer not reading) must
+        // be disconnected even while the handler is blocked IN the write — the per-viewer write
+        // deadline. A large (in-cap) frame the unread client cannot absorb stalls the write past a
+        // short deadline → Lagged.
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut sv = frame(server);
+        let big = "x".repeat(3 * 1024 * 1024); // ~3 MiB < COORD_MAX_FRAME, but >> the socket buffer
+        let msg = CoordToViewer::Ack {
+            req_id: ReqId(1),
+            ok: true,
+            message: Some(big),
+        };
+        // The client never reads → the write cannot complete → the deadline fires → Lagged.
+        let r = send_viewer(
+            &mut sv,
+            &msg,
+            CodecId::Postcard,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            matches!(r, Err(ViewerSessionEnd::Lagged)),
+            "a write stalled past the deadline closes the viewer (got {r:?})"
+        );
+        drop(client);
     }
 }

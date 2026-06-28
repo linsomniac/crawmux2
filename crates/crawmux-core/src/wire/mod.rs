@@ -91,6 +91,10 @@ pub enum StallHint {
     Error,
     /// Hooks are not firing for a recognized Claude session.
     Degraded,
+    /// A still-WORKING session whose tool call was auto-denied (a `PermissionDenied`
+    /// hook in `auto` mode, §8.2) — a soft note, **not** a status change (the model may
+    /// continue/retry); the Coordinator derives `attention_reason = denied` (§8.4).
+    Denied,
 }
 
 /// Why a session exited (§13). A **closed, sanitized enum** — never free text —
@@ -306,6 +310,7 @@ mod tests {
         assert_eq!(idx(&StallHint::Stalled), 0);
         assert_eq!(idx(&StallHint::Error), 1);
         assert_eq!(idx(&StallHint::Degraded), 2);
+        assert_eq!(idx(&StallHint::Denied), 3);
         assert_eq!(idx(&ExitReason::ExecFailed), 0);
         assert_eq!(idx(&ExitReason::Signal), 1);
         assert_eq!(idx(&ExitReason::NonzeroExit), 2);

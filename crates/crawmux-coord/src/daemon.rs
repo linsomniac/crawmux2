@@ -248,6 +248,7 @@ fn run_daemon(
         // are idempotent and detached — abandoned on the process `exit` at shutdown.
         spawn_liveness_tick(Arc::clone(&ctx));
         spawn_reconciler(Arc::clone(&ctx), runtime_dir);
+        spawn_dashboard_tick(Arc::clone(&ctx));
         serve_accept_loop(listener, ctx, shutdown).await;
         // Unlink our socket BEFORE releasing the flock, so a replacement that is polling
         // for the freed lock binds a fresh socket rather than racing our stale one.
@@ -280,6 +281,27 @@ fn spawn_liveness_tick(ctx: Arc<CoordContext>) {
             if let Ok(mut reg) = ctx.registry().lock() {
                 reg.recompute_liveness(now, hb_ms, missed, grace_ms, started);
             }
+        }
+    });
+}
+
+/// Spawn the §9.2 **dashboard tick**: every
+/// [`DASHBOARD_TICK`](crate::dashboard::DASHBOARD_TICK), diff the Registry projection against
+/// the dashboard fan-out baseline and broadcast coalesced `InstanceAdded`/`InstanceUpdated`/
+/// `InstanceRemoved` deltas to every subscribed viewer (each row's `attention_reason` is the
+/// §8.4 AttentionModel's derivation). A burst of changes to one instance between ticks
+/// collapses to one update; `last_activity_at`-only churn is rate-limited
+/// ([`LAST_ACTIVITY_REFRESH_MS`](crate::dashboard::LAST_ACTIVITY_REFRESH_MS)). A no-op while no
+/// viewer is subscribed. Detached: it loops until the process `exit`s at shutdown.
+fn spawn_dashboard_tick(ctx: Arc<CoordContext>) {
+    let refresh_min_ms = crate::dashboard::LAST_ACTIVITY_REFRESH_MS;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(crate::dashboard::DASHBOARD_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = ctx.now_ms();
+            ctx.dashboard_broadcast(now, refresh_min_ms);
         }
     });
 }

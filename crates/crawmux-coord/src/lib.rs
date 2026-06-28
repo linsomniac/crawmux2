@@ -20,18 +20,25 @@
 //! (`SetName`/`SetDescription`/`SetNote`/`SetManualLabel`/`Kill`/`Dismiss`, each `req_id`-
 //! `Ack`'d), `GetHistory`, and the initial `Subscribe`/`Query` `Dashboard` snapshot
 //! ([`viewmap`]), delivering `ApplyMetadata`/`Terminate`/`FinalizeExited` to the owning host
-//! over the new coordinator→host push channel. Still to come: the AttentionModel + dashboard
-//! delta fan-out (line 78), the clock-domain formalization (line 79), and the host-side
-//! `CoordinatorClient` (line 80).
+//! over the new coordinator→host push channel; and the **AttentionModel + dashboard delta
+//! fan-out** (line 78) — [`attention::derive`] maps `(status, liveness, stall-hint)` to the
+//! closed §8.4 `attention_reason` set, and the [`dashboard`] hub diffs the Registry on the
+//! Coordinator's dashboard tick and streams coalesced `InstanceAdded`/`InstanceUpdated`/
+//! `InstanceRemoved` deltas to every subscribed viewer. Still to come: the clock-domain
+//! formalization (line 79) and the host-side `CoordinatorClient` (line 80).
 //!
 //! Unsafe is denied crate-wide; the only exception is the fn-scoped §5.4/§4.5 detach in
 //! [`daemon::detach_and_serve`], which calls the `unsafe` double-fork.
 #![deny(unsafe_code)]
 
 #[cfg(unix)]
+pub mod attention;
+#[cfg(unix)]
 pub mod context;
 #[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
+pub mod dashboard;
 #[cfg(unix)]
 pub mod election;
 #[cfg(unix)]

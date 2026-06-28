@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use crawmux_core::ids::InstanceId;
 use crawmux_core::status::{Liveness, Status, StatusSummary};
-use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId};
+use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId, StallHint};
 
 /// A unique id assigned to each accepted `HOST_COORD` control connection, so a
 /// reservation/registration can be bound to *the connection that owns it* — the basis
@@ -104,6 +104,11 @@ pub struct InstanceRecord {
     // --- status (from `StatusUpdate`) ---
     pub status: Status,
     pub status_summary: Option<StatusSummary>,
+    /// The latest host-supplied stall hint (§8.4), from which the Coordinator derives
+    /// `attention_reason` ([`crate::attention::derive`], M4 line 78). Current-state only:
+    /// each `StatusUpdate` overwrites it (a host that clears the condition sends `None`).
+    /// Transient/in-memory — never persisted (like [`Self::liveness`], §12).
+    pub stall_hint: Option<StallHint>,
     pub exit_code: Option<i32>,
     pub exit_reason: Option<ExitReason>,
 
@@ -175,6 +180,10 @@ pub struct RegisterFields {
 pub struct StatusFields {
     pub status: Status,
     pub status_summary: Option<StatusSummary>,
+    /// The host-supplied stall hint (§8.4) → Coordinator-derived `attention_reason`. Current
+    /// state, so it **overwrites** the record's hint each update (including to `None` when the
+    /// host clears the condition).
+    pub stall_hint: Option<StallHint>,
     /// Carried on `EXITED` (§9.1); `None` leaves a previously-set exit code intact.
     pub exit_code: Option<i32>,
     pub exit_reason: Option<ExitReason>,
@@ -465,6 +474,9 @@ impl Registry {
             manual_label: existing.as_ref().and_then(|r| r.manual_label.clone()),
             status: existing.as_ref().map_or(Status::Starting, |r| r.status),
             status_summary: existing.as_ref().and_then(|r| r.status_summary.clone()),
+            // Preserve a prior in-flight hint across a re-establish (the host re-sends its
+            // current status on reconnect anyway); a fresh registration starts with none.
+            stall_hint: existing.as_ref().and_then(|r| r.stall_hint),
             exit_code: existing.as_ref().and_then(|r| r.exit_code),
             exit_reason: existing.as_ref().and_then(|r| r.exit_reason),
             // A (re-)`Register` is fresh contact → Live, and clears the seeded
@@ -501,6 +513,9 @@ impl Registry {
             }
             rec.status = fields.status;
             rec.status_summary = fields.status_summary;
+            // The stall hint is current-state: overwrite it (incl. clearing to `None`), so a
+            // resolved condition stops driving `attention_reason` (§8.4, M4 line 78).
+            rec.stall_hint = fields.stall_hint;
             // A `None` exit field does not clear a previously-set one (EXITED is terminal
             // per §5.5/§8, so a later running-status update never legitimately reverts it).
             if fields.exit_code.is_some() {
@@ -668,6 +683,9 @@ impl Registry {
                 manual_label: p.manual_label,
                 status: p.status,
                 status_summary: None,
+                // Stall hints are transient (§12) — never persisted, so a seeded record
+                // carries none until its host reconnects and re-sends status.
+                stall_hint: None,
                 exit_code: p.exit_code,
                 exit_reason: p.exit_reason,
                 // Within the restart grace a seeded record reads Live; the first liveness
@@ -840,6 +858,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: None,
+                stall_hint: None,
                 exit_code: Some(0),
                 exit_reason: None,
             },
@@ -1018,6 +1037,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: Some(StatusSummary::Exited),
+                stall_hint: None,
                 exit_code: Some(3),
                 exit_reason: Some(ExitReason::NonzeroExit),
             },
@@ -1034,6 +1054,7 @@ mod tests {
             StatusFields {
                 status: Status::Working,
                 status_summary: None,
+                stall_hint: None,
                 exit_code: None,
                 exit_reason: None,
             },
@@ -1214,6 +1235,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: None,
+                stall_hint: None,
                 exit_code: Some(0),
                 exit_reason: Some(ExitReason::NonzeroExit),
             },
@@ -1304,6 +1326,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: None,
+                stall_hint: None,
                 exit_code: Some(0),
                 exit_reason: Some(ExitReason::NonzeroExit),
             },
@@ -1346,6 +1369,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: None,
+                stall_hint: None,
                 exit_code: Some(9),
                 exit_reason: None,
             },

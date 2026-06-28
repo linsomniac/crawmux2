@@ -10,12 +10,14 @@
 //! displayed/ordered. The §79 mapping is formalized + asserted at line 79; line 77 already
 //! follows it here so the dashboard is correct from the start.
 //!
-//! **`attention_reason` is left `None`:** deriving it from `(status, liveness, stall-hint)`
-//! over the closed §8.4 set is the AttentionModel (M4 line 78). Until then the dashboard
-//! carries the raw `status`/`liveness`/`status_summary` and no derived attention.
+//! **`attention_reason`** is the **AttentionModel**'s derivation from
+//! `(status, liveness, stall-hint)` over the closed §8.4 set ([`crate::attention::derive`],
+//! M4 line 78), recomputed on every projection so a dashboard row always reflects the
+//! record's current attention.
 
 use crawmux_core::wire::viewer_coord::InstanceInfo;
 
+use crate::attention;
 use crate::registry::InstanceRecord;
 
 /// Project one [`InstanceRecord`] into its `VIEWER_COORD` dashboard row ([`InstanceInfo`]).
@@ -36,8 +38,8 @@ pub fn instance_info(rec: &InstanceRecord) -> InstanceInfo {
         status: rec.status,
         liveness: rec.liveness,
         status_summary: rec.status_summary.clone(),
-        // Derived by the AttentionModel (§8.4, M4 line 78).
-        attention_reason: None,
+        // Derived by the AttentionModel from (status, liveness, stall-hint), §8.4.
+        attention_reason: attention::derive(rec.status, rec.liveness, rec.stall_hint),
         exit_code: rec.exit_code,
         // §79: display/order by the Coordinator clock, not the host-authored timestamps.
         last_activity_at: rec.last_seen,
@@ -51,8 +53,8 @@ mod tests {
     use super::*;
     use crate::registry::{RegisterFields, Registry, StatusFields};
     use crawmux_core::ids::InstanceId;
-    use crawmux_core::status::{Liveness, Status, StatusSummary};
-    use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId};
+    use crawmux_core::status::{AttentionReason, Liveness, Status, StatusSummary};
+    use crawmux_core::wire::{ArgvRepr, AttachEndpoint, ExitReason, HostId, StallHint};
     use uuid::Uuid;
 
     fn fields() -> RegisterFields {
@@ -85,6 +87,7 @@ mod tests {
             StatusFields {
                 status: Status::Working,
                 status_summary: Some(StatusSummary::Working),
+                stall_hint: None,
                 exit_code: None,
                 exit_reason: None,
             },
@@ -104,7 +107,8 @@ mod tests {
         assert_eq!(info.status, Status::Working);
         assert_eq!(info.liveness, Liveness::Live);
         assert_eq!(info.status_summary, Some(StatusSummary::Working));
-        assert_eq!(info.attention_reason, None, "derived at line 78");
+        // A healthy WORKING + live host with no stall hint needs no attention (§8.4).
+        assert_eq!(info.attention_reason, None);
         // §79: Coordinator-stamped clock, NOT the host-authored started_at.
         assert_eq!(info.started_at, 1_000, "started_at = first_seen");
         assert_eq!(info.last_activity_at, 1_500, "last_activity_at = last_seen");
@@ -126,6 +130,7 @@ mod tests {
             StatusFields {
                 status: Status::Exited,
                 status_summary: Some(StatusSummary::Exited),
+                stall_hint: None,
                 exit_code: Some(3),
                 exit_reason: Some(ExitReason::NonzeroExit),
             },
@@ -134,5 +139,32 @@ mod tests {
         let info = instance_info(r.get(&key).unwrap());
         assert_eq!(info.status, Status::Exited);
         assert_eq!(info.exit_code, Some(3));
+        // The AttentionModel derives `exited` for a terminal record (§8.4).
+        assert_eq!(info.attention_reason, Some(AttentionReason::Exited));
+    }
+
+    #[test]
+    fn instance_info_derives_attention_from_the_stall_hint() {
+        // End-to-end: a host `denied` stall hint stored on the record surfaces as the
+        // derived `attention_reason = denied` on the projected dashboard row (§8.4, line 78).
+        let mut r = Registry::new();
+        let host = HostId::from_uuid(Uuid::from_u128(3));
+        let key = (host, InstanceId::parse("ABCDEFGH").unwrap());
+        r.register(&key, 1, fields(), 1_000);
+        r.apply_status(
+            &key,
+            1,
+            StatusFields {
+                status: Status::Working,
+                status_summary: Some(StatusSummary::Denied),
+                stall_hint: Some(StallHint::Denied),
+                exit_code: None,
+                exit_reason: None,
+            },
+            1_500,
+        );
+        let info = instance_info(r.get(&key).unwrap());
+        assert_eq!(info.status, Status::Working);
+        assert_eq!(info.attention_reason, Some(AttentionReason::Denied));
     }
 }

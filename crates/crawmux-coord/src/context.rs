@@ -4,19 +4,22 @@
 //! allow-lists + the in-memory [`Registry`]. The SQLite Store, AttentionModel, and
 //! Reconciler (M4 lines 72–78) hang off [`CoordContext`] as they land.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crawmux_core::config::Config;
 use crawmux_core::wire::host_coord::CoordToHost;
+use crawmux_core::wire::viewer_coord::{CoordToViewer, InstanceInfo};
 use crawmux_proto::{ChannelId, CodecId};
 
-use crate::registry::{ConnId, PersistedInstance, Registry};
+use crate::dashboard::{DashboardState, DASHBOARD_SUBSCRIBER_BOUND};
+use crate::registry::{ConnId, InstanceKey, PersistedInstance, Registry};
 use crate::store_task::StoreHandle;
+use crate::viewmap;
 
 /// The channels the Coordinator serves on `coord.sock` (§5.2): host control
 /// (`HOST_COORD`) and the viewer dashboard (`VIEWER_COORD`). A `Hello` on any other
@@ -76,6 +79,15 @@ pub struct CoordContext {
     /// cannot make queued pushes grow unbounded — [`Self::push_to_host`] `try_send`s and fails
     /// fast when the queue is full.
     host_senders: Mutex<HashMap<ConnId, Sender<CoordToHost>>>,
+    /// The **dashboard delta fan-out** state (§9.2, M4 line 78): the single global
+    /// last-broadcast baseline + the live `VIEWER_COORD` subscriber senders. The dashboard
+    /// tick ([`crate::daemon`]) diffs the Registry projection against the baseline and
+    /// broadcasts coalesced `InstanceAdded`/`InstanceUpdated`/`InstanceRemoved` deltas here;
+    /// a subscribing viewer ([`Self::subscribe_dashboard`]) registers its sender. **Lock
+    /// order is dashboard → registry** (both [`Self::dashboard_broadcast`] and
+    /// [`Self::subscribe_dashboard`] project the Registry while holding this lock, so a
+    /// subscribe never interleaves with a broadcast and the two can never deadlock).
+    dashboard: Mutex<DashboardState>,
 }
 
 impl CoordContext {
@@ -104,6 +116,7 @@ impl CoordContext {
             active_connections: AtomicU64::new(0),
             store,
             host_senders: Mutex::new(HashMap::new()),
+            dashboard: Mutex::new(DashboardState::default()),
         }
     }
 
@@ -178,6 +191,86 @@ impl CoordContext {
             Some(tx) => tx.try_send(msg).is_ok(),
             None => false,
         }
+    }
+
+    /// Project the current Registry into dashboard rows, keyed by `(host_id, instance_id)` —
+    /// the source for both the initial `Subscribe` snapshot and each dashboard-tick diff (§9.2).
+    /// Applies the §8.4 AttentionModel + §79 clock via [`viewmap::instance_info`]. A poisoned
+    /// registry mutex degrades to an empty projection.
+    fn current_dashboard_infos(&self) -> BTreeMap<InstanceKey, InstanceInfo> {
+        match self.registry.lock() {
+            Ok(reg) => reg
+                .records()
+                .map(|r| {
+                    (
+                        (r.host_id, r.instance_id.clone()),
+                        viewmap::instance_info(r),
+                    )
+                })
+                .collect(),
+            Err(_) => BTreeMap::new(),
+        }
+    }
+
+    /// Subscribe a viewer to the dashboard delta stream (§9.2, M4 line 78). Returns the receiver
+    /// the viewer drains onto its socket (or `None` on a degraded path — the viewer then still
+    /// serves requests but gets no live deltas) **and** the initial `Dashboard` snapshot to send
+    /// first.
+    ///
+    /// The **same** `current` projection is used to (a) advance the fan-out baseline (emitting the
+    /// catch-up deltas to the already-subscribed viewers) and (b) form this viewer's snapshot — so
+    /// the snapshot equals the baseline that will drive its subsequent diffs, for **every**
+    /// subscriber (not just the first). That is the no-miss invariant ([`crate::dashboard`]): it is
+    /// why a late joiner can never be left with a phantom row from a change that reverts to the
+    /// baseline value before the next tick. All of this happens under the dashboard lock (held
+    /// across the registry projection — lock order dashboard → registry, matching
+    /// [`Self::dashboard_broadcast`]) so no broadcast interleaves. A poisoned dashboard mutex
+    /// degrades to `(None, empty snapshot)`.
+    pub fn subscribe_dashboard(&self) -> (Option<Receiver<CoordToViewer>>, Vec<InstanceInfo>) {
+        let now = self.now_ms();
+        let Ok(mut dash) = self.dashboard.lock() else {
+            // Degrade: no live deltas, and signal "not subscribed" (return `None`) rather than a
+            // pre-closed receiver — the viewer keeps serving requests (the documented contract).
+            // Still hand back a current one-shot snapshot: the projection needs only the registry
+            // lock, independent of the (poisoned) dashboard lock.
+            return (None, self.current_dashboard_infos().into_values().collect());
+        };
+        // Reap any senders whose viewer already vanished before they receive the catch-up below.
+        dash.prune_closed();
+        // Lock order dashboard → registry: projecting while holding the dashboard lock serializes
+        // this against the tick's broadcast.
+        let current = self.current_dashboard_infos();
+        // Bring the baseline (and the existing subscribers) EXACTLY up to `current` before
+        // admitting the newcomer, so its snapshot equals the baseline driving its diffs. The
+        // newcomer is pushed AFTER the broadcast, so it gets the snapshot — not the catch-up.
+        // `refresh_min_ms = 0` forces a full advance (no last_activity rate-limit at subscribe).
+        let deltas = dash.compute_deltas(&current, now, 0);
+        dash.broadcast(&deltas);
+        let (tx, rx) = mpsc::channel(DASHBOARD_SUBSCRIBER_BOUND);
+        dash.push_subscriber(tx);
+        (Some(rx), current.into_values().collect())
+    }
+
+    /// The dashboard tick (§9.2, M4 line 78): diff the current Registry projection against the
+    /// fan-out baseline and broadcast the coalesced deltas to every subscriber, advancing the
+    /// baseline. Reaps disconnected viewers first, then a no-op when no viewer remains subscribed
+    /// (the registry projection is skipped). `refresh_min_ms` rate-limits `last_activity_at`-only
+    /// churn. Driven by [`crate::daemon`] every [`DASHBOARD_TICK`](crate::dashboard::DASHBOARD_TICK).
+    pub fn dashboard_broadcast(&self, now: u64, refresh_min_ms: u64) {
+        let Ok(mut dash) = self.dashboard.lock() else {
+            return;
+        };
+        // Reap closed senders BEFORE the idle check — without this a viewer that disconnects during
+        // a quiet dashboard (no deltas to trigger `broadcast`'s prune) would keep the tick busy
+        // forever and leak a `Sender` per connect/disconnect cycle.
+        dash.prune_closed();
+        if dash.is_idle() {
+            return; // no live subscribers → skip the projection + diff entirely
+        }
+        // Lock order dashboard → registry (registry held only for the projection below).
+        let current = self.current_dashboard_infos();
+        let deltas = dash.compute_deltas(&current, now, refresh_min_ms);
+        dash.broadcast(&deltas);
     }
 
     /// Seed the Registry from durable persistence at startup (§12/§5.5 restart-load),
