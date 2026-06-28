@@ -11,6 +11,10 @@ pub mod coordinator;
 #[cfg(unix)]
 pub mod coord_client;
 
+// The steady-state host↔Coordinator session loop (M4 line 80 / §4.2/§5.5/§11.4).
+#[cfg(unix)]
+pub mod session;
+
 // The §4.4 post-fork launch flow (Supervisor; M2 line 56).
 #[cfg(unix)]
 pub mod supervisor;

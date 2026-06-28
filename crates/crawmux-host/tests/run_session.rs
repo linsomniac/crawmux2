@@ -1,0 +1,492 @@
+//! M4 line-80 (slice 2) integration test: the host **steady-state `run_session` loop** driven
+//! against a genuine in-process Coordinator (`serve_accept_loop`) + a **real spawned child**.
+//!
+//! Proves the live reactions: an operator `Terminate` runs the §4.5 teardown and reports
+//! `EXITED`; a natural child exit reports `EXITED` with its code; `FinalizeExited` unlinks the
+//! runtime files and ends the session; an `ApplyMetadata` edit is adopted and survives a
+//! reconnect; a shutdown signal cleanly `Deregister`s. `crawmux-coord` is a unix-gated
+//! dev-dependency only.
+//!
+//! `supervisor::launch` binds the instance socket via the §13 `safe_bind` ancestor walk, so —
+//! like the coord on-disk tests — these anchor under a validated `$XDG_RUNTIME_DIR` (the system
+//! tempdir is 1777 and fails the walk) and SKIP if it is absent or insecure.
+
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crawmux_coord::{serve_accept_loop, CoordContext};
+use crawmux_core::config::{Config, Size};
+use crawmux_core::status::Status;
+use crawmux_core::wire::host_coord::CoordToHost;
+use crawmux_core::wire::HostId;
+use crawmux_host::coord_client::CoordinatorConn;
+use crawmux_host::session::{run_session, SessionConfig, SessionOutcome};
+use crawmux_host::supervisor::{launch, LaunchSpec, RunningSession};
+use crawmux_proto::CodecId;
+use tokio::net::UnixListener;
+
+/// A unique 0700 runtime dir under a *validated* `$XDG_RUNTIME_DIR`; removed on drop.
+struct RtGuard {
+    root: PathBuf,
+}
+impl RtGuard {
+    fn new(tag: &str) -> Option<Self> {
+        let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        crawmux_core::fsval::validate_dir(&base).ok()?;
+        let root = base.join(format!("crawmux-rs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).ok()?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok()?;
+        Some(Self { root })
+    }
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+impl Drop for RtGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+macro_rules! rt_or_skip {
+    ($tag:expr) => {
+        match RtGuard::new($tag) {
+            Some(r) => r,
+            None => {
+                eprintln!("skip: no secure $XDG_RUNTIME_DIR for the run_session test");
+                return;
+            }
+        }
+    };
+}
+
+/// Bind a Coordinator accept loop on `sock`; return the shared context for inspection/pushes.
+fn spawn_coord(sock: &Path) -> Arc<CoordContext> {
+    let listener = UnixListener::bind(sock).expect("bind coord.sock");
+    let ctx = Arc::new(CoordContext::new(Config::default()));
+    let ctx_for_loop = Arc::clone(&ctx);
+    tokio::spawn(async move {
+        serve_accept_loop(listener, ctx_for_loop, std::future::pending::<()>()).await;
+    });
+    ctx
+}
+
+/// A Coordinator running on its **own thread + runtime**, so [`shutdown`](Self::shutdown) can
+/// drop that runtime — aborting its per-connection tasks and **closing the host's connection**
+/// (which a same-runtime detached task cannot be made to do from a test). This simulates a
+/// Coordinator process death, the trigger for the host's reconnect.
+struct SpawnedCoord {
+    ctx: Arc<CoordContext>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpawnedCoord {
+    fn spawn(sock: &Path) -> Self {
+        let std_listener = std::os::unix::net::UnixListener::bind(sock).expect("bind coord.sock");
+        std_listener.set_nonblocking(true).unwrap();
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let ctx_for_loop = Arc::clone(&ctx);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = UnixListener::from_std(std_listener).unwrap();
+                serve_accept_loop(listener, ctx_for_loop, async {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            // `rt` drops here → its connection tasks abort → the host's connection closes.
+        });
+        Self {
+            ctx,
+            shutdown: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for SpawnedCoord {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition not met within the timeout: {what}");
+}
+
+fn spec(rt: &Path, host_id: HostId, program: &str, args: &[&str]) -> LaunchSpec {
+    LaunchSpec {
+        runtime_dir: rt.to_path_buf(),
+        host_id,
+        host_label: "laptop".into(),
+        program: program.into(),
+        args: args.iter().map(OsString::from).collect(),
+        cwd: "/tmp".into(),
+        name: "build".into(),
+        description: "the session".into(),
+        size: Size { cols: 80, rows: 24 },
+        persist_argv: false,
+        claude_program: "claude".into(),
+        reserve_max_attempts: 16,
+        kill_grace: Duration::from_secs(5),
+    }
+}
+
+fn fast_config() -> SessionConfig {
+    SessionConfig {
+        heartbeat: Duration::from_millis(100),
+    }
+}
+
+fn pid_alive(pid: i32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
+/// Launch a real child + connect a real client against a fresh Coordinator on `sock`.
+async fn launch_session(
+    rt: &Path,
+    sock: &Path,
+    host_id: HostId,
+    program: &str,
+    args: &[&str],
+) -> (CoordinatorConn, RunningSession) {
+    let mut conn = CoordinatorConn::connect(sock, CodecId::Postcard, Duration::from_secs(5))
+        .await
+        .expect("connect");
+    let session = launch(&spec(rt, host_id, program, args), &mut conn)
+        .await
+        .expect("launch");
+    (conn, session)
+}
+
+#[tokio::test]
+async fn an_operator_terminate_reaps_the_child_then_finalize_ends_the_session() {
+    let rt = rt_or_skip!("term");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+    let child_pid = session.child.id() as i32;
+    let descriptor = session.descriptor_path.clone();
+    let attach = session.attach_path.clone();
+    let initial_last_seen = ctx.registry().lock().unwrap().get(&key).unwrap().last_seen;
+
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        std::future::pending::<()>(),
+    ));
+
+    // Heartbeats flow: last_seen advances past the register stamp.
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || c.registry().lock().unwrap().get(&k).unwrap().last_seen > initial_last_seen,
+        "heartbeats advance last_seen",
+    )
+    .await;
+
+    // Operator Kill → Terminate push → §4.5 teardown → EXITED (the child is reaped).
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(
+        host_conn,
+        CoordToHost::Terminate {
+            instance_id: id.clone(),
+            grace_ms: 5000,
+            force: false,
+        },
+    ));
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.status == Status::Exited)
+        },
+        "Terminate drives the record to EXITED",
+    )
+    .await;
+    wait_until(
+        || !pid_alive(child_pid),
+        "the child is reaped by the teardown",
+    )
+    .await;
+    assert!(
+        !handle.is_finished(),
+        "the session lingers after EXITED (§11.4)"
+    );
+    assert!(
+        descriptor.exists() && attach.exists(),
+        "files linger until finalize"
+    );
+
+    // Operator Dismiss → FinalizeExited push → unlink + the session ends.
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    let outcome = handle.await.expect("run_session joins");
+    assert!(matches!(outcome, SessionOutcome::Finalized), "{outcome:?}");
+    assert!(
+        !descriptor.exists() && !attach.exists(),
+        "finalize unlinks the runtime files"
+    );
+}
+
+#[tokio::test]
+async fn a_natural_child_exit_reports_exited_with_its_code_then_finalizes() {
+    let rt = rt_or_skip!("exit");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    // A child that exits 7 on its own.
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sh", &["-c", "exit 7"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        std::future::pending::<()>(),
+    ));
+
+    // The host reaps the natural exit and reports EXITED + code 7.
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.status == Status::Exited && r.exit_code == Some(7))
+        },
+        "a natural exit reports EXITED with the exit code",
+    )
+    .await;
+    assert!(!handle.is_finished(), "an EXITED instance lingers (§11.4)");
+
+    // FinalizeExited ends it.
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    let outcome = handle.await.expect("join");
+    assert!(matches!(outcome, SessionOutcome::Finalized), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn an_apply_metadata_edit_is_adopted_and_survives_a_reconnect() {
+    let rt = rt_or_skip!("meta");
+    let sock = rt.path().join("coord.sock");
+    // Coordinator #1 runs on its own thread so we can drop it (closing the host's connection).
+    let mut coord1 = SpawnedCoord::spawn(&sock);
+    let host_id = HostId::generate();
+
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+    let child_pid = session.child.id() as i32;
+
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        std::future::pending::<()>(),
+    ));
+
+    // Push an operator rename, then a Terminate. Pushes are processed in order, so once the
+    // record reads EXITED (the Terminate landed) the rename was already adopted.
+    let host_conn = coord1
+        .ctx
+        .registry()
+        .lock()
+        .unwrap()
+        .owner_conn(&key)
+        .unwrap();
+    assert!(coord1.ctx.push_to_host(
+        host_conn,
+        CoordToHost::ApplyMetadata {
+            instance_id: id.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        },
+    ));
+    assert!(coord1.ctx.push_to_host(
+        host_conn,
+        CoordToHost::Terminate {
+            instance_id: id.clone(),
+            grace_ms: 0,
+            force: true,
+        },
+    ));
+    let (c, k) = (Arc::clone(&coord1.ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.status == Status::Exited)
+        },
+        "the Terminate barrier (rename adopted before it) lands EXITED",
+    )
+    .await;
+    wait_until(|| !pid_alive(child_pid), "the child is reaped").await;
+
+    // Kill Coordinator #1 (drop its runtime → close the host's connection), then bring up a
+    // fresh #2 on the same path. The session detects the EOF, reconnects, re-Registers with the
+    // ADOPTED name, and re-asserts EXITED — proving the rename was adopted (not the host's
+    // original "build").
+    coord1.shutdown();
+    std::fs::remove_file(&sock).unwrap();
+    let ctx2 = spawn_coord(&sock);
+    let (c, k) = (Arc::clone(&ctx2), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.name() == "renamed" && r.status == Status::Exited)
+        },
+        "the reconnect re-Registers the adopted name + re-asserts EXITED",
+    )
+    .await;
+
+    // Tidy up the lingering session.
+    let host_conn2 = ctx2.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx2.push_to_host(host_conn2, CoordToHost::FinalizeExited { instance_id: id }));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
+}
+
+#[tokio::test]
+async fn a_shutdown_signal_deregisters_and_returns() {
+    let rt = rt_or_skip!("shutdown");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let child_pid = session.child.id() as i32;
+    let child_pgid = session.child_pgid;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(run_session(conn, session, fast_config(), async move {
+        let _ = rx.await;
+    }));
+
+    // The instance is registered (running).
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || c.registry().lock().unwrap().get(&k).is_some(),
+        "registered",
+    )
+    .await;
+
+    // Fire the shutdown → run_session sends a clean Deregister and returns Shutdown.
+    tx.send(()).unwrap();
+    let outcome = handle.await.expect("join");
+    assert!(matches!(outcome, SessionOutcome::Shutdown), "{outcome:?}");
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || c.registry().lock().unwrap().get(&k).is_none(),
+        "Deregister removes the record",
+    )
+    .await;
+
+    // Shutdown leaves the child to the daemon (M7 policy); kill AND reap the orphan so the test
+    // leaves no zombie (run_session dropped the `Child` handle, so we reap the raw pid).
+    if pid_alive(child_pid) {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::sys::wait::waitpid;
+        use nix::unistd::Pid;
+        let _ = killpg(Pid::from_raw(child_pgid as i32), Signal::SIGKILL);
+        // `SIGKILL` is prompt, so this blocking reap returns quickly (the test process is the
+        // child's parent — no one else reaps it).
+        let _ = waitpid(Pid::from_raw(child_pid), None);
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_while_exited_finalizes_the_lingering_files() {
+    let rt = rt_or_skip!("shut-exit");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    // A child that exits immediately → the instance becomes EXITED-lingering.
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sh", &["-c", "exit 0"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let descriptor = session.descriptor_path.clone();
+    let attach = session.attach_path.clone();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(run_session(conn, session, fast_config(), async move {
+        let _ = rx.await;
+    }));
+
+    // Wait until the natural exit is reported (the instance is now lingering, files present).
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.status == Status::Exited)
+        },
+        "the instance reaches EXITED-lingering",
+    )
+    .await;
+    assert!(
+        descriptor.exists() && attach.exists(),
+        "files linger before shutdown"
+    );
+
+    // Shutting down a host whose instance is EXITED-lingering finalizes it (§5.5/§11.4).
+    tx.send(()).unwrap();
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Shutdown
+    ));
+    assert!(
+        !descriptor.exists() && !attach.exists(),
+        "a shutdown while EXITED unlinks the lingering files"
+    );
+}

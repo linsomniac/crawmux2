@@ -1,0 +1,294 @@
+//! The host's **steady-state session loop** (M4 line 80c; spec §4.2/§5.5/§11.4).
+//!
+//! After [`crate::supervisor::launch`] reserves + registers the instance and spawns the
+//! child, [`run_session`] drives the long-lived half of the host↔Coordinator relationship
+//! over the [`CoordinatorConn`] (M4 line 80a): it heartbeats (§5.5), watches the child for
+//! exit (reporting `EXITED`, §9.1), and reacts to the Coordinator's control pushes —
+//! `ApplyMetadata` (adopt an operator edit, D17), `Terminate` (run the §4.5 teardown), and
+//! `FinalizeExited` (unlink + exit, §11.4). A Coordinator restart is ridden out with the
+//! reconnect-with-backoff built into the connection (§5.5), re-asserting the current status.
+//!
+//! It does **not** run the PtyIo loop (that is the M7 daemon's concurrent concern) — it owns
+//! the child and `wait()`-reaps it for the authoritative exit status, independent of PtyIo's
+//! master-EOF. The `crawmux run` CLI that *calls* `run_session` (fork, attach) is M7.
+
+#![cfg(unix)]
+
+use std::future::Future;
+use std::process::Child;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::time::MissedTickBehavior;
+
+use crawmux_core::ids::InstanceId;
+use crawmux_core::status::Status;
+use crawmux_core::wire::ExitReason;
+
+use crate::coord_client::{CoordinatorConn, HostControl, StatusReport};
+use crate::coordinator::CoordinatorError;
+use crate::supervisor::RunningSession;
+use crate::teardown::{self, ExitOutcome};
+
+/// How often the child-exit watcher polls `try_wait` (the future completes only when the
+/// child exits, so this is just the granularity of noticing a natural exit).
+const CHILD_POLL: Duration = Duration::from_millis(50);
+
+/// Tunables for [`run_session`] (from §14 config, resolved by the caller).
+pub struct SessionConfig {
+    /// Liveness heartbeat interval (§5.5; `config.heartbeat()`, default 5 s).
+    pub heartbeat: Duration,
+}
+
+/// How a [`run_session`] ended.
+#[derive(Debug)]
+pub enum SessionOutcome {
+    /// The Coordinator finalized the EXITED-lingering instance (`FinalizeExited` — an operator
+    /// `Dismiss` or the linger timeout, §11.4): the runtime files were unlinked and the host
+    /// should exit.
+    Finalized,
+    /// The host was asked to shut down (the `shutdown` future fired): it sent a clean
+    /// `Deregister` (§5.5) and left.
+    Shutdown,
+    /// The Coordinator connection was **permanently** lost — `reconnect` hit a terminal error
+    /// (the id was re-taken, or a deterministic protocol fault) or exhausted its retry budget.
+    /// The instance itself may still be running (viewers attach to it directly), so the caller
+    /// decides what to do.
+    Disconnected(CoordinatorError),
+}
+
+/// What an applied [`HostControl`] means for the loop.
+enum ControlFlow {
+    /// Keep running (e.g. an adopted metadata edit).
+    Continue,
+    /// The instance is now EXITED (a `Terminate` ran the teardown) — linger, keep
+    /// heartbeating (§11.4). Carries the reap outcome so a reconnect can re-assert it.
+    Exited(ExitOutcome),
+    /// `FinalizeExited` — the caller must `finalize` (unlink) the session and exit.
+    Finalized,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// The `EXITED` [`StatusReport`] for a reaped child (§9.1). `status_summary`/`stall_hint` are
+/// `None` at M4 line 80 — the redaction-aware summary + hooks are M6. `activity_at` is
+/// host-authored, diagnostics-only on the Coordinator (§79).
+fn exited_report(outcome: &ExitOutcome) -> StatusReport {
+    StatusReport {
+        status: Status::Exited,
+        status_summary: None,
+        stall_hint: None,
+        exit_code: outcome.exit_code,
+        exit_reason: outcome.exit_reason,
+        activity_at: now_ms(),
+    }
+}
+
+/// A future that resolves only when `child` exits, yielding the classified reap outcome. Used
+/// as a `select!` branch so the loop notices a child that ends on its own. Cancel-safe — it
+/// holds no state across a poll beyond the `&mut` borrow.
+async fn wait_for_exit(child: &mut Child) -> ExitOutcome {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return teardown::classify_exit(status),
+            Ok(None) => tokio::time::sleep(CHILD_POLL).await,
+            // `try_wait` errored (e.g. the child was already reaped elsewhere — not expected
+            // since the host owns the reap); classify defensively rather than spin.
+            Err(_) => {
+                return ExitOutcome {
+                    exit_code: None,
+                    exit_reason: Some(ExitReason::Other),
+                }
+            }
+        }
+    }
+}
+
+/// Apply one Coordinator→Host control push (§9.1). Borrows the session (`Terminate` reaps it
+/// in place); `FinalizeExited` only signals — the owner ([`run_session`]) does the consuming
+/// `finalize` so the runtime files + fds are released exactly once.
+async fn apply_control(
+    control: HostControl,
+    conn: &mut CoordinatorConn,
+    session: &mut RunningSession,
+    exited: bool,
+) -> ControlFlow {
+    match control {
+        HostControl::ApplyMetadata { name, description } => {
+            // D17: fold the operator's edit into the retained Registration so a reconnect
+            // re-`Register`s the operator's value. (The Descriptor carries no name/description.)
+            conn.adopt_metadata(name, description);
+            ControlFlow::Continue
+        }
+        // A `Terminate` for an instance that has ALREADY EXITED is a no-op: the child is reaped
+        // and re-`killpg`-ing its old `child_pgid` could signal a **reused** process group (§13).
+        // The instance simply stays lingering until a `FinalizeExited`.
+        HostControl::Terminate { .. } if exited => ControlFlow::Continue,
+        HostControl::Terminate { grace_ms, force } => {
+            // Operator `Kill` → §4.5 process-group teardown. `force` (a re-issued `Kill` during
+            // the grace) escalates straight to `SIGKILL` (grace 0).
+            let grace = if force {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(u64::from(grace_ms))
+            };
+            let outcome = teardown::terminate(session, grace).await;
+            // Report EXITED then LINGER (§11.4) — do NOT finalize/unlink yet. Best-effort: a
+            // send failure is recovered by the next loop op's reconnect (which re-asserts).
+            let _ = conn
+                .status_update(session.instance_id.clone(), exited_report(&outcome))
+                .await;
+            ControlFlow::Exited(outcome)
+        }
+        // Operator `Dismiss` / linger timeout (§11.4): the owner unlinks + the host exits.
+        HostControl::FinalizeExited => ControlFlow::Finalized,
+    }
+}
+
+/// Re-establish a dropped Coordinator connection (§5.5) and re-assert the current status.
+/// Returns `None` to continue the loop, or `Some(Disconnected)` if the reconnect was terminal
+/// (the budget exhausted, or a terminal error). On success a lingering EXITED instance
+/// re-reports `EXITED` (the re-`Register` defaulted the fresh record to `Starting`).
+async fn handle_disconnect(
+    conn: &mut CoordinatorConn,
+    instance_id: &InstanceId,
+    exited: bool,
+    last_exit: &Option<ExitOutcome>,
+) -> Option<SessionOutcome> {
+    match conn.reconnect().await {
+        Ok(()) => {
+            if exited {
+                if let Some(outcome) = last_exit {
+                    // Best-effort: a failure here is caught by the next loop op → reconnect.
+                    let _ = conn
+                        .status_update(instance_id.clone(), exited_report(outcome))
+                        .await;
+                }
+            }
+            None
+        }
+        Err(e) => Some(SessionOutcome::Disconnected(e)),
+    }
+}
+
+/// Finalize an EXITED-lingering instance (§11.4): unlink the descriptor + sockets and let the
+/// session's fds close. `already_exited` is normally `true` (`FinalizeExited` follows `EXITED`
+/// per §11.4); a protocol-violating Coordinator that finalized a still-**running** instance would
+/// otherwise drop a live `Child` **unreaped** (orphaning it), so as defence-in-depth we reap it
+/// first — the host never leaks its child (§5.2).
+async fn finalize_session(mut session: RunningSession, already_exited: bool) {
+    if !already_exited {
+        teardown::terminate(&mut session, Duration::ZERO).await;
+    }
+    teardown::finalize(session);
+}
+
+/// Drive the steady-state host↔Coordinator session to a terminal [`SessionOutcome`] (§4.2):
+/// heartbeat (incl. while EXITED-lingering, §11.4), watch the child for a natural exit
+/// (→ `EXITED`), service control pushes, and ride out a Coordinator restart by reconnecting.
+/// `shutdown` (e.g. a daemon SIGTERM signal) triggers a clean `Deregister` and return; pass
+/// `std::future::pending()` for a session with no external shutdown.
+pub async fn run_session(
+    mut conn: CoordinatorConn,
+    mut session: RunningSession,
+    config: SessionConfig,
+    shutdown: impl Future<Output = ()>,
+) -> SessionOutcome {
+    let id = session.instance_id.clone();
+    // `tokio::time::interval` panics on a zero period; clamp to ≥1 ms so a misconfigured
+    // `heartbeat_secs = 0` (no §14 floor today) degrades to a tight tick rather than a panic.
+    // AIDEV-NOTE: M7 should also floor `heartbeat_secs >= 1` in `Config::validate`.
+    let mut heartbeat = tokio::time::interval(config.heartbeat.max(Duration::from_millis(1)));
+    // Don't burst missed ticks after a slow op (a reconnect can stall the loop briefly).
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut exited = false;
+    let mut last_exit: Option<ExitOutcome> = None;
+    tokio::pin!(shutdown);
+
+    // Drain any push buffered during the launch register (e.g. a bundled ApplyMetadata) before
+    // entering the loop, where pushes arrive fresh off the wire.
+    while let Some(control) = conn.take_pending() {
+        match apply_control(control, &mut conn, &mut session, exited).await {
+            ControlFlow::Continue => {}
+            ControlFlow::Exited(outcome) => {
+                exited = true;
+                last_exit = Some(outcome);
+            }
+            ControlFlow::Finalized => {
+                finalize_session(session, exited).await;
+                return SessionOutcome::Finalized;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            // Host-initiated clean leave (§5.5): Deregister and go. Best-effort — if the
+            // connection is already gone we leave anyway.
+            () = &mut shutdown => {
+                let exit_code = last_exit.as_ref().and_then(|o| o.exit_code);
+                let _ = conn.deregister(id.clone(), exit_code, "host shutdown".into()).await;
+                // A host leaving with its instance EXITED-lingering finalizes it (§5.5/§11.4) —
+                // the files have no other owner. A still-RUNNING instance's files are left to the
+                // M7 daemon (its child-on-shutdown policy decides).
+                if exited {
+                    finalize_session(session, true).await;
+                }
+                return SessionOutcome::Shutdown;
+            }
+            // Liveness heartbeat (§5.5) — continues while EXITED-lingering (§11.4).
+            _ = heartbeat.tick() => {
+                if conn.send_heartbeat(id.clone(), now_ms()).await.is_err() {
+                    if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
+                        return out;
+                    }
+                }
+            }
+            // The child exited on its own → report EXITED, then linger. Disabled once EXITED
+            // (the child is already reaped — `try_wait` would return the cached status).
+            reaped = wait_for_exit(&mut session.child), if !exited => {
+                exited = true;
+                let report = exited_report(&reaped);
+                last_exit = Some(reaped);
+                if conn.status_update(id.clone(), report).await.is_err() {
+                    if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
+                        return out;
+                    }
+                }
+            }
+            // A Coordinator control push (or a dropped connection).
+            control = conn.next_control() => {
+                match control {
+                    Ok(Some(c)) => match apply_control(c, &mut conn, &mut session, exited).await {
+                        ControlFlow::Continue => {}
+                        ControlFlow::Exited(outcome) => {
+                            exited = true;
+                            last_exit = Some(outcome);
+                        }
+                        ControlFlow::Finalized => {
+                            finalize_session(session, exited).await;
+                            return SessionOutcome::Finalized;
+                        }
+                    },
+                    // A clean EOF — the Coordinator went away (restart). Reconnect.
+                    Ok(None) => {
+                        if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
+                            return out;
+                        }
+                    }
+                    // A transport/protocol error on the read. Reconnect (a terminal one ends).
+                    Err(_e) => {
+                        if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

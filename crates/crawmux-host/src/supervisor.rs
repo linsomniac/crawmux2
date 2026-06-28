@@ -15,7 +15,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crawmux_core::config::Size;
 use crawmux_core::descriptor::{self, Descriptor};
@@ -63,6 +63,9 @@ pub struct LaunchSpec {
     pub claude_program: String,
     /// Bounded id-reservation resamples (§4.4 step 3).
     pub reserve_max_attempts: u32,
+    /// Grace for the §5.2 Register-rejection teardown — `SIGTERM`→`kill_grace`→`SIGKILL` of
+    /// the just-spawned child group before failing startup (§14 `kill-grace`, default 5 s).
+    pub kill_grace: Duration,
 }
 
 impl fmt::Debug for LaunchSpec {
@@ -84,6 +87,7 @@ impl fmt::Debug for LaunchSpec {
             .field("persist_argv", &self.persist_argv)
             .field("claude_program", &self.claude_program)
             .field("reserve_max_attempts", &self.reserve_max_attempts)
+            .field("kill_grace", &self.kill_grace)
             .finish()
     }
 }
@@ -283,10 +287,16 @@ pub async fn launch<C: CoordinatorClient>(
         started_at: now_ms(),
         attach_endpoint: AttachEndpoint::LocalSocket(instance_path.to_string_lossy().into_owned()),
     };
-    client
-        .register(registration)
-        .await
-        .map_err(LaunchError::Register)?;
+    if let Err(e) = client.register(registration).await {
+        // §5.2 late `Register` rejection (id collision) — the child is already spawned (step 6
+        // follows the spawn) and the id is env-baked (D25), so run the **full graceful
+        // teardown** before failing: `SIGTERM`→grace→`SIGKILL` the child group, reap it, unlink
+        // the descriptor/sockets — never leaking the child or silently double-using the id. (The
+        // `LaunchCleanup` Drop guard's bare `SIGKILL` is the fallback for the earlier,
+        // child-or-socket I/O failures; here we escalate it to the §4.5 graceful sequence.)
+        cleanup.graceful_teardown(spec.kill_grace).await;
+        return Err(LaunchError::Register(e));
+    }
 
     // Success: disarm the cleanup and reclaim the child.
     let child = cleanup.commit().expect("child was tracked before register");
@@ -348,6 +358,26 @@ impl LaunchCleanup {
         self.armed = false;
         self.child.take().map(|(child, _)| child)
     }
+
+    /// Run the **full §4.5 graceful teardown** on the tracked child group, then unlink the
+    /// tracked paths, and disarm. Used by the launch Register-rejection path (§5.2): unlike the
+    /// Drop guard's bare `SIGKILL`, this does `SIGTERM`→`grace`→`SIGKILL`, reaps within a bound,
+    /// and is `async` (the caller is already in the async launch). Consumes `self`; the Drop
+    /// that follows is a no-op (disarmed).
+    async fn graceful_teardown(mut self, grace: Duration) {
+        // Borrow (do NOT `take`) the child across the await: if `launch` is cancelled mid-grace,
+        // the child stays in `self`, so the still-armed Drop guard's `SIGKILL` fallback fires and
+        // reaps it. Taking it out first would, on a cancel during the await, strand an
+        // ignored-`SIGTERM` child (the Drop guard would see `None`).
+        if let Some((child, pgid)) = self.child.as_mut() {
+            let pgid = *pgid as u32;
+            crate::teardown::terminate_group(child, pgid, grace).await;
+        }
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+        self.armed = false; // teardown completed — the Drop guard must not re-fire
+    }
 }
 
 impl Drop for LaunchCleanup {
@@ -398,6 +428,7 @@ mod tests {
             persist_argv: false,
             claude_program: "claude".into(),
             reserve_max_attempts: 16,
+            kill_grace: Duration::from_secs(5),
         }
     }
 

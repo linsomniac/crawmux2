@@ -103,17 +103,26 @@ pub async fn reap_exited(session: &mut RunningSession, natural_grace: Duration) 
 /// child for the authoritative status. Both reaps are time-bounded so teardown
 /// always completes. Leaves the runtime files in place (see [`finalize`]).
 pub async fn terminate(session: &mut RunningSession, grace: Duration) -> ExitOutcome {
-    let pgid = session.child_pgid;
+    terminate_group(&mut session.child, session.child_pgid, grace).await
+}
+
+/// The lower-level §4.5 process-group teardown behind [`terminate`], over a bare
+/// `(child, pgid)` rather than a full [`RunningSession`]: `SIGTERM` the group, wait up to
+/// `grace`, then `SIGKILL` the group if it survives; reap the direct `child` for the
+/// authoritative status. Both reaps are time-bounded so it always completes. Used where the
+/// `RunningSession` is not yet assembled — the launch Register-rejection teardown (§5.2),
+/// which has only the just-spawned child + its pgid.
+pub async fn terminate_group(child: &mut Child, pgid: u32, grace: Duration) -> ExitOutcome {
     signal_group(pgid, Signal::SIGTERM);
 
-    if let Ok(Some(status)) = reap(&mut session.child, grace).await {
+    if let Ok(Some(status)) = reap(child, grace).await {
         return classify_exit(status); // exited within the grace window
     }
 
     // Still alive (or the grace reap errored) → force-kill the group (SIGKILL is
     // uncatchable) and reap within a bound.
     signal_group(pgid, Signal::SIGKILL);
-    match reap(&mut session.child, FORCE_REAP_TIMEOUT).await {
+    match reap(child, FORCE_REAP_TIMEOUT).await {
         Ok(Some(status)) => classify_exit(status),
         _ => ExitOutcome::unreapable(), // D-state / reap error: bounded, never hangs
     }
@@ -185,6 +194,7 @@ mod tests {
             persist_argv: false,
             claude_program: "claude".into(),
             reserve_max_attempts: 16,
+            kill_grace: Duration::from_secs(5),
         }
     }
 
