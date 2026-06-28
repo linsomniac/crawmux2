@@ -4,19 +4,26 @@
 //! including `steal` and longest-attached-observer handoff — and fans out the per-viewer
 //! snapshot/delta screen stream off a shared [`ScreenWatch`] (§7.4).
 //!
-//! Covered here (checklist M5 lines 86–87): the accept loop, the `Hello` handshake,
-//! controller/observer arbitration + handoff, and the per-viewer fan-out (initial
-//! snapshot then coalesced deltas on a ≤16.6ms tick; the dirty-fraction snapshot resync;
-//! the per-viewer write-deadline disconnect; `RequestSnapshot`). Each viewer diffs the
-//! latest published snapshot against **its own** last-sent baseline, which advances only
-//! after a successful write (§7.4). The `Bell`/`Exited`/clamp/`RequestNewWindow` surface
-//! (line 88) and the InputEncoder (line 89) are the following slices: `Input`, `Resize`,
-//! and `RequestNewWindow` frames are accepted and deferred for now (the connection stays
-//! attached); screen frames are identical for controllers and observers (the read-only
-//! distinction is about input, line 89).
+//! Covered here (checklist M5 lines 86–88): the accept loop, the `Hello` handshake,
+//! controller/observer arbitration + handoff, the per-viewer fan-out (initial snapshot
+//! then coalesced deltas on a ≤16.6ms tick; the dirty-fraction snapshot resync; the
+//! per-viewer write-deadline disconnect; `RequestSnapshot`), and the event/control
+//! surface: `Bell` (one per BEL-counter increase), `Exited` (after the final grid, then
+//! read-only, §6.2), `RequestNewWindow`→`Denied{Unsupported}` (G10 reserved), and a
+//! controller `Resize` clamped to the caps (`Config::clamp_to_caps`) and forwarded to the
+//! producer ([`HubCommand`]). Each viewer diffs the latest published [`ScreenState`]
+//! snapshot against **its own** last-sent baseline, which advances only after a successful
+//! write (§7.4). The `ControllerChanged` size + `Bell`/`Exited` derive from the producer
+//! [`ScreenState`]; screen frames are identical for controllers and observers (the
+//! read-only distinction is about input).
 //!
-//! AIDEV-NOTE: the live grid producer (a `VtBackend` fed by `PtyIo` publishing into the
-//! [`ScreenWatch`]) is wired by the M7 daemon, which also converts the bound
+//! The InputEncoder (semantic `InputEvent`→PTY bytes) is the following slice (line 89);
+//! `Input` frames are accepted and deferred for now, and the oversize-**paste** truncation
+//! (§7.3/§9.3) lands with it (it needs the paste-accumulation plumbing).
+//!
+//! AIDEV-NOTE: the live grid producer (a `VtBackend` fed by `PtyIo` publishing
+//! [`ScreenState`] + draining controller `Resize`/input from the [`HubControl`] channel)
+//! is wired by the M7 daemon, which also converts the bound
 //! `RunningSession::instance_listener` (std) to a tokio listener and calls
 //! [`ViewerHub::serve`].
 
@@ -29,15 +36,15 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-use crawmux_core::config::Config;
+use crawmux_core::config::{Config, Size};
 use crawmux_core::redact::Redact;
 use crawmux_core::screen::{DeltaOp, ScreenDelta, ScreenSnapshot, TitleDelta};
-use crawmux_core::wire::viewer_host::{HostToViewer, ViewerToHost};
+use crawmux_core::wire::viewer_host::{DeniedReason, HostToViewer, ViewerToHost};
 use crawmux_core::wire::Role;
 use crawmux_proto::codec::{decode_body, encode_body, length_delimited, BodyError};
 use crawmux_proto::hello::{respond_to_hello, PeerRole};
@@ -47,13 +54,49 @@ use crawmux_vt::neutral::full_diff;
 use crate::socket::{read_hello_within, reject_foreign_peer};
 use registry::{ViewerId, ViewerRegistry};
 
-/// A shared, read-only view of the instance's live grid. The producer (the PTY→VtEngine
-/// loop, wired by the M7 daemon) publishes a fresh [`ScreenSnapshot`] on each grid change
-/// over a `tokio::sync::watch`; every viewer connection clones a receiver and diffs the
-/// latest snapshot against its own last-sent baseline (§7.4). The watch holds only the
-/// latest value, so a slow viewer that misses intermediate frames simply coalesces them
-/// into one delta — "at most one pending frame per viewer" falls out for free.
-pub type ScreenWatch = watch::Receiver<Arc<ScreenSnapshot>>;
+/// How the program ended (§6.2): `code` is `None` for a signal-killed process (matching
+/// the host's `ExitOutcome.exit_code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exit {
+    pub code: Option<i32>,
+}
+
+/// The producer→hub state: the live grid plus the two out-of-band signals the hub must
+/// surface to viewers. The producer (the PTY→VtEngine loop, wired by the M7 daemon)
+/// publishes a fresh value on each change; the hub fans the grid out (§7.4) and derives
+/// `Bell`/`Exited`. Bundling them keeps the **final** snapshot and its exit code
+/// **atomic** — a viewer never sees `Exited` without the screen it exited on.
+#[derive(Debug, Clone)]
+pub struct ScreenState {
+    /// The authoritative grid (the sole source of `cols,rows`, D24/D27).
+    pub snapshot: Arc<ScreenSnapshot>,
+    /// A monotonic bell counter: the hub emits **one** `Bell` per observed increase, so a
+    /// flurry of BELs between ticks coalesces to a single notification (§9.3).
+    pub bell: u64,
+    /// `None` while running; `Some` once the program exited — the grid is then final and
+    /// the hub sends `Exited` and goes read-only (§6.2).
+    pub exited: Option<Exit>,
+}
+
+/// The shared, read-only producer→hub channel. The watch holds only the latest value, so
+/// a slow viewer that misses intermediate frames simply coalesces them — "at most one
+/// pending frame per viewer" falls out for free (§7.4).
+pub type ScreenWatch = watch::Receiver<Arc<ScreenState>>;
+
+/// A hub→producer control message. Exactly one producer (the PTY loop) consumes these.
+///
+/// AIDEV-NOTE: wire-internal, not on any socket. The M5 line-89 InputEncoder will add an
+/// `Input(Vec<u8>)` variant (encoded controller bytes); for now only the controller
+/// `Resize` (already clamped to the caps) flows here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubCommand {
+    /// Resize the PTY + VtEngine to this (cap-clamped) size; the producer then republishes
+    /// a fresh snapshot, which fans out as a dimension-change `Snapshot` (§6.4/§7.4).
+    Resize { cols: u16, rows: u16 },
+}
+
+/// The hub→producer control sender (bounded; the producer is the sole consumer).
+pub type HubControl = mpsc::Sender<HubCommand>;
 
 /// Backoff after an accept error so a persistent failure (e.g. fd exhaustion / EMFILE)
 /// cannot busy-spin the loop or flood the log — mirrors the Coordinator accept loop.
@@ -103,6 +146,8 @@ struct HubShared {
     /// [`ScreenSnapshot`] (D24/D27), so `Attached`/`ControllerChanged` read their size
     /// from the latest snapshot here rather than a separate field — one source of truth.
     screen: ScreenWatch,
+    /// The hub→producer control channel (a controller `Resize` forwards here, §6.4).
+    control: HubControl,
     host_pid: u32,
     /// Per-viewer write deadline (§7.4), floored at [`MIN_WRITE_DEADLINE`].
     write_deadline: Duration,
@@ -110,7 +155,7 @@ struct HubShared {
     /// this (§7.4, `Config::delta_dirty_fraction`) — the resync path for a far-behind
     /// viewer (a snapshot, never an unbounded/incomplete delta).
     dirty_fraction: f64,
-    /// Codecs accepted at the `Hello` (postcard always; json-debug for `--debug-protocol`).
+    /// Config (the grid caps for `Resize` clamping, the accepted codecs, the deadlines).
     config: Config,
 }
 
@@ -120,11 +165,11 @@ pub struct ViewerHub {
 }
 
 impl ViewerHub {
-    /// Create a hub for one instance. `screen` is the live grid source (the authoritative
-    /// size + content; a fresh snapshot is published on each grid change); `host_pid` is
-    /// surfaced in the `HelloAck` (which process to look at, §9).
+    /// Create a hub for one instance. `screen` is the live grid source (snapshot + bell +
+    /// exit; a fresh value is published on each change); `control` forwards controller
+    /// resizes to the producer; `host_pid` is surfaced in the `HelloAck` (§9).
     #[must_use]
-    pub fn new(config: Config, screen: ScreenWatch, host_pid: u32) -> Self {
+    pub fn new(config: Config, screen: ScreenWatch, control: HubControl, host_pid: u32) -> Self {
         let write_deadline = config.per_viewer_write_deadline().max(MIN_WRITE_DEADLINE);
         let dirty_fraction = config.delta_dirty_fraction;
         let shared = Arc::new(HubShared {
@@ -133,6 +178,7 @@ impl ViewerHub {
                 notifiers: HashMap::new(),
             }),
             screen,
+            control,
             host_pid,
             write_deadline,
             dirty_fraction,
@@ -305,10 +351,11 @@ async fn run_attached(
     requested: Role,
     steal: bool,
 ) {
-    // Our own receiver on the live grid. Capture the current snapshot as the initial
-    // baseline and mark it seen, so the fan-out tick only fires for *newer* frames.
+    // Our own receiver on the live grid. Capture the current state as the initial baseline
+    // and mark it seen, so the fan-out tick only fires for *newer* frames.
     let mut screen_rx = shared.screen.clone();
-    let initial = screen_rx.borrow_and_update().clone();
+    let initial_state = screen_rx.borrow_and_update().clone();
+    let initial = initial_state.snapshot.clone();
     let deadline = shared.write_deadline;
 
     // Register under the lock: arbitrate, publish our control state (a watch seeded with
@@ -375,9 +422,25 @@ async fn run_attached(
     // granted role); we emit `ControllerChanged` only when the published role actually
     // differs from this — coalesced role flaps converge to the latest truth (§6.4).
     let mut last_role = granted;
-    // The grid producer is live until its `watch::Sender` drops (the program exited; the
-    // M5 line-88 slice turns that into an `Exited` frame + read-only view).
+    // Bell baseline (the viewer is not notified of BELs that rang before it attached) and
+    // the once-only `Exited` latch (also the read-only flag — no `Resize` after exit).
+    let mut last_bell = initial_state.bell;
+    let mut exit_sent = false;
+    // A viewer attaching to an *already-exited* instance gets the final grid (above) then
+    // `Exited` immediately, read-only (§6.2).
     let mut screen_live = true;
+    if let Some(exit) = initial_state.exited {
+        exit_sent = true;
+        screen_live = false;
+        let exited = HostToViewer::Exited {
+            exit_code: exit.code,
+        };
+        if let Err(e) = send_frame(&mut framed, &exited, codec, deadline).await {
+            tracing::debug!(viewer_id = id, error = %e, "ViewerHub failed to send Exited");
+            detach(&shared, id);
+            return;
+        }
+    }
     let mut ticker = tokio::time::interval(FRAME_TICK);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -390,22 +453,64 @@ async fn run_attached(
                     }
                     Ok(ViewerToHost::RequestSnapshot { last_seen_seq }) => {
                         // Always reply with a fresh full snapshot that resets the baseline;
-                        // `last_seen_seq` is advisory/diagnostics only (§7.4).
+                        // `last_seen_seq` is advisory/diagnostics only (§7.4). Use `borrow`
+                        // (NOT `borrow_and_update`): marking the state seen here would
+                        // swallow a pending `Bell`/`Exited` (the next tick's `has_changed`
+                        // would be false). The baseline reset makes that tick's grid diff a
+                        // no-op, so `deliver_state` still surfaces the event without a
+                        // duplicate frame.
                         tracing::debug!(viewer_id = id, ?last_seen_seq, "ViewerHub: RequestSnapshot");
-                        let current = screen_rx.borrow_and_update().clone();
+                        let current = snapshot_for_request(&screen_rx);
                         if let Err(e) = send_snapshot(&mut framed, codec, deadline, &mut baseline, &mut seq, current).await {
                             tracing::debug!(viewer_id = id, error = %e, "ViewerHub snapshot send failed; dropping");
                             break;
                         }
                     }
-                    Ok(msg) => {
-                        // M5 line 88/89: Input/Resize/RequestNewWindow are handled by the
-                        // following slices; until then they are accepted and ignored.
-                        tracing::trace!(
-                            viewer_id = id,
-                            msg = %msg.redact(),
-                            "ViewerHub: frame deferred to a later M5 slice"
-                        );
+                    Ok(ViewerToHost::Resize { cols, rows }) => {
+                        // Only the controller may resize, and not after exit (read-only,
+                        // §6.4/§6.2). Gate on the AUTHORITATIVE current state via `borrow`
+                        // (the local `last_role`/`exit_sent` latches lag — a just-demoted
+                        // controller or one whose program just exited could otherwise slip a
+                        // resize through). `borrow` does not mark either watch seen, so it
+                        // never swallows a pending role change / Bell / Exited. Clamp to the
+                        // caps (preserve width, shrink height — no error, §7.3) and forward
+                        // to the producer, which resizes the PTY + VtEngine and republishes a
+                        // fresh snapshot (a dimension-change Snapshot). The host never
+                        // auto-resizes.
+                        let role = state_rx.borrow().role;
+                        let exited = screen_rx.borrow().exited;
+                        if resize_allowed(role, exited) {
+                            let clamped = shared.config.clamp_to_caps(Size { cols, rows });
+                            if let Err(e) = shared.control.try_send(HubCommand::Resize {
+                                cols: clamped.cols,
+                                rows: clamped.rows,
+                            }) {
+                                tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a resize");
+                            }
+                        } else {
+                            tracing::trace!(viewer_id = id, "ViewerHub: ignoring Resize from a non-controller / exited session");
+                        }
+                    }
+                    Ok(ViewerToHost::RequestNewWindow) => {
+                        // G10 reserved — unsupported in v1 (§11.6). A typed no-op reply, not
+                        // a disconnect.
+                        let denied = HostToViewer::Denied {
+                            reason: DeniedReason::Unsupported,
+                        };
+                        if let Err(e) = send_frame(&mut framed, &denied, codec, deadline).await {
+                            tracing::debug!(viewer_id = id, error = %e, "ViewerHub failed to send Denied; dropping");
+                            break;
+                        }
+                    }
+                    Ok(msg @ ViewerToHost::Input { .. }) => {
+                        // M5 line 89 (InputEncoder): accepted and ignored for now (observers
+                        // and EXITED sessions are already read-only).
+                        tracing::trace!(viewer_id = id, msg = %msg.redact(), "ViewerHub: Input deferred to line 89");
+                    }
+                    Ok(ViewerToHost::Attach { .. }) => {
+                        // A repeat Attach on an established connection is not part of the
+                        // protocol; ignore it.
+                        tracing::debug!(viewer_id = id, "ViewerHub: ignoring a repeat Attach");
                     }
                     Err(e) => {
                         tracing::debug!(viewer_id = id, error = %e, "ViewerHub: undecodable frame; dropping connection");
@@ -464,10 +569,28 @@ async fn run_attached(
                     }
                 };
                 if drain {
-                    let current = screen_rx.borrow_and_update().clone();
-                    if let Err(e) = send_update(&mut framed, codec, deadline, shared.dirty_fraction, &mut baseline, &mut seq, current).await {
-                        tracing::debug!(viewer_id = id, error = %e, "ViewerHub fan-out write failed; dropping");
-                        break;
+                    let state = screen_rx.borrow_and_update().clone();
+                    match deliver_state(
+                        &mut framed,
+                        codec,
+                        deadline,
+                        shared.dirty_fraction,
+                        &mut baseline,
+                        &mut seq,
+                        &mut last_bell,
+                        &mut exit_sent,
+                        &state,
+                    )
+                    .await
+                    {
+                        // The program exited — stop the fan-out tick; the connection lingers
+                        // read-only on the final grid (§6.2/§11.4).
+                        Ok(true) => screen_live = false,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::debug!(viewer_id = id, error = %e, "ViewerHub fan-out write failed; dropping");
+                            break;
+                        }
                     }
                 }
             }
@@ -475,6 +598,52 @@ async fn run_attached(
     }
 
     detach(&shared, id);
+}
+
+/// Deliver one producer [`ScreenState`] to a viewer: fan out the grid delta (§7.4), then
+/// surface `Bell` (one per observed counter increase, §9.3) and — once — `Exited` after
+/// the final grid (§6.2). Returns `Ok(true)` when the program has now exited (the caller
+/// stops the fan-out tick), `Ok(false)` while running, `Err` to disconnect.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_state(
+    framed: &mut HostFramed,
+    codec: CodecId,
+    deadline: Duration,
+    dirty_fraction: f64,
+    baseline: &mut Arc<ScreenSnapshot>,
+    seq: &mut u64,
+    last_bell: &mut u64,
+    exit_sent: &mut bool,
+    state: &ScreenState,
+) -> Result<bool, SendError> {
+    // 1) The grid first, so the viewer has the screen the program exited on (§6.2).
+    send_update(
+        framed,
+        codec,
+        deadline,
+        dirty_fraction,
+        baseline,
+        seq,
+        state.snapshot.clone(),
+    )
+    .await?;
+    // 2) Bell — one notification per observed increase (a BEL flurry coalesces, §9.3).
+    if state.bell > *last_bell {
+        *last_bell = state.bell;
+        send_frame(framed, &HostToViewer::Bell, codec, deadline).await?;
+    }
+    // 3) Exited — once, after the final grid (§6.2).
+    if let Some(exit) = state.exited {
+        if !*exit_sent {
+            *exit_sent = true;
+            let exited = HostToViewer::Exited {
+                exit_code: exit.code,
+            };
+            send_frame(framed, &exited, codec, deadline).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Deregister a viewer: drop its `watch::Sender` and remove it from the roster. If it
@@ -493,7 +662,28 @@ fn detach(shared: &HubShared, id: ViewerId) {
 /// the single source of truth for `cols,rows`, D24/D27).
 fn current_dims(screen: &ScreenWatch) -> (u16, u16) {
     let s = screen.borrow();
-    (s.cols, s.rows)
+    (s.snapshot.cols, s.snapshot.rows)
+}
+
+/// The snapshot to send in reply to a `RequestSnapshot`: the current grid, read with
+/// `borrow` (NOT `borrow_and_update`) so the watch is **not** marked seen — a pending
+/// `Bell`/`Exited` still fires on the next fan-out tick (§7.4/§9.3).
+///
+/// AIDEV-NOTE: taking `&ScreenWatch` (a *shared* receiver) makes this load-bearing
+/// property a **compile-time** guarantee — `borrow_and_update` needs `&mut`, so it cannot
+/// be called here. `request_snapshot_must_not_consume_the_watch` additionally asserts the
+/// runtime behavior.
+fn snapshot_for_request(screen: &ScreenWatch) -> Arc<ScreenSnapshot> {
+    screen.borrow().snapshot.clone()
+}
+
+/// Whether a controller `Resize` is honored (§6.4/§6.2): only the controller may resize,
+/// and not after the program exited (read-only). Both arguments are read from the
+/// **authoritative** current watches by the caller — the local `last_role`/`exit_sent`
+/// latches lag (a just-demoted controller, or one whose program just exited, must not slip
+/// a resize through).
+fn resize_allowed(role: Role, exited: Option<Exit>) -> bool {
+    role == Role::Controller && exited.is_none()
 }
 
 /// Publish a role change to one connection's `watch` (§6.4). Infallible and lossless for

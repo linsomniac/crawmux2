@@ -1,10 +1,11 @@
-//! ViewerHub integration tests (M5 lines 86–87): the real accept loop + `Hello`
-//! handshake + controller/observer arbitration + handoff, and the per-viewer
-//! snapshot/delta fan-out (initial snapshot, deltas, dimension-change + dirty-fraction
-//! snapshot resync, `RequestSnapshot` baseline reset, staggered per-viewer baselines,
-//! burst coalescing, the final-grid-on-producer-close drain, and the write-deadline
-//! disconnect), driven over real AF_UNIX socket pairs against a test-driven grid
-//! producer (the pure arbitration unit tests live in [`super::registry`]).
+//! ViewerHub integration tests (M5 lines 86–88): the real accept loop + `Hello`
+//! handshake + controller/observer arbitration + handoff, the per-viewer snapshot/delta
+//! fan-out (initial snapshot, deltas, dimension-change + dirty-fraction snapshot resync,
+//! `RequestSnapshot` baseline reset, staggered per-viewer baselines, burst coalescing,
+//! the final-grid-on-producer-close drain, the write-deadline disconnect), and the event
+//! surface (`Bell`, `Exited` + read-only-on-exit, `RequestNewWindow`→`Denied`, controller
+//! `Resize` clamp + forward), driven over real AF_UNIX socket pairs against a test-driven
+//! grid producer (the pure arbitration unit tests live in [`super::registry`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,21 +14,21 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::Framed;
 
 use crawmux_core::config::{Config, Size};
 use crawmux_core::grid::{Cell, Cursor, CursorShape, Rgb};
 use crawmux_core::screen::ScreenSnapshot;
-use crawmux_core::wire::viewer_host::{HostToViewer, ViewerToHost};
+use crawmux_core::wire::viewer_host::{DeniedReason, HostToViewer, ViewerToHost};
 use crawmux_core::wire::Role;
 use crawmux_proto::codec::{decode_body, encode_body, length_delimited};
 use crawmux_proto::hello::{Hello, HelloAck, PeerRole};
 use crawmux_proto::{ChannelId, CodecId};
 use crawmux_vt::neutral::apply_delta;
 
-use super::ViewerHub;
+use super::{Exit, HubCommand, ScreenState, ViewerHub};
 
 const SIZE: Size = Size { cols: 80, rows: 24 };
 
@@ -89,9 +90,11 @@ struct Harness {
     _dir: tempfile::TempDir,
     path: PathBuf,
     hub: Arc<ViewerHub>,
-    /// The grid producer: publish a fresh snapshot to fan it out to every viewer.
+    /// The grid producer: publish a fresh `ScreenState` to fan it out to every viewer.
     /// `None` once [`Harness::close_producer`] drops it (the program exited).
-    screen_tx: Option<watch::Sender<Arc<ScreenSnapshot>>>,
+    screen_tx: Option<watch::Sender<Arc<ScreenState>>>,
+    /// The hub→producer control channel receiver: assert forwarded controller resizes.
+    control_rx: mpsc::Receiver<HubCommand>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
 }
@@ -108,8 +111,18 @@ impl Harness {
         std_listener.set_nonblocking(true).unwrap();
         let listener = UnixListener::from_std(std_listener).unwrap();
 
-        let (screen_tx, screen_rx) = watch::channel(Arc::new(seed));
-        let hub = Arc::new(ViewerHub::new(config, screen_rx, std::process::id()));
+        let (screen_tx, screen_rx) = watch::channel(Arc::new(ScreenState {
+            snapshot: Arc::new(seed),
+            bell: 0,
+            exited: None,
+        }));
+        let (control_tx, control_rx) = mpsc::channel(64);
+        let hub = Arc::new(ViewerHub::new(
+            config,
+            screen_rx,
+            control_tx,
+            std::process::id(),
+        ));
         let hub_for_task = Arc::clone(&hub);
         let (tx, rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
@@ -124,6 +137,7 @@ impl Harness {
             path,
             hub,
             screen_tx: Some(screen_tx),
+            control_rx,
             shutdown: Some(tx),
             join,
         }
@@ -133,18 +147,57 @@ impl Harness {
         Self::start(Config::default())
     }
 
-    /// Publish a new grid to all attached viewers.
+    fn tx(&self) -> &watch::Sender<Arc<ScreenState>> {
+        self.screen_tx.as_ref().expect("producer is still live")
+    }
+
+    /// Publish a new grid, preserving the current bell counter + exit state.
     fn publish(&self, snap: ScreenSnapshot) {
-        self.screen_tx
-            .as_ref()
-            .expect("producer is still live")
-            .send(Arc::new(snap))
+        let cur = self.tx().borrow().clone();
+        self.tx()
+            .send(Arc::new(ScreenState {
+                snapshot: Arc::new(snap),
+                bell: cur.bell,
+                exited: cur.exited,
+            }))
+            .unwrap();
+    }
+
+    /// Ring the terminal bell on the current grid (increment the bell counter).
+    fn publish_bell(&self) {
+        let cur = self.tx().borrow().clone();
+        self.tx()
+            .send(Arc::new(ScreenState {
+                snapshot: cur.snapshot.clone(),
+                bell: cur.bell + 1,
+                exited: cur.exited,
+            }))
+            .unwrap();
+    }
+
+    /// Mark the program exited on the current grid (the grid becomes final).
+    fn publish_exit(&self, code: Option<i32>) {
+        let cur = self.tx().borrow().clone();
+        self.tx()
+            .send(Arc::new(ScreenState {
+                snapshot: cur.snapshot.clone(),
+                bell: cur.bell,
+                exited: Some(Exit { code }),
+            }))
             .unwrap();
     }
 
     /// Drop the grid producer (the program exited) — receivers see the channel close.
     fn close_producer(&mut self) {
         self.screen_tx = None;
+    }
+
+    /// The next hub→producer control message within `QUIET`, if any.
+    async fn next_command(&mut self) -> Option<HubCommand> {
+        tokio::time::timeout(QUIET, self.control_rx.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn stop(mut self) {
@@ -221,6 +274,20 @@ impl TestViewer {
             Ok(Some(Ok(frame))) => Some(decode_body::<HostToViewer>(&frame, self.codec).unwrap()),
             _ => None,
         }
+    }
+
+    /// Collect up to `n` frames (each within `QUIET`), returning what arrived — for
+    /// asserting an **unordered** set of frames (e.g. a `Snapshot` + a `Bell` that may
+    /// arrive in either order depending on tick vs inbound scheduling).
+    async fn recv_set(&mut self, n: usize) -> Vec<HostToViewer> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            match self.recv_quiet().await {
+                Some(f) => out.push(f),
+                None => break,
+            }
+        }
+        out
     }
 
     /// Receive the next **control** frame, skipping screen frames (`Snapshot`/`Delta`).
@@ -929,4 +996,316 @@ async fn poll_until(budget: Duration, msg: &str, mut cond: impl FnMut() -> bool)
         assert!(tokio::time::Instant::now() < deadline, "{msg}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+// ---- 5a-3: events (Bell/Exited/Denied) + Resize clamp + RequestNewWindow (M5 line 88) ----
+
+/// Attach a controller and consume the handshake `Attached` + initial `Snapshot`.
+async fn attach_controller(h: &Harness) -> TestViewer {
+    let mut v = TestViewer::connect(&h.path).await;
+    v.attach(Role::Controller, false).await;
+    assert!(matches!(v.recv().await, HostToViewer::Attached { .. }));
+    assert!(matches!(v.recv().await, HostToViewer::Snapshot(_)));
+    v
+}
+
+#[tokio::test]
+async fn a_bell_is_forwarded_to_the_viewer() {
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    h.publish_bell();
+    assert!(matches!(v.recv().await, HostToViewer::Bell));
+    // A second bell rings again.
+    h.publish_bell();
+    assert!(matches!(v.recv().await, HostToViewer::Bell));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rapid_bells_coalesce_to_one() {
+    // Two BELs with no await between them collapse to a single Bell (one notification per
+    // observed counter increase, §9.3) on the current-thread runtime.
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    h.publish_bell();
+    h.publish_bell();
+    assert!(matches!(v.recv().await, HostToViewer::Bell));
+    assert_eq!(v.recv_quiet().await, None, "the two bells coalesced to one");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn program_exit_sends_the_final_grid_then_exited() {
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+
+    // The program writes a final screen and exits.
+    h.publish(snapshot_with_cell(SIZE.cols, SIZE.rows, 4, "Q", 5));
+    h.publish_exit(Some(7));
+
+    // The viewer gets the final grid first, then Exited (§6.2).
+    match v.recv().await {
+        HostToViewer::Delta(d) => {
+            let mut recon = blank_snapshot(SIZE.cols, SIZE.rows, 0);
+            apply_delta(&mut recon, &d);
+            assert_eq!(
+                recon.cells,
+                snapshot_with_cell(SIZE.cols, SIZE.rows, 4, "Q", 5).cells
+            );
+        }
+        other => panic!("expected the final-grid Delta, got {other:?}"),
+    }
+    assert!(matches!(
+        v.recv().await,
+        HostToViewer::Exited { exit_code: Some(7) }
+    ));
+    // Read-only after exit: nothing more is fanned out.
+    assert_eq!(v.recv_quiet().await, None);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn exit_is_sent_exactly_once_even_without_a_grid_change() {
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    // Exit on the unchanged seed grid: no Delta, just Exited.
+    h.publish_exit(None);
+    assert!(matches!(
+        v.recv().await,
+        HostToViewer::Exited { exit_code: None }
+    ));
+    // A further (post-exit) publish is not re-sent as Exited.
+    h.publish_bell();
+    assert_eq!(v.recv_quiet().await, None, "no fan-out after exit");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn attach_to_an_exited_instance_is_read_only_with_the_final_grid() {
+    // A viewer attaching after the program exited gets the final grid + exit code, then
+    // nothing more (§6.2 — EXITED attach is read-only).
+    let h = Harness::default_start();
+    h.publish(snapshot_with_cell(SIZE.cols, SIZE.rows, 0, "E", 2));
+    h.publish_exit(Some(3));
+
+    let mut v = TestViewer::connect(&h.path).await;
+    v.attach(Role::Observer, false).await;
+    assert!(matches!(v.recv().await, HostToViewer::Attached { .. }));
+    match v.recv().await {
+        HostToViewer::Snapshot(s) => {
+            assert_eq!(
+                s.cells,
+                snapshot_with_cell(SIZE.cols, SIZE.rows, 0, "E", 2).cells
+            );
+        }
+        other => panic!("expected the final-grid Snapshot, got {other:?}"),
+    }
+    assert!(matches!(
+        v.recv().await,
+        HostToViewer::Exited { exit_code: Some(3) }
+    ));
+    assert_eq!(v.recv_quiet().await, None);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn request_new_window_is_denied_unsupported_without_disconnecting() {
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::RequestNewWindow).await;
+    assert!(matches!(
+        v.recv().await,
+        HostToViewer::Denied {
+            reason: DeniedReason::Unsupported
+        }
+    ));
+    // The connection stays attached: a later grid change still fans out.
+    h.publish(snapshot_with_cell(SIZE.cols, SIZE.rows, 1, "Z", 9));
+    assert!(matches!(v.recv().await, HostToViewer::Delta(_)));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_controller_resize_is_clamped_and_forwarded_to_the_producer() {
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+
+    // A within-caps resize is forwarded verbatim.
+    v.send(&ViewerToHost::Resize {
+        cols: 100,
+        rows: 40,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Resize {
+            cols: 100,
+            rows: 40
+        })
+    );
+
+    // An over-cap resize is clamped (default caps 400x160, max_cells 64000) — no error.
+    v.send(&ViewerToHost::Resize {
+        cols: 9999,
+        rows: 9999,
+    })
+    .await;
+    let clamped = Config::default().clamp_to_caps(Size {
+        cols: 9999,
+        rows: 9999,
+    });
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Resize {
+            cols: clamped.cols,
+            rows: clamped.rows
+        })
+    );
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_observer_resize_is_ignored() {
+    let mut h = Harness::default_start();
+    // A controller holds the session, so the second viewer is an observer.
+    let _ctrl = attach_controller(&h).await;
+    let mut obs = TestViewer::connect(&h.path).await;
+    obs.attach(Role::Controller, false).await; // downgraded to observer
+    assert!(matches!(
+        obs.recv().await,
+        HostToViewer::Attached {
+            granted_role: Role::Observer,
+            ..
+        }
+    ));
+    assert!(matches!(obs.recv().await, HostToViewer::Snapshot(_)));
+
+    obs.send(&ViewerToHost::Resize {
+        cols: 120,
+        rows: 50,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        None,
+        "an observer must not resize the grid"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_resize_after_exit_is_ignored() {
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    h.publish_exit(Some(0));
+    assert!(matches!(v.recv().await, HostToViewer::Exited { .. }));
+    // The grid is final; a controller resize is now read-only/ignored.
+    v.send(&ViewerToHost::Resize {
+        cols: 100,
+        rows: 40,
+    })
+    .await;
+    assert_eq!(h.next_command().await, None, "no resize after exit");
+    h.stop().await;
+}
+
+// ---- 5a-3 DETERMINISTIC unit guards for the two Codex MAJORs ----
+//
+// The behavioral consequence of each bug (a swallowed Bell/Exited; a stale-gated Resize)
+// only manifests through the poll-based fan-out tick, so an integration test of it
+// inevitably races the 16.6ms tick against the inbound frame (~36-44% catch — confirmed
+// empirically, and NOT fixed by a paused clock or a longer tick). So the regression
+// surface is instead pinned at the source: each fix is a pure helper unit-tested directly.
+
+#[tokio::test]
+async fn request_snapshot_must_not_consume_the_watch() {
+    use super::snapshot_for_request;
+    // FIX-1 guard: serving a RequestSnapshot reads the screen with `borrow` (NOT
+    // `borrow_and_update`), so a pending Bell/Exited is NOT marked seen and still fires on
+    // the next fan-out tick. Deterministic — no tick involved.
+    let (tx, mut rx) = watch::channel(Arc::new(ScreenState {
+        snapshot: Arc::new(blank_snapshot(SIZE.cols, SIZE.rows, 0)),
+        bell: 0,
+        exited: None,
+    }));
+    rx.borrow_and_update(); // establish the seen baseline
+    assert!(!rx.has_changed().unwrap());
+    // The producer publishes a pending event (a bell).
+    tx.send(Arc::new(ScreenState {
+        snapshot: Arc::new(blank_snapshot(SIZE.cols, SIZE.rows, 0)),
+        bell: 1,
+        exited: None,
+    }))
+    .unwrap();
+    assert!(rx.has_changed().unwrap(), "the bell is pending");
+    // Serving a RequestSnapshot must NOT consume it.
+    let _snap = snapshot_for_request(&rx);
+    assert!(
+        rx.has_changed().unwrap(),
+        "RequestSnapshot must not mark the watch seen (else a pending Bell/Exited is lost)"
+    );
+}
+
+#[test]
+fn resize_is_allowed_only_for_a_running_controller() {
+    use super::{resize_allowed, Exit};
+    // FIX-2 guard: the Resize gate honors a resize iff the AUTHORITATIVE role is controller
+    // AND the program has not exited. Deterministic — pure function over the gate inputs.
+    assert!(resize_allowed(Role::Controller, None));
+    assert!(
+        !resize_allowed(Role::Observer, None),
+        "observers are read-only"
+    );
+    assert!(
+        !resize_allowed(Role::Controller, Some(Exit { code: Some(0) })),
+        "no resize after a clean exit"
+    );
+    assert!(
+        !resize_allowed(Role::Controller, Some(Exit { code: None })),
+        "no resize after a signal-kill exit"
+    );
+    assert!(!resize_allowed(
+        Role::Observer,
+        Some(Exit { code: Some(1) })
+    ));
+}
+
+#[tokio::test]
+async fn a_grid_change_and_a_bell_in_one_state_both_deliver() {
+    // One ScreenState carries both a grid change and a bell increment; deliver_state must
+    // send the Delta AND the Bell (the grid first, then the bell).
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    h.publish(snapshot_with_cell(SIZE.cols, SIZE.rows, 0, "G", 1));
+    h.publish_bell();
+    let frames = v.recv_set(4).await;
+    assert!(
+        frames.iter().any(|f| matches!(f, HostToViewer::Delta(_))),
+        "the grid change, got {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| matches!(f, HostToViewer::Bell)),
+        "the bell, got {frames:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pre_attach_bells_are_not_replayed() {
+    // A viewer is not notified of BELs that rang before it attached (the bell baseline is
+    // seeded from the initial state).
+    let h = Harness::default_start();
+    h.publish_bell();
+    h.publish_bell();
+    let mut v = attach_controller(&h).await;
+    assert_eq!(
+        v.recv_quiet().await,
+        None,
+        "pre-attach bells must not replay on attach"
+    );
+    // A bell after attach IS delivered.
+    h.publish_bell();
+    assert!(matches!(v.recv().await, HostToViewer::Bell));
+    h.stop().await;
 }
