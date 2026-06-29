@@ -34,5 +34,13 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+# The cross-crate VIEWER_HOST end-to-end (`tests/host_e2e.rs`, §18 / M5 line 99) wires the
+# REAL host `ViewerHub` serving side to the REAL viewer attach loop over one AF_UNIX socket.
+# That test is `#![cfg(unix)]`, so the dependency is unix-gated — non-unix builds never pull
+# (or try to compile) the host crate. Dev-only regardless: the runtime graph stays
+# `viewer → {core, proto}` (host never depends on viewer, so there is no cycle).
+[target.'cfg(unix)'.dev-dependencies]
+crawmux-host.workspace = true
+
 [lints]
 workspace = true

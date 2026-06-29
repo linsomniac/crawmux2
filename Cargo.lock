@@ -433,6 +433,7 @@ name = "crawmux-viewer"
 version = "0.0.0"
 dependencies = [
  "crawmux-core",
+ "crawmux-host",
  "crawmux-proto",
  "crossterm",
  "futures",

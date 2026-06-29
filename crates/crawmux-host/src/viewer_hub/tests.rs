@@ -19,9 +19,9 @@ use tokio_util::bytes::Bytes;
 use tokio_util::codec::Framed;
 
 use crawmux_core::config::{Config, Size};
-use crawmux_core::grid::{Cell, Cursor, CursorShape, Rgb};
+use crawmux_core::grid::{Cell, CellAttrs, CellWidth, Color, Cursor, CursorShape, Rgb};
 use crawmux_core::input::{InputEvent, KeyCode, KeyKind, Modifiers};
-use crawmux_core::screen::ScreenSnapshot;
+use crawmux_core::screen::{ScreenSnapshot, MAX_TITLE_BYTES};
 use crawmux_core::wire::viewer_host::{DeniedReason, HostToViewer, ViewerToHost};
 use crawmux_core::wire::Role;
 use crawmux_proto::codec::{decode_body, encode_body, length_delimited};
@@ -83,6 +83,50 @@ fn filled_snapshot(cols: u16, rows: u16, glyph: &str, seq: u64) -> ScreenSnapsho
         };
     }
     s
+}
+
+/// A genuine **worst-case** `ScreenSnapshot` for `cfg`: exactly `max_cells` cells
+/// (the default 400×160 == 64 000) each carrying a `max_glyph_bytes` glyph + RGB fg/bg +
+/// *every* rendition attribute, plus a `MAX_TITLE_BYTES` title — the heaviest grid a
+/// validated config admits. Used to prove the derived `max_frame_length` budget (§7.3,
+/// `max_cells × (max_glyph_bytes + overhead) + header + title`) is **not** under-budgeted
+/// and that such a frame fans out to many viewers within the frame ceiling. `fill` (a
+/// printable-ASCII byte) distinguishes successive worst-case grids so a republish is a
+/// real change, not a no-op.
+fn worst_case_snapshot(cfg: &Config, fill: u8, seq: u64) -> ScreenSnapshot {
+    assert!(fill.is_ascii_graphic(), "fill must be printable ASCII");
+    let cols = cfg.max_cols;
+    let rows = cfg.max_rows;
+    assert!(
+        cols as usize * rows as usize <= cfg.max_cells as usize,
+        "the worst-case grid must respect the area cap"
+    );
+    // A `max_glyph_bytes`-long single-scalar-per-byte glyph: the per-cell glyph budget at
+    // its cap (the host's `cap_glyph` would keep a glyph exactly this long).
+    let glyph = String::from_utf8(vec![fill; cfg.max_glyph_bytes]).expect("ascii glyph");
+    let cell = Cell {
+        glyph,
+        fg: Color::Rgb(Rgb::new(0xAB, 0xCD, 0xEF)),
+        bg: Color::Rgb(Rgb::new(0x12, 0x34, 0x56)),
+        attrs: CellAttrs::all(),
+        width: CellWidth::Single,
+    };
+    ScreenSnapshot {
+        cols,
+        rows,
+        cells: vec![cell; cols as usize * rows as usize],
+        cursor: Cursor {
+            row: rows.saturating_sub(1),
+            col: cols.saturating_sub(1),
+            shape: CursorShape::Block,
+            visible: true,
+        },
+        default_fg: Rgb::new(0xFF, 0xFF, 0xFF),
+        default_bg: Rgb::new(0, 0, 0),
+        cursor_color: Rgb::new(0x80, 0x80, 0x80),
+        title: Some("t".repeat(MAX_TITLE_BYTES)),
+        seq,
+    }
 }
 
 /// A running ViewerHub bound to a private socket, plus the grid producer + a shutdown
@@ -931,6 +975,101 @@ async fn rapid_publishes_coalesce_to_one_frame_carrying_the_final_grid() {
         None,
         "no further frames — the publishes coalesced"
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_worst_case_grid_fans_out_to_many_viewers_within_the_frame_ceiling() {
+    // §18 max-grid multi-viewer stress (line 99). A worst-case `max_cells` snapshot
+    // (400×160, every cell a max-byte glyph + RGB + all attrs + a max title) fans out to
+    // N concurrent viewers while: (a) the serialized frame stays within the derived
+    // `max_frame_length` (and so the 16 MiB hard ceiling), proving the §7.3 budget is not
+    // under-budgeted and the host never emits a frame the wire codec would reject; and
+    // (b) a burst of worst-case updates coalesces to ≤ 1 pending frame per viewer (§7.4).
+    let cfg = Config::default();
+    let cap = cfg.derived_max_frame_bytes();
+    assert!(
+        cap <= cfg.hard_frame_ceiling_bytes,
+        "derived cap {cap} must be within the hard ceiling {}",
+        cfg.hard_frame_ceiling_bytes
+    );
+
+    // (a) The worst-case snapshot frame body fits the derived budget that the per-channel
+    // `length_delimited(derived_max_frame_bytes())` codec enforces on every viewer write.
+    let seed = worst_case_snapshot(&cfg, b'A', 0);
+    let frame = encode_body(&HostToViewer::Snapshot(seed.clone()), CodecId::Postcard).unwrap();
+    assert!(
+        frame.len() <= cap,
+        "worst-case snapshot {} B must fit the derived cap {cap} B",
+        frame.len()
+    );
+
+    // Fan the worst-case grid out to N viewers through the real hub.
+    const N: usize = 8;
+    let h = Harness::start_with_seed(cfg.clone(), seed.clone());
+    let mut viewers = Vec::with_capacity(N);
+    for _ in 0..N {
+        let mut v = TestViewer::connect(&h.path).await;
+        v.attach(Role::Observer, false).await;
+        match v.recv().await {
+            HostToViewer::Attached { cols, rows, .. } => {
+                assert_eq!(
+                    (cols, rows),
+                    (cfg.max_cols, cfg.max_rows),
+                    "the handshake reports the authoritative max-grid size"
+                );
+            }
+            other => panic!("expected Attached, got {other:?}"),
+        }
+        viewers.push(v);
+    }
+    // Every viewer receives the full worst-case initial snapshot intact — the derived cap
+    // accommodated the max grid for all N viewers (the §17 "× N viewers within budget").
+    for v in &mut viewers {
+        match v.recv().await {
+            HostToViewer::Snapshot(s) => {
+                assert_eq!(s.cells.len(), seed.cells.len(), "full max-cells grid");
+                assert_eq!((s.cols, s.rows), (seed.cols, seed.rows));
+            }
+            other => panic!("expected the initial Snapshot, got {other:?}"),
+        }
+    }
+
+    // (b) A synchronous burst of three *distinct* worst-case grids (each a near-total
+    // change vs. the baseline → the heaviest frame path) collapses to a single pending
+    // frame per viewer: the watch retains only the latest, so each viewer sees exactly
+    // one frame carrying the final ('D') grid and nothing more — ≤ 1 pending/viewer.
+    //
+    // AIDEV-NOTE: like the sibling coalescing tests above, the "≤ 1 frame per viewer"
+    // determinism depends on the default current-thread runtime + the absence of an
+    // `.await` between the three `publish()` calls (so the viewer tasks observe only the
+    // final watch value). Adding `flavor = "multi_thread"` here, or yielding between the
+    // publishes, would let a viewer occasionally receive an intermediate grid too, breaking
+    // the `recv_quiet() == None` check — the assertion verifies coalescing, not just the
+    // final-grid content.
+    h.publish(worst_case_snapshot(&cfg, b'B', 1));
+    h.publish(worst_case_snapshot(&cfg, b'C', 2));
+    let final_grid = worst_case_snapshot(&cfg, b'D', 3);
+    h.publish(final_grid.clone());
+
+    for v in &mut viewers {
+        // The viewer's baseline is the initial worst-case snapshot ('A').
+        let mut recon = seed.clone();
+        match v.recv().await {
+            HostToViewer::Snapshot(s) => recon = s,
+            HostToViewer::Delta(d) => apply_delta(&mut recon, &d),
+            other => panic!("expected one coalesced frame, got {other:?}"),
+        }
+        assert_eq!(
+            recon.cells, final_grid.cells,
+            "the single coalesced frame carries the final grid"
+        );
+        assert_eq!(
+            v.recv_quiet().await,
+            None,
+            "the burst coalesced to at most one pending frame per viewer"
+        );
+    }
     h.stop().await;
 }
 
