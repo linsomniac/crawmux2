@@ -23,6 +23,10 @@ futures = { workspace = true }
 # Structured logging for the ViewerHub accept loop / handshake (M5 line 86); the host
 # emits diagnostics the same way the Coordinator does (§16).
 tracing.workspace = true
+# The §7.5 InputEncoder validates a wire `KeyCode::Char` is exactly one printable grapheme
+# (M5 line 89) before emitting bytes — a multi-char / control-bearing Char is dropped so it
+# cannot inject raw escape sequences past the paste cap + bracketed-paste filter (§13).
+unicode-segmentation.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

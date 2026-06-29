@@ -97,6 +97,14 @@ pub enum HostToViewer {
     Exited { exit_code: Option<i32> },
     /// An attach / request was refused.
     Denied { reason: DeniedReason },
+    /// A non-fatal host-side notice for the operator (§7.3/§9.3) — e.g. a paste
+    /// that exceeded `max_paste_bytes` was truncated. `text` is **host-authored**
+    /// (never program/operator content), so the viewer renders it as a transient
+    /// status-line note and it is safe to log verbatim.
+    ///
+    /// AIDEV-NOTE: appended at the tail (postcard idx 7) — the §9.3 message set
+    /// was otherwise closed; the only paste-truncation signal the spec mandates.
+    Warning { text: String },
 }
 
 impl Redact for ViewerToHost {
@@ -139,6 +147,8 @@ impl Redact for HostToViewer {
             } => format!("ControllerChanged{{role={you_are_now:?}, {cols}x{rows}}}"),
             Self::Exited { exit_code } => format!("Exited{{exit_code={exit_code:?}}}"),
             Self::Denied { reason } => format!("Denied{{reason={reason:?}}}"),
+            // Host-authored, no program/operator content — safe to show verbatim.
+            Self::Warning { text } => format!("Warning{{{text}}}"),
         }
     }
 }
@@ -242,6 +252,9 @@ mod tests {
             HostToViewer::Denied {
                 reason: DeniedReason::Unsupported,
             },
+            HostToViewer::Warning {
+                text: "paste truncated".into(),
+            },
         ];
         for m in msgs {
             let bytes = postcard::to_allocvec(&m).unwrap();
@@ -335,6 +348,12 @@ mod tests {
                 reason: DeniedReason::Unsupported
             }),
             6
+        );
+        assert_eq!(
+            idx(&HostToViewer::Warning {
+                text: String::new()
+            }),
+            7
         );
         // DeniedReason
         assert_eq!(idx(&DeniedReason::Unsupported), 0);

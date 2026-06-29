@@ -7,6 +7,11 @@
 // The CoordinatorClient seam (trait + in-process fake; M2 / §4.4).
 pub mod coordinator;
 
+// The §7.5 InputEncoder: semantic `InputEvent` → PTY bytes via the live VtBackend
+// mode flags (M5 line 89). A pure, platform-independent module (no I/O); the M7
+// daemon's producer calls it with `backend.mode_flags()` and writes to the master.
+pub mod input_encoder;
+
 // The real `coord.sock`-backed CoordinatorClient (M4 line 80 / §4.2/§5/§9.1).
 #[cfg(unix)]
 pub mod coord_client;

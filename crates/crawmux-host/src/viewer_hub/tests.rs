@@ -20,6 +20,7 @@ use tokio_util::codec::Framed;
 
 use crawmux_core::config::{Config, Size};
 use crawmux_core::grid::{Cell, Cursor, CursorShape, Rgb};
+use crawmux_core::input::{InputEvent, KeyCode, KeyKind, Modifiers};
 use crawmux_core::screen::ScreenSnapshot;
 use crawmux_core::wire::viewer_host::{DeniedReason, HostToViewer, ViewerToHost};
 use crawmux_core::wire::Role;
@@ -1248,27 +1249,157 @@ async fn request_snapshot_must_not_consume_the_watch() {
 }
 
 #[test]
-fn resize_is_allowed_only_for_a_running_controller() {
-    use super::{resize_allowed, Exit};
-    // FIX-2 guard: the Resize gate honors a resize iff the AUTHORITATIVE role is controller
-    // AND the program has not exited. Deterministic — pure function over the gate inputs.
-    assert!(resize_allowed(Role::Controller, None));
+fn controller_active_gate_is_controller_and_running_only() {
+    use super::{controller_active, Exit};
+    // FIX-2 guard: the shared Resize/Input gate is honored iff the AUTHORITATIVE role is
+    // controller AND the program has not exited. Deterministic — pure function over inputs.
+    assert!(controller_active(Role::Controller, None));
     assert!(
-        !resize_allowed(Role::Observer, None),
+        !controller_active(Role::Observer, None),
         "observers are read-only"
     );
     assert!(
-        !resize_allowed(Role::Controller, Some(Exit { code: Some(0) })),
-        "no resize after a clean exit"
+        !controller_active(Role::Controller, Some(Exit { code: Some(0) })),
+        "no input/resize after a clean exit"
     );
     assert!(
-        !resize_allowed(Role::Controller, Some(Exit { code: None })),
-        "no resize after a signal-kill exit"
+        !controller_active(Role::Controller, Some(Exit { code: None })),
+        "no input/resize after a signal-kill exit"
     );
-    assert!(!resize_allowed(
+    assert!(!controller_active(
         Role::Observer,
         Some(Exit { code: Some(1) })
     ));
+}
+
+#[test]
+fn paste_accumulator_state_machine() {
+    use super::PasteAccumulator;
+
+    // Normal: chunks assemble; end yields (payload, untruncated, begin-generation) and resets.
+    let mut p = PasteAccumulator::new(1024);
+    p.begin(7);
+    p.chunk("foo");
+    p.chunk("bar");
+    assert_eq!(p.end(), Some(("foobar".to_string(), false, 7)));
+    // A stray end (no active paste) yields nothing.
+    assert_eq!(p.end(), None);
+
+    // FIX (Codex MAJOR): a chunk after a truncation is dropped — never refilled out of order.
+    let mut p = PasteAccumulator::new(4);
+    p.begin(0);
+    p.chunk("abcé"); // 'é' would split at byte 4 → keep "abc", latch truncated, 1 byte spare
+    p.chunk("X"); // must NOT refill the spare byte to "abcX"
+    assert_eq!(p.end(), Some(("abc".to_string(), true, 0)));
+
+    // FIX (Codex MAJOR): cancel abandons an in-progress paste (control lost mid-paste), and
+    // the accumulator is clean for the next one.
+    let mut p = PasteAccumulator::new(1024);
+    p.begin(0);
+    p.chunk("secret");
+    p.cancel();
+    assert_eq!(p.end(), None, "an abandoned paste must not flush");
+    p.begin(0);
+    p.chunk("ok");
+    assert_eq!(p.end(), Some(("ok".to_string(), false, 0)));
+
+    // A fresh begin discards a prior unterminated buffer.
+    let mut p = PasteAccumulator::new(1024);
+    p.begin(0);
+    p.chunk("stale");
+    p.begin(1);
+    p.chunk("fresh");
+    assert_eq!(p.end(), Some(("fresh".to_string(), false, 1)));
+
+    // A paste begun at generation G reports G back at end(), so the Input arm can compare it to
+    // the live generation (the coalescing-hole guard is the deterministic test below).
+    let mut p = PasteAccumulator::new(1024);
+    p.begin(5);
+    p.chunk("secret");
+    assert_eq!(p.end(), Some(("secret".to_string(), false, 5)));
+}
+
+#[test]
+fn the_control_generation_detects_a_coalesced_demote_repromote() {
+    // FIX (Codex confirmation MAJOR, deterministic): drive the EXACT coalescing the bug needed
+    // — a demote+repromote committed to a real `watch<ConnState>` via `set_role` BEFORE the
+    // receiver ever polls `changed()`. The role coalesces back to Controller (defeating the
+    // role-equality `cancel()`), but the generation counts both transitions, so the
+    // begin-vs-live generation check still abandons the paste. This FAILS if `set_role` stops
+    // bumping the generation — i.e. it catches a regression of the fix itself, which the steal/
+    // handoff integration test cannot (that one cancels via the observed role change).
+    use super::{set_role, ConnState, PasteAccumulator};
+    use std::collections::HashMap;
+
+    let id: super::registry::ViewerId = 1;
+    let (tx, rx) = watch::channel(ConnState {
+        role: Role::Controller,
+        cols: 80,
+        rows: 24,
+        control_generation: 0,
+    });
+    let mut notifiers: HashMap<super::registry::ViewerId, watch::Sender<ConnState>> =
+        HashMap::new();
+    notifiers.insert(id, tx);
+
+    // The controller begins a paste at the live generation (0).
+    let mut paste = PasteAccumulator::new(1024);
+    paste.begin(rx.borrow().control_generation);
+    paste.chunk("secret");
+
+    // Control is stolen then handed back — both committed before the receiver polls.
+    set_role(&notifiers, id, Role::Observer, 80, 24); // demote → gen 1
+    set_role(&notifiers, id, Role::Controller, 80, 24); // repromote → gen 2
+
+    // The receiver sees the role COALESCED back to Controller, but generation 2.
+    let live = *rx.borrow();
+    assert_eq!(
+        live.role,
+        Role::Controller,
+        "the role coalesced back to controller"
+    );
+    assert_eq!(
+        live.control_generation, 2,
+        "but the generation counted both transitions"
+    );
+
+    // The Input arm's flush gate (begin_gen != live gen) abandons the stale paste — even though
+    // the role gate alone (Controller) would have flushed it.
+    let (_text, _truncated, begin_gen) = paste.end().expect("active paste");
+    assert_ne!(
+        begin_gen, live.control_generation,
+        "a coalesced demote+repromote must be detected by the generation, not the role"
+    );
+}
+
+#[test]
+fn hub_command_debug_redacts_secret_input() {
+    // FIX (Codex/Workflow MAJOR): `HubCommand` carries typed/pasted content; its `Debug` must
+    // redact it (matching `InputEvent`/`HostToViewer`), not print it verbatim.
+    let p = format!(
+        "{:?}",
+        HubCommand::Paste {
+            text: "hunter2".into()
+        }
+    );
+    assert!(
+        !p.contains("hunter2"),
+        "paste content leaked via Debug: {p}"
+    );
+    assert!(p.contains("bytes"), "{p}");
+    // A typed key char must not appear (delegates to InputEvent's redacting Debug).
+    let k = format!(
+        "{:?}",
+        HubCommand::Key {
+            event: key_press("Q")
+        }
+    );
+    assert!(!k.contains('Q'), "key char leaked via Debug: {k}");
+    // A non-secret Resize is shown in full.
+    assert_eq!(
+        format!("{:?}", HubCommand::Resize { cols: 80, rows: 24 }),
+        "Resize{80x24}"
+    );
 }
 
 #[tokio::test]
@@ -1307,5 +1438,346 @@ async fn pre_attach_bells_are_not_replayed() {
     // A bell after attach IS delivered.
     h.publish_bell();
     assert!(matches!(v.recv().await, HostToViewer::Bell));
+    h.stop().await;
+}
+
+// ---- 5a-4: Input forwarding + paste cap/warn (M5 line 89) ----
+//
+// The hub forwards SEMANTIC controller input to the producer (it does not encode — the
+// §7.5 InputEncoder needs the producer's live mode flags). These tests pin the routing
+// (controller-only gate; key→`HubCommand::Key`; paste assembled+capped→`HubCommand::Paste`
+// + a `Warning` on truncation). The byte-level encoder is covered by the pure golden tests
+// in `crate::input_encoder`.
+
+fn key_press(c: &str) -> InputEvent {
+    InputEvent::Key {
+        code: KeyCode::Char(c.into()),
+        mods: Modifiers::empty(),
+        kind: KeyKind::Press,
+    }
+}
+
+#[tokio::test]
+async fn a_controller_key_is_forwarded_to_the_producer() {
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    let event = key_press("a");
+    v.send(&ViewerToHost::Input {
+        event: event.clone(),
+    })
+    .await;
+    assert_eq!(h.next_command().await, Some(HubCommand::Key { event }));
+    // A named key forwards verbatim too (the producer encodes per the mode flags).
+    let enter = InputEvent::Key {
+        code: KeyCode::Enter,
+        mods: Modifiers::CTRL,
+        kind: KeyKind::Press,
+    };
+    v.send(&ViewerToHost::Input {
+        event: enter.clone(),
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Key { event: enter })
+    );
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_observer_input_is_ignored() {
+    let mut h = Harness::default_start();
+    // A controller holds the session, so the second viewer is an observer (read-only input).
+    let _ctrl = attach_controller(&h).await;
+    let mut obs = TestViewer::connect(&h.path).await;
+    obs.attach(Role::Controller, false).await; // downgraded to observer
+    assert!(matches!(
+        obs.recv().await,
+        HostToViewer::Attached {
+            granted_role: Role::Observer,
+            ..
+        }
+    ));
+    assert!(matches!(obs.recv().await, HostToViewer::Snapshot(_)));
+
+    obs.send(&ViewerToHost::Input {
+        event: key_press("x"),
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        None,
+        "an observer must not inject input"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn input_after_exit_is_ignored() {
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    h.publish_exit(Some(0));
+    assert!(matches!(v.recv().await, HostToViewer::Exited { .. }));
+    // The grid is final; the controller is now read-only.
+    v.send(&ViewerToHost::Input {
+        event: key_press("q"),
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        None,
+        "no input after exit (read-only, §6.2)"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_paste_under_the_cap_is_assembled_and_forwarded_whole() {
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteBegin,
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "hello ".into(),
+        },
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "world".into(),
+        },
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Paste {
+            text: "hello world".into()
+        })
+    );
+    // No Warning was sent (within the cap), and no extra frame fans out.
+    assert_eq!(v.recv_quiet().await, None);
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_paste_forwards_an_empty_payload_without_warning() {
+    // PasteBegin immediately followed by PasteEnd: a degenerate but valid paste (the
+    // producer's `wrap_paste` emits just the bracketed markers, matching real terminals).
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteBegin,
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Paste {
+            text: String::new()
+        })
+    );
+    assert_eq!(v.recv_quiet().await, None);
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_stray_paste_end_is_ignored() {
+    // A PasteEnd / PasteChunk with no active paste is dropped (strict framing) — nothing
+    // is forwarded.
+    let mut h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk { text: "x".into() },
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        None,
+        "a paste without PasteBegin is ignored"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_oversize_paste_is_truncated_and_warned() {
+    let config = Config {
+        max_paste_bytes: 8,
+        ..Config::default()
+    };
+    let mut h = Harness::start(config);
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteBegin,
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "12345".into(),
+        },
+    })
+    .await;
+    // This chunk pushes past the 8-byte cap → only the first 3 of its bytes are kept.
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "67890".into(),
+        },
+    })
+    .await;
+    // A further chunk after the overflow must be dropped (not refill any leftover budget).
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "ZZZZ".into(),
+        },
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    // The producer receives exactly the capped payload, never lost entirely.
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Paste {
+            text: "12345678".into()
+        })
+    );
+    // The viewer is warned about the truncation.
+    match v.recv().await {
+        HostToViewer::Warning { text } => {
+            assert!(
+                text.contains("truncated"),
+                "unexpected warning text: {text}"
+            );
+            assert!(text.contains('8'), "warning should cite the limit: {text}");
+        }
+        other => panic!("expected a Warning, got {other:?}"),
+    }
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn paste_truncation_never_splits_a_utf8_grapheme() {
+    // The cap (4) lands in the middle of the 2-byte 'é'; the partial char is dropped whole
+    // rather than splitting it (the payload stays valid UTF-8).
+    let config = Config {
+        max_paste_bytes: 4,
+        ..Config::default()
+    };
+    let mut h = Harness::start(config);
+    let mut v = attach_controller(&h).await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteBegin,
+    })
+    .await;
+    // "abcé" = 3 ASCII + a 2-byte 'é' = 5 bytes; cap 4 keeps "abc" (é would split at byte 4).
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "abcé".into(),
+        },
+    })
+    .await;
+    v.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Paste { text: "abc".into() })
+    );
+    assert!(matches!(v.recv().await, HostToViewer::Warning { .. }));
+    drop(v);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_paste_interrupted_by_control_loss_is_not_flushed() {
+    // FIX (Codex confirmation MAJOR): a paste must belong to one continuous controller tenure.
+    // If control is lost and regained between PasteBegin and PasteEnd, the pre-interruption
+    // content must NOT flush — even though the viewer is the controller again at PasteEnd.
+    let mut h = Harness::default_start();
+    let mut a = attach_controller(&h).await; // A is controller
+                                             // A begins a paste, then a Resize as a SYNC BARRIER: when the hub forwards the Resize, A's
+                                             // task has provably processed the PasteBegin/PasteChunk first (at generation 0, controller).
+    a.send(&ViewerToHost::Input {
+        event: InputEvent::PasteBegin,
+    })
+    .await;
+    a.send(&ViewerToHost::Input {
+        event: InputEvent::PasteChunk {
+            text: "secret".into(),
+        },
+    })
+    .await;
+    a.send(&ViewerToHost::Resize {
+        cols: 100,
+        rows: 40,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        Some(HubCommand::Resize {
+            cols: 100,
+            rows: 40
+        }),
+        "the barrier proves A buffered the paste while still the controller"
+    );
+
+    // B steals control → A is demoted to observer (A observes it, so its task ran the arm).
+    let mut b = TestViewer::connect(&h.path).await;
+    b.attach(Role::Controller, true).await; // steal
+    assert!(matches!(
+        b.recv().await,
+        HostToViewer::Attached {
+            granted_role: Role::Controller,
+            ..
+        }
+    ));
+    assert!(matches!(b.recv().await, HostToViewer::Snapshot(_)));
+    assert!(matches!(
+        a.recv_control().await,
+        HostToViewer::ControllerChanged {
+            you_are_now: Role::Observer,
+            ..
+        }
+    ));
+
+    // B detaches → control hands back to A (the longest-attached observer).
+    b.send(&ViewerToHost::Detach).await;
+    assert!(matches!(
+        a.recv_control().await,
+        HostToViewer::ControllerChanged {
+            you_are_now: Role::Controller,
+            ..
+        }
+    ));
+
+    // A (controller again) ends the paste — the interrupted content must be abandoned.
+    a.send(&ViewerToHost::Input {
+        event: InputEvent::PasteEnd,
+    })
+    .await;
+    assert_eq!(
+        h.next_command().await,
+        None,
+        "a paste whose controller tenure was interrupted is not flushed"
+    );
     h.stop().await;
 }

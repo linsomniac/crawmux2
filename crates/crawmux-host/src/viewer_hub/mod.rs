@@ -4,28 +4,26 @@
 //! including `steal` and longest-attached-observer handoff — and fans out the per-viewer
 //! snapshot/delta screen stream off a shared [`ScreenWatch`] (§7.4).
 //!
-//! Covered here (checklist M5 lines 86–88): the accept loop, the `Hello` handshake,
+//! Covered here (checklist M5 lines 86–89): the accept loop, the `Hello` handshake,
 //! controller/observer arbitration + handoff, the per-viewer fan-out (initial snapshot
 //! then coalesced deltas on a ≤16.6ms tick; the dirty-fraction snapshot resync; the
-//! per-viewer write-deadline disconnect; `RequestSnapshot`), and the event/control
-//! surface: `Bell` (one per BEL-counter increase), `Exited` (after the final grid, then
-//! read-only, §6.2), `RequestNewWindow`→`Denied{Unsupported}` (G10 reserved), and a
-//! controller `Resize` clamped to the caps (`Config::clamp_to_caps`) and forwarded to the
-//! producer ([`HubCommand`]). Each viewer diffs the latest published [`ScreenState`]
-//! snapshot against **its own** last-sent baseline, which advances only after a successful
-//! write (§7.4). The `ControllerChanged` size + `Bell`/`Exited` derive from the producer
-//! [`ScreenState`]; screen frames are identical for controllers and observers (the
-//! read-only distinction is about input).
-//!
-//! The InputEncoder (semantic `InputEvent`→PTY bytes) is the following slice (line 89);
-//! `Input` frames are accepted and deferred for now, and the oversize-**paste** truncation
-//! (§7.3/§9.3) lands with it (it needs the paste-accumulation plumbing).
+//! per-viewer write-deadline disconnect; `RequestSnapshot`), the event surface: `Bell`
+//! (one per BEL-counter increase), `Exited` (after the final grid, then read-only, §6.2),
+//! `RequestNewWindow`→`Denied{Unsupported}` (G10 reserved), and the **controller input**
+//! path: a `Resize` clamped to the caps (`Config::clamp_to_caps`) and forwarded; a `Key`
+//! forwarded verbatim; a paste accumulated + `max_paste_bytes`-capped (a truncation warns
+//! the viewer via `HostToViewer::Warning`, §7.3/§9.3), all via [`HubCommand`]. The hub
+//! forwards **semantic** input — it does not encode; the producer runs the §7.5
+//! [`input_encoder`](crate::input_encoder) where the live `VtBackend` mode flags live.
+//! Each viewer diffs the latest published [`ScreenState`] snapshot against **its own**
+//! last-sent baseline, which advances only after a successful write (§7.4). Screen frames
+//! are identical for controllers and observers (the read-only distinction is about input).
 //!
 //! AIDEV-NOTE: the live grid producer (a `VtBackend` fed by `PtyIo` publishing
-//! [`ScreenState`] + draining controller `Resize`/input from the [`HubControl`] channel)
-//! is wired by the M7 daemon, which also converts the bound
-//! `RunningSession::instance_listener` (std) to a tokio listener and calls
-//! [`ViewerHub::serve`].
+//! [`ScreenState`] + draining controller `Resize`/`Key`/`Paste` from the [`HubControl`]
+//! channel and encoding them to the PTY master) is wired by the M7 daemon, which also
+//! converts the bound `RunningSession::instance_listener` (std) to a tokio listener and
+//! calls [`ViewerHub::serve`].
 
 pub mod registry;
 
@@ -42,6 +40,7 @@ use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crawmux_core::config::{Config, Size};
+use crawmux_core::input::InputEvent;
 use crawmux_core::redact::Redact;
 use crawmux_core::screen::{DeltaOp, ScreenDelta, ScreenSnapshot, TitleDelta};
 use crawmux_core::wire::viewer_host::{DeniedReason, HostToViewer, ViewerToHost};
@@ -85,14 +84,36 @@ pub type ScreenWatch = watch::Receiver<Arc<ScreenState>>;
 
 /// A hub→producer control message. Exactly one producer (the PTY loop) consumes these.
 ///
-/// AIDEV-NOTE: wire-internal, not on any socket. The M5 line-89 InputEncoder will add an
-/// `Input(Vec<u8>)` variant (encoded controller bytes); for now only the controller
-/// `Resize` (already clamped to the caps) flows here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// AIDEV-NOTE: wire-internal, not on any socket. The producer (the M7 daemon owning the
+/// `VtBackend`) runs the §7.5 [`input_encoder`](crate::input_encoder) — the encoder needs
+/// the live `backend.mode_flags()`, which the hub does not hold, so the hub forwards
+/// **semantic** input (not pre-encoded bytes) and the producer encodes where the backend
+/// lives. `Key` carries a single non-paste key event; `Paste` carries an assembled,
+/// already-`max_paste_bytes`-capped payload (the hub caps + warns; the producer wraps).
+#[derive(Clone, PartialEq, Eq)]
 pub enum HubCommand {
     /// Resize the PTY + VtEngine to this (cap-clamped) size; the producer then republishes
     /// a fresh snapshot, which fans out as a dimension-change `Snapshot` (§6.4/§7.4).
     Resize { cols: u16, rows: u16 },
+    /// A single controller key event (press/repeat; the encoder drops `Release`). The
+    /// producer runs `input_encoder::encode(&event, backend.mode_flags(), opts)` → master.
+    Key { event: InputEvent },
+    /// An assembled controller paste, already truncated to `max_paste_bytes` by the hub.
+    /// The producer runs `input_encoder::wrap_paste(&text, backend.mode_flags().bracketed_paste)`.
+    Paste { text: String },
+}
+
+// `Debug` is **redacting** (matching `InputEvent`/`HostToViewer`): the `Key` event and a
+// `Paste` payload can carry a typed/pasted secret, so `{:?}` must show only the shape — never
+// the content. (Derived `Debug` would print the paste `String` verbatim.)
+impl std::fmt::Debug for HubCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resize { cols, rows } => write!(f, "Resize{{{cols}x{rows}}}"),
+            Self::Key { event } => write!(f, "Key{{{}}}", event.redact()),
+            Self::Paste { text } => write!(f, "Paste{{{} bytes}}", text.len()),
+        }
+    }
 }
 
 /// The hub→producer control sender (bounded; the producer is the sole consumer).
@@ -130,6 +151,12 @@ struct ConnState {
     /// (§6.4 `ControllerChanged { cols, rows }`); the host never auto-resizes.
     cols: u16,
     rows: u16,
+    /// A monotonic counter bumped on **every** role transition of this connection
+    /// (demote/promote). Unlike `role`, it cannot coalesce back to a prior value, so a
+    /// demote-then-repromote that the connection never observed individually is still
+    /// detectable: a paste is flushed only if this generation is unchanged from its
+    /// `PasteBegin`, abandoning any paste whose controller tenure was interrupted (§6.4).
+    control_generation: u64,
 }
 
 /// The hub's shared mutable state. The roster and the per-connection notifier map are
@@ -371,6 +398,7 @@ async fn run_attached(
             role: grant.granted,
             cols: initial.cols,
             rows: initial.rows,
+            control_generation: 0,
         });
         inner.notifiers.insert(grant.id, state_tx);
         if let Some(displaced) = grant.displaced_controller {
@@ -441,6 +469,9 @@ async fn run_attached(
             return;
         }
     }
+    // Per-connection paste buffer: the hub caps a controller's paste at `max_paste_bytes`
+    // and warns the viewer on truncation; the producer wraps the assembled payload (§7.3/§9.3).
+    let mut paste = PasteAccumulator::new(shared.config.max_paste_bytes);
     let mut ticker = tokio::time::interval(FRAME_TICK);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -479,7 +510,7 @@ async fn run_attached(
                         // auto-resizes.
                         let role = state_rx.borrow().role;
                         let exited = screen_rx.borrow().exited;
-                        if resize_allowed(role, exited) {
+                        if controller_active(role, exited) {
                             let clamped = shared.config.clamp_to_caps(Size { cols, rows });
                             if let Err(e) = shared.control.try_send(HubCommand::Resize {
                                 cols: clamped.cols,
@@ -502,10 +533,63 @@ async fn run_attached(
                             break;
                         }
                     }
-                    Ok(msg @ ViewerToHost::Input { .. }) => {
-                        // M5 line 89 (InputEncoder): accepted and ignored for now (observers
-                        // and EXITED sessions are already read-only).
-                        tracing::trace!(viewer_id = id, msg = %msg.redact(), "ViewerHub: Input deferred to line 89");
+                    Ok(ViewerToHost::Input { event }) => {
+                        // Only the controller may send input, and not after exit (§9.3/§6.2)
+                        // — the SAME `controller_active` gate as Resize, read from the
+                        // AUTHORITATIVE current watches via `borrow` (the local latches lag).
+                        // The hub does NOT encode: the §7.5 InputEncoder needs the live
+                        // `backend.mode_flags()`, which lives in the producer, so the hub
+                        // forwards SEMANTIC input — a key event (`HubCommand::Key`) or, for a
+                        // paste, the assembled+capped payload (`HubCommand::Paste`) — and the
+                        // producer encodes where the backend lives.
+                        let state = *state_rx.borrow();
+                        let exited = screen_rx.borrow().exited;
+                        if !controller_active(state.role, exited) {
+                            tracing::trace!(viewer_id = id, "ViewerHub: ignoring Input from a non-controller / exited session");
+                        } else {
+                            match event {
+                                InputEvent::PasteBegin => paste.begin(state.control_generation),
+                                InputEvent::PasteChunk { text } => paste.chunk(&text),
+                                InputEvent::PasteEnd => {
+                                    if let Some((text, truncated, begin_gen)) = paste.end() {
+                                        // A paste belongs to ONE continuous controller tenure
+                                        // (§6.4): flush only if control did not change hands
+                                        // since PasteBegin. The live generation is read here
+                                        // (authoritative + synchronous), so this holds even if
+                                        // a demote+repromote coalesced in the role watch and
+                                        // the `cancel()` in the role-change arm never ran.
+                                        if begin_gen != state.control_generation {
+                                            tracing::debug!(viewer_id = id, "ViewerHub: discarding a paste interrupted by a control change");
+                                        } else {
+                                            // Forward the (capped) paste FIRST so the input is
+                                            // never lost, then warn the viewer if we cut it.
+                                            if let Err(e) = shared.control.try_send(HubCommand::Paste { text }) {
+                                                tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a paste");
+                                            }
+                                            if truncated {
+                                                let warning = HostToViewer::Warning {
+                                                    text: format!(
+                                                        "paste exceeded the {}-byte limit and was truncated",
+                                                        shared.config.max_paste_bytes
+                                                    ),
+                                                };
+                                                if let Err(e) = send_frame(&mut framed, &warning, codec, deadline).await {
+                                                    tracing::debug!(viewer_id = id, error = %e, "ViewerHub failed to send paste Warning; dropping");
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // A key event: forward as-is; the producer's encoder applies
+                                // the mode flags and drops `Release` (v1).
+                                key @ InputEvent::Key { .. } => {
+                                    if let Err(e) = shared.control.try_send(HubCommand::Key { event: key }) {
+                                        tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a key");
+                                    }
+                                }
+                            }
+                        }
                     }
                     Ok(ViewerToHost::Attach { .. }) => {
                         // A repeat Attach on an established connection is not part of the
@@ -537,6 +621,10 @@ async fn run_attached(
                     // below), or extend this gate to compare `(role, cols, rows)`.
                     if state.role != last_role {
                         last_role = state.role;
+                        // Control continuity broke: abandon any in-progress paste so a
+                        // demote-then-repromote sequence cannot flush stale pre-demotion
+                        // content on a later PasteEnd (a paste belongs to one tenure).
+                        paste.cancel();
                         let cc = HostToViewer::ControllerChanged {
                             you_are_now: state.role,
                             cols: state.cols,
@@ -677,13 +765,112 @@ fn snapshot_for_request(screen: &ScreenWatch) -> Arc<ScreenSnapshot> {
     screen.borrow().snapshot.clone()
 }
 
-/// Whether a controller `Resize` is honored (§6.4/§6.2): only the controller may resize,
-/// and not after the program exited (read-only). Both arguments are read from the
-/// **authoritative** current watches by the caller — the local `last_role`/`exit_sent`
-/// latches lag (a just-demoted controller, or one whose program just exited, must not slip
-/// a resize through).
-fn resize_allowed(role: Role, exited: Option<Exit>) -> bool {
+/// Whether this connection may act as the controller on a still-running session — the
+/// shared gate for the two controller-only requests, `Resize` and `Input` (§9.3): only the
+/// controller may send them, and not after the program exited (read-only, §6.4/§6.2). Both
+/// arguments are read from the **authoritative** current watches by the caller — the local
+/// `last_role`/`exit_sent` latches lag (a just-demoted controller, or one whose program just
+/// exited, must not slip a resize or a keystroke through).
+fn controller_active(role: Role, exited: Option<Exit>) -> bool {
     role == Role::Controller && exited.is_none()
+}
+
+/// Per-connection bracketed-paste accumulator (§7.3/§9.3). The hub buffers a controller's
+/// paste across `PasteChunk`s, enforcing `max_paste_bytes` by truncating the excess (never
+/// erroring), and on `PasteEnd` hands the assembled, already-capped payload to the producer
+/// (`HubCommand::Paste`) while warning the viewer if it was truncated (`HostToViewer::Warning`).
+/// The producer wraps the payload in bracketed-paste markers (it owns the mode flag), so the
+/// hub never needs the backend. Strict framing: a `PasteChunk`/`PasteEnd` with no active
+/// paste is ignored, and a fresh `PasteBegin` always resets cleanly.
+#[derive(Debug)]
+struct PasteAccumulator {
+    active: bool,
+    buf: String,
+    truncated: bool,
+    cap: usize,
+    /// The connection's `control_generation` captured at `PasteBegin`. The caller compares it
+    /// to the live generation at `PasteEnd` to abandon a paste whose controller tenure was
+    /// interrupted (a coalesced demote+repromote the role-watch alone would miss).
+    begin_generation: u64,
+}
+
+impl PasteAccumulator {
+    fn new(cap: usize) -> Self {
+        Self {
+            active: false,
+            buf: String::new(),
+            truncated: false,
+            cap,
+            begin_generation: 0,
+        }
+    }
+
+    /// Begin (or restart) a paste at control generation `gen` — clears any partial buffer from
+    /// a prior, unterminated one.
+    fn begin(&mut self, gen: u64) {
+        self.active = true;
+        self.buf.clear();
+        self.truncated = false;
+        self.begin_generation = gen;
+    }
+
+    /// Abandon any in-progress paste (the connection lost control, §6.4) — the partial buffer
+    /// must NOT survive a demotion to flush on a later re-promotion.
+    fn cancel(&mut self) {
+        self.active = false;
+        self.buf.clear();
+        self.truncated = false;
+    }
+
+    /// Append a chunk, capping the total at `cap`. No-op when no paste is active. The kept
+    /// payload is a **prefix** of the logical paste: once a chunk overflows the cap, this and
+    /// every later chunk are dropped (never refilled from a later chunk — that would splice
+    /// out-of-order content past the truncation point), and `truncated` is latched.
+    fn chunk(&mut self, text: &str) {
+        if !self.active || self.truncated {
+            return;
+        }
+        let remaining = self.cap.saturating_sub(self.buf.len());
+        if text.len() <= remaining {
+            self.buf.push_str(text);
+        } else {
+            let end = floor_char_boundary(text, remaining);
+            self.buf.push_str(&text[..end]);
+            self.truncated = true;
+        }
+    }
+
+    /// Finish the paste: returns `(payload, was_truncated, begin_generation)`, or `None` for a
+    /// stray `PasteEnd` with no active paste. Leaves the accumulator inactive and empty, ready
+    /// for the next. The caller checks `begin_generation` against the live control generation
+    /// before flushing (a paste belongs to one continuous controller tenure).
+    fn end(&mut self) -> Option<(String, bool, u64)> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        let truncated = self.truncated;
+        self.truncated = false;
+        Some((
+            std::mem::take(&mut self.buf),
+            truncated,
+            self.begin_generation,
+        ))
+    }
+}
+
+/// The largest index `<= max_bytes` that lands on a UTF-8 char boundary of `s`, so a
+/// byte-budget truncation never splits a multi-byte grapheme. (`str::floor_char_boundary`
+/// is still unstable, so we implement it.)
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// Publish a role change to one connection's `watch` (§6.4). Infallible and lossless for
@@ -702,6 +889,9 @@ fn set_role(
             state.role = role;
             state.cols = cols;
             state.rows = rows;
+            // Bump on every transition so a coalesced demote+repromote is still detectable
+            // by the paste-tenure check (the only writers here are real role changes).
+            state.control_generation = state.control_generation.wrapping_add(1);
         });
     }
 }
