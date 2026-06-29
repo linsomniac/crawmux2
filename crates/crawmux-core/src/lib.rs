@@ -24,6 +24,7 @@ pub mod input;
 pub mod logging;
 pub mod process;
 pub mod reconcile;
+pub mod reconstruct;
 pub mod redact;
 pub mod sanitize;
 pub mod screen;

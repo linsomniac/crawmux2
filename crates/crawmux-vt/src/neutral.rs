@@ -13,6 +13,13 @@
 use crawmux_core::grid::Cell;
 use crawmux_core::screen::{DeltaOp, ScreenDelta, ScreenSnapshot, TitleDelta};
 
+// Reconstruction (apply a delta onto a baseline) lives in `crawmux-core` so the
+// viewer can use it without depending on this crate (M5 5b-4). Re-export
+// `apply_delta` so this module's consumers are unchanged, and use the shared
+// cell-op/scroll primitives in the scroll-candidate verify below.
+pub use crawmux_core::reconstruct::apply_delta;
+use crawmux_core::reconstruct::{apply_cell_ops, scroll_region};
+
 /// Canonicalize a cell glyph to the neutral blank convention: a lone space is
 /// visually identical to a blank cell, so it maps to the empty string
 /// ([`Cell::blank`](crawmux_core::grid::Cell::blank)'s glyph). Backends differ on
@@ -312,160 +319,6 @@ fn ops_cost(ops: &[DeltaOp]) -> usize {
             DeltaOp::Scroll { .. } => SCROLL_COST,
         })
         .sum()
-}
-
-/// Apply `delta` onto `snapshot` in place (viewer reconstruction, §7.4). After
-/// this, `snapshot` equals the producer's grid at `delta.seq`.
-///
-/// `cols`/`rows` are unchanged (a resize arrives as a fresh snapshot). Ops that
-/// reference out-of-bounds positions are clamped/skipped defensively.
-pub fn apply_delta(snapshot: &mut ScreenSnapshot, delta: &ScreenDelta) {
-    apply_cell_ops(snapshot, &delta.ops);
-    snapshot.cursor = delta.cursor;
-    if let Some(fg) = delta.default_fg {
-        snapshot.default_fg = fg;
-    }
-    if let Some(bg) = delta.default_bg {
-        snapshot.default_bg = bg;
-    }
-    if let Some(cc) = delta.cursor_color {
-        snapshot.cursor_color = cc;
-    }
-    if let TitleDelta::Set(t) = &delta.title {
-        snapshot.title = t.clone();
-    }
-    snapshot.seq = delta.seq;
-
-    // Defense-in-depth: a future optimized/dirty-row producer (M1) could emit an
-    // op that bisects a wide glyph; catch the §7.3 invariant break in debug.
-    #[cfg(debug_assertions)]
-    debug_assert_wide_cell_invariant(snapshot);
-}
-
-/// Apply only the cell-affecting ops (`PutCells`/`ClearRegion`/`Scroll`) to a
-/// snapshot's grid — shared by [`apply_delta`] and the scroll-candidate verify
-/// (so the verify needs no probe `ScreenDelta` / `Vec` clone). Out-of-bounds
-/// positions are clamped/skipped defensively.
-fn apply_cell_ops(snapshot: &mut ScreenSnapshot, ops: &[DeltaOp]) {
-    let cols = snapshot.cols;
-    let rows = snapshot.rows;
-    for op in ops {
-        match op {
-            DeltaOp::PutCells { row, col, cells } => {
-                if *row >= rows {
-                    continue;
-                }
-                for (i, cell) in cells.iter().enumerate() {
-                    let c = *col as usize + i;
-                    if c >= cols as usize {
-                        break;
-                    }
-                    let idx = *row as usize * cols as usize + c;
-                    snapshot.cells[idx] = cell.clone();
-                }
-            }
-            DeltaOp::ClearRegion {
-                row,
-                col,
-                rows: h,
-                cols: w,
-            } => {
-                for r in *row..(row.saturating_add(*h)).min(rows) {
-                    for c in *col..(col.saturating_add(*w)).min(cols) {
-                        let idx = r as usize * cols as usize + c as usize;
-                        snapshot.cells[idx] = Cell::blank();
-                    }
-                }
-            }
-            DeltaOp::Scroll { top, bottom, count } => {
-                scroll_region(snapshot, *top, *bottom, *count);
-            }
-        }
-    }
-}
-
-/// Debug-only check of the §7.3 wide-cell invariant on a reconstructed grid: a
-/// `Wide` lead is immediately followed by a `Continuation` (and never sits in the
-/// last column), and a `Continuation` is immediately preceded by a `Wide`. A
-/// malformed delta (e.g. a `ClearRegion` edge that bisects a wide glyph) trips
-/// this rather than silently mis-rendering.
-#[cfg(debug_assertions)]
-fn debug_assert_wide_cell_invariant(s: &ScreenSnapshot) {
-    use crawmux_core::grid::CellWidth;
-    let cols = s.cols as usize;
-    for row in 0..s.rows as usize {
-        for col in 0..cols {
-            match s.cells[row * cols + col].width {
-                CellWidth::Wide => {
-                    debug_assert!(
-                        col + 1 < cols
-                            && s.cells[row * cols + col + 1].width == CellWidth::Continuation,
-                        "wide-cell invariant: Wide at ({row},{col}) lacks a trailing Continuation",
-                    );
-                }
-                CellWidth::Continuation => {
-                    debug_assert!(
-                        col > 0 && s.cells[row * cols + col - 1].width == CellWidth::Wide,
-                        "wide-cell invariant: orphan Continuation at ({row},{col})",
-                    );
-                }
-                CellWidth::Single => {}
-            }
-        }
-    }
-}
-
-/// Scroll rows `[top, bottom]` (inclusive) by `count` (positive = content up).
-/// Vacated rows become blank. Out-of-range bounds are clamped.
-fn scroll_region(snapshot: &mut ScreenSnapshot, top: u16, bottom: u16, count: i16) {
-    let cols = snapshot.cols as usize;
-    let rows = snapshot.rows;
-    if rows == 0 || count == 0 {
-        return;
-    }
-    // Clamp an over-broad bottom to the last row (rather than dropping the op).
-    let bottom = bottom.min(rows - 1);
-    if top > bottom {
-        return;
-    }
-    let top = top as usize;
-    let bottom = bottom as usize;
-    let height = bottom - top + 1;
-    let shift = count.unsigned_abs() as usize;
-    let row =
-        |snapshot: &ScreenSnapshot, r: usize| snapshot.cells[r * cols..r * cols + cols].to_vec();
-    if shift >= height {
-        // Everything scrolls away.
-        for r in top..=bottom {
-            blank_row(snapshot, r, cols);
-        }
-        return;
-    }
-    if count > 0 {
-        // Content moves up: row r takes row r+shift; bottom `shift` rows blanked.
-        for r in top..=(bottom - shift) {
-            let src = row(snapshot, r + shift);
-            snapshot.cells[r * cols..r * cols + cols].clone_from_slice(&src);
-        }
-        for r in (bottom - shift + 1)..=bottom {
-            blank_row(snapshot, r, cols);
-        }
-    } else {
-        // Content moves down: row r takes row r-shift; top `shift` rows blanked.
-        for r in (top + shift..=bottom).rev() {
-            let src = row(snapshot, r - shift);
-            snapshot.cells[r * cols..r * cols + cols].clone_from_slice(&src);
-        }
-        for r in top..(top + shift) {
-            blank_row(snapshot, r, cols);
-        }
-    }
-}
-
-fn blank_row(snapshot: &mut ScreenSnapshot, r: usize, cols: usize) {
-    for c in 0..cols {
-        snapshot.cells[r * cols + c] = Cell::blank();
-    }
 }
 
 fn cell_at(s: &ScreenSnapshot, col: u16, row: u16, cols: u16) -> &Cell {
