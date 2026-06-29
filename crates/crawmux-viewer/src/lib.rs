@@ -2,5 +2,9 @@
 //! AttachClient, the neutral-grid widget, input normalization, and the keymap
 //! (impl-guide §2; spec §6).
 //!
-//! P0: crate skeleton only.
+//! Built bottom-up (M5 5b): the pure, render-agnostic pieces first (the §8.4
+//! dashboard ranking + §13 sanitization), then the socket clients and the
+//! `ratatui` rendering.
 #![forbid(unsafe_code)]
+
+pub mod dashboard;
