@@ -7,6 +7,7 @@
 //! `ratatui` rendering.
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod attach;
 pub mod dashboard;
 pub mod input;
