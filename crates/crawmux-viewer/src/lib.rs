@@ -8,3 +8,4 @@
 #![forbid(unsafe_code)]
 
 pub mod dashboard;
+pub mod input;
