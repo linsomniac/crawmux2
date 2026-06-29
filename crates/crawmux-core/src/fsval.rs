@@ -30,6 +30,15 @@ fn dir_open_flags() -> OFlag {
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
 }
 
+/// The current effective uid — a safe wrapper over `geteuid()` for callers (e.g.
+/// the viewer's `#![forbid(unsafe_code)]` attach-path re-validation, §13 SEC-r7)
+/// that need to compare a file owner against the operator without depending on
+/// `nix`/`libc` directly.
+#[must_use]
+pub fn effective_uid() -> u32 {
+    geteuid().as_raw()
+}
+
 /// Why a path failed secure validation. All variants are fail-closed.
 #[derive(Debug)]
 pub enum FsError {
@@ -311,6 +320,11 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
+
+    #[test]
+    fn effective_uid_matches_geteuid() {
+        assert_eq!(effective_uid(), geteuid().as_raw());
+    }
 
     /// A secure 0700 base for the anchor-walk tests, or `None` to skip them.
     ///
