@@ -20,8 +20,32 @@
 pub mod dashboard_ui;
 pub mod pan;
 
+// The terminal guard + the async event loops + entry points speak over AF_UNIX
+// sockets (the CoordClient / AttachClient transports) and drive a real `crossterm`
+// terminal, so they are Unix-only — gated together with their re-exports.
+#[cfg(unix)]
+pub mod attach_loop;
+#[cfg(unix)]
+pub mod dashboard_loop;
+#[cfg(unix)]
+pub mod error;
+#[cfg(unix)]
+pub mod run;
+#[cfg(unix)]
+pub mod terminal;
+
+#[cfg(unix)]
+pub use attach_loop::{run_attach_session, AttachReturn};
+#[cfg(unix)]
+pub use dashboard_loop::{run_dashboard, DashOutcome};
 pub use dashboard_ui::{DashboardUi, EditField, UiEffect};
+#[cfg(unix)]
+pub use error::AppError;
 pub use pan::pan_delta;
+#[cfg(unix)]
+pub use run::{run_attach, run_ui};
+#[cfg(unix)]
+pub use terminal::{CrosstermControl, TermControl, TerminalGuard};
 
 /// How the viewer was launched, which decides the **detach behavior** (§6.3/§6.5):
 /// a viewer started via `crawmux run`/`crawmux attach` attaches directly and

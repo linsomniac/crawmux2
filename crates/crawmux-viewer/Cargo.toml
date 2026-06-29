@@ -20,8 +20,10 @@ ratatui.workspace = true
 # faithful grid relies on ratatui's own width handling; this is for the chrome.
 unicode-width.workspace = true
 # TUI input source: crossterm key/paste events are normalized into crawmux's own
-# `InputEvent` here (crossterm types never go on the wire, §6.3).
-crossterm.workspace = true
+# `InputEvent` here (crossterm types never go on the wire, §6.3). The `event-stream`
+# feature adds the async `EventStream` the app event loop selects over (alongside the
+# socket frames); it pulls only `futures-core` (already in our graph via `futures`).
+crossterm = { workspace = true, features = ["event-stream"] }
 # async socket transport to the Coordinator (VIEWER_COORD) and the Session Host
 # (VIEWER_HOST): the same Hello + length-delimited framing the other channels use.
 tokio.workspace = true
