@@ -355,6 +355,11 @@ dependencies = [
  "crawmux-core",
  "crawmux-proto",
  "crossterm",
+ "futures",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
