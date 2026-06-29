@@ -133,8 +133,8 @@ impl DashboardModel {
         project_rows(self.instances.values(), self.self_key.as_ref())
     }
 
-    /// The raw [`InstanceInfo`] for a key, if present (e.g. for a kill-confirm prompt
-    /// needing program/cwd).
+    /// The raw [`InstanceInfo`](crawmux_core::wire::viewer_coord::InstanceInfo) for a
+    /// key, if present (e.g. for a kill-confirm prompt needing program/cwd).
     #[must_use]
     pub fn get(&self, key: &Key) -> Option<&crawmux_core::wire::viewer_coord::InstanceInfo> {
         self.instances.get(key)

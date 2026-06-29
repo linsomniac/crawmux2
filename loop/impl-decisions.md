@@ -206,4 +206,41 @@ multithreaded harness precisely because the pre-exec is AS-safe.
 **async-signal-safe** (no allocation, no locks, no PATH search) and keep all host fds `FD_CLOEXEC` (so no
 post-fork close loop is ever needed). This is a load-bearing invariant; `pty.rs`'s `// SAFETY:` note records it.
 
+## ID10 — TUI deps: ratatui `=0.30.2` + crossterm `0.29` (supersedes the §3-original ratatui 0.29 / crossterm 0.28)
+**Status:** chosen at M5 5b-5 (first ratatui consumption); forced by a dependency conflict, recorded for the operator
+
+**Decision:** the workspace pins **`ratatui = "=0.30.2"`** (default features) and **`crossterm = "0.29"`** — not the
+ratatui 0.29 / crossterm 0.28 the §3 table originally named. crossterm rises to 0.29 workspace-wide (its only
+consumer is the §6.3 input normalizer in `crawmux-viewer`).
+
+**Why (point 1 is forced; point 2 is a deliberate, disclosed choice):**
+1. **ratatui 0.29 is infeasible.** It hard-pins `unicode-width = "=0.2.0"`. `vt100 0.16` (the `crawmux-vt`
+   test backend) needs `unicode-width = "^0.2.1"`. Cargo unifies the two `0.2.x` requirements to **one**
+   version, and `=0.2.0 ∩ ^0.2.1 = ∅` → unresolvable. Downgrading/replacing `vt100` (reviewed M1 code) to
+   chase a 0.2.0-compatible range is strictly worse, so ratatui must move to **0.30** (it splits out
+   `ratatui-core`, which needs only `unicode-width >=0.2.0` → resolves to 0.2.2, compatible with vt100).
+2. **crossterm then rises to 0.29** (a choice, given a reasonable default). We consume the **umbrella
+   `ratatui` crate with its default features** — the well-trodden path that also provides the `CrosstermBackend`
+   the app event loop (5b-6) will use. ratatui's default pulls `ratatui-crossterm`, whose **default** feature is
+   `crossterm_0_29`, and ratatui declares that dep **without** `default-features = false`, so under defaults
+   `crossterm_0_29` can't be feature-pruned. (The escape hatch — `ratatui` with `default-features = false`, or a
+   direct `ratatui-core` dep — would drop `ratatui-crossterm` and let us hold crossterm 0.28, since the render
+   layer imports only ungated `ratatui-core` re-exports; we judged that divergence from the mainline crate not
+   worth it.) Holding 0.28 while taking ratatui's defaults would compile **both** 0.28 (the normalizer) and an
+   inert 0.29, so we standardize on a **single** crossterm 0.29. The bump is a no-op for the only consumer:
+   every `KeyCode`/`KeyModifiers`/`KeyEventState`/`KeyEventKind` variant `input/normalize.rs` references
+   (`F`/`Media`/`Modifier`/`KeypadBegin`/`Menu`/`Pause`/… + `KEYPAD` + `SHIFT/CONTROL/ALT/SUPER/HYPER/META`)
+   is unchanged in 0.29.
+3. **Exact `=0.30.2`** per ID6's first-consumption pin (caret range + committed `Cargo.lock` for
+   reproducibility). Historical note: at authoring `0.30` briefly resolved to a 0.30.2 whose
+   `ratatui-macros = "^0.7.2"` was momentarily unpublished (latest was 0.7.1), so the pin first landed at
+   `=0.30.1`; 0.7.2 shipped within the same session and `=0.30.2` (re-verified green) is the pinned version.
+
+**How to apply:** the render layer (`crawmux-viewer::render`) draws into a ratatui `Buffer`; its tests assert
+directly against a `ratatui::buffer::Buffer` (no `TestBackend`/terminal needed — that arrives with the 5b-6 app
+event loop). The viewer rendering needs **no** ratatui macros. If `vt100` is ever
+dropped (it is a test-only backend), the ratatui-0.29 / crossterm-0.28 line becomes available again, but there
+is no reason to go back. Keep crossterm a **single** version: never reintroduce a 0.28 dependency alongside
+ratatui 0.30.
+
 ## (further impl decisions appended as the guide is authored)

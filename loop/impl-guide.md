@@ -87,7 +87,7 @@ In `[workspace.dependencies]` (pin exact minors; `cargo update` deliberately):
 `tokio-util` (codec), `serde`, `postcard`, `serde_json` (the only two wire codecs — `Hello.codec` =
 `postcard|json-debug`, §9), `clap` (derive),
 `figment` (toml+env), `tracing` + `tracing-subscriber` (env-filter), `rusqlite` (bundled),
-`ratatui`, `crossterm`, `nix` (openpty/pty/signal/peercred/setsid/getpgid; ID9), `rand`
+`ratatui` (`=0.30.1`) + `crossterm` (`0.29`) — **revised from the original 0.29/0.28 at first consumption (M5 5b-5); see ID10**: ratatui 0.29 hard-pins `unicode-width =0.2.0` which conflicts with `vt100 0.16`, and ratatui 0.30 forces crossterm 0.29, so the whole workspace moved to crossterm 0.29 (a no-op for the §6.3 normalizer); `nix` (openpty/pty/signal/peercred/setsid/getpgid; ID9), `rand`
 (CSPRNG for instance_id), `uuid` (host_uuid), `insta`, `proptest`, `tempfile`, `anyhow`/`thiserror`.
 VT backends: `libghostty-vt` (**`optional = true`**, enabled only by the `ghostty-vt` feature — **the v1
 runtime default**, D29), `alacritty_terminal`, `vt100`. **Build-default vs runtime-default:** because

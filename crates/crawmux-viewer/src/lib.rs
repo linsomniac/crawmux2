@@ -10,3 +10,4 @@
 pub mod attach;
 pub mod dashboard;
 pub mod input;
+pub mod render;

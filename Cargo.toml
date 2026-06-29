@@ -73,8 +73,21 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # spawn (crawmux-host::pty, ID9) — portable-pty was rejected (non-AS-safe
 # pre-exec). `nix` (above) provides openpty.
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+# ratatui 0.30 (NOT the §3-original 0.29) + crossterm 0.29 (NOT 0.28): ratatui 0.29
+# hard-pins `unicode-width = "=0.2.0"`, unsatisfiable alongside `vt100 0.16`'s
+# `unicode-width = "^0.2.1"` (Cargo unifies the two 0.2.x ranges to ONE version).
+# ratatui 0.30 splits out `ratatui-core` (needs only `unicode-width >=0.2.0` → 0.2.2,
+# compatible) — so 0.30 is required. ratatui 0.30 then pulls `ratatui-crossterm`
+# with its default `crossterm_0_29`, and (because ratatui declares that dep WITHOUT
+# `default-features = false`) crossterm 0.29 can't be feature-pruned away. Rather
+# than carry BOTH 0.28 (the normalizer) and an inert 0.29, we standardize the whole
+# workspace on crossterm 0.29 — a drop-in bump for the only consumer (the §6.3 input
+# normalizer; every KeyCode/KeyModifiers/KeyEventState/KeyEventKind variant it uses
+# is unchanged in 0.29). See impl-decisions ID10 / impl-guide §3.
+#
+# Exact `=0.30.2` per the ID6 first-consumption pin (committed-lock reproducibility).
+ratatui = "=0.30.2"
+crossterm = "0.29"
 # unix syscalls (pty/signal/peercred/setsid/getpgid) — feature set per the host's
 # needs (openpty/termios, fork/setsid, signals, SO_PEERCRED, getpwuid); validated
 # when first consumed at M2.
