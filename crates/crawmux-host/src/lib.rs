@@ -69,3 +69,9 @@ pub mod viewer_hub;
 // the §9.4 STATUS channel (M6 line 102 / §8.3 / §13). Env-only, bounded, exit-0.
 #[cfg(unix)]
 pub mod hook_report;
+
+// The §4.4 step 5 Claude argv-injection grammar (M6 line 103): the strict allow-list
+// that decides whether crawmux may insert `--session-id`/`--settings` into a launched
+// `claude`, plus the injection itself.
+#[cfg(unix)]
+pub mod claude_argv;

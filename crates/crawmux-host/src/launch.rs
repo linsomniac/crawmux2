@@ -114,12 +114,25 @@ impl ChildEnv {
     }
 }
 
+/// The `CRAWMUX_INJECTED_HOOKS` de-dup marker (§8.3 D27): set on a Claude child **only
+/// when the per-invocation `--settings` hooks were actually injected**, so the
+/// global-bundle `hook-report --source global` no-ops (exactly one report per
+/// transition). When injection was skipped/disabled the marker must be **absent**, so a
+/// configured global bundle still reports.
+const INJECTED_HOOKS_MARKER: &str = "CRAWMUX_INJECTED_HOOKS";
+
 /// Build the child environment (§4.4 step 5). `TERM`/`COLORTERM` are always set; the
 /// status-hook env is set **only** for [`ProgramKind::Claude`] with a `status`
 /// present, and is otherwise **cleared** from the inherited environment so a generic
 /// program (or a Claude descendant of one) can never report into this instance.
+///
+/// `injected_hooks` is whether the per-invocation `--settings` was injected for this
+/// spawn (§4.4 step 5 / [`crate::claude_argv`]): it sets the `CRAWMUX_INJECTED_HOOKS`
+/// de-dup marker. The marker is **cleared** whenever it is not being set (generic
+/// program, hooks disabled, or injection skipped), so a stale inherited value can never
+/// silence a global-bundle report.
 #[must_use]
-pub fn child_env(kind: ProgramKind, status: Option<&StatusEnv>) -> ChildEnv {
+pub fn child_env(kind: ProgramKind, status: Option<&StatusEnv>, injected_hooks: bool) -> ChildEnv {
     let mut set = vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
@@ -132,19 +145,27 @@ pub fn child_env(kind: ProgramKind, status: Option<&StatusEnv>) -> ChildEnv {
                 "CRAWMUX_STATUS_TOKEN".to_string(),
                 s.token.as_str().to_string(),
             ));
-            // We are setting the status env explicitly; nothing to clear.
-            ChildEnv {
-                set,
-                unset: Vec::new(),
+            if injected_hooks {
+                set.push((INJECTED_HOOKS_MARKER.to_string(), "1".to_string()));
+                ChildEnv {
+                    set,
+                    unset: Vec::new(),
+                }
+            } else {
+                // Per-invocation hooks NOT injected (global-bundle mode / skipped): the
+                // marker must be absent — clear any inherited value (§8.3).
+                ChildEnv {
+                    set,
+                    unset: vec![INJECTED_HOOKS_MARKER.to_string()],
+                }
             }
         }
         _ => {
-            // Generic (or Claude with hooks disabled): never carry a status env —
-            // clear any value inherited from the host's environment.
-            ChildEnv {
-                set,
-                unset: STATUS_ENV_VARS.iter().map(|s| (*s).to_string()).collect(),
-            }
+            // Generic (or Claude with hooks disabled): never carry a status env or the
+            // marker — clear any value inherited from the host's environment.
+            let mut unset: Vec<String> = STATUS_ENV_VARS.iter().map(|s| (*s).to_string()).collect();
+            unset.push(INJECTED_HOOKS_MARKER.to_string());
+            ChildEnv { set, unset }
         }
     }
 }
@@ -207,25 +228,26 @@ mod tests {
 
     #[test]
     fn generic_program_gets_no_status_env_and_clears_inherited() {
-        let env = child_env(ProgramKind::Generic, Some(&status()));
+        let env = child_env(ProgramKind::Generic, Some(&status()), true);
         // TERM/COLORTERM present.
         assert!(env
             .set
             .iter()
             .any(|(k, v)| k == "TERM" && v == "xterm-256color"));
         assert!(env.set.iter().any(|(k, _)| k == "COLORTERM"));
-        // NO status vars set.
+        // NO status vars (or the injected-hooks marker) set — generic ignores the flag.
         assert!(!env.set.iter().any(|(k, _)| k.starts_with("CRAWMUX_")));
-        // ALL status vars cleared from the inherited env (the §4.4 isolation gate).
+        // ALL status vars + the marker cleared from the inherited env (§4.4 isolation).
         for v in STATUS_ENV_VARS {
             assert!(env.unset.contains(&v.to_string()), "must clear {v}");
         }
+        assert!(env.unset.contains(&INJECTED_HOOKS_MARKER.to_string()));
     }
 
     #[test]
-    fn claude_gets_the_status_env() {
+    fn claude_with_injected_hooks_gets_the_status_env_and_the_marker() {
         let s = status();
-        let env = child_env(ProgramKind::Claude, Some(&s));
+        let env = child_env(ProgramKind::Claude, Some(&s), true);
         assert!(env.unset.is_empty());
         assert!(env
             .set
@@ -239,15 +261,32 @@ mod tests {
             .set
             .iter()
             .any(|(k, v)| k == "CRAWMUX_STATUS_TOKEN" && v == s.token.as_str()));
+        // The per-invocation marker is set (the global-bundle de-dup, §8.3 D27).
+        assert!(env
+            .set
+            .iter()
+            .any(|(k, v)| k == INJECTED_HOOKS_MARKER && v == "1"));
+    }
+
+    #[test]
+    fn claude_without_injected_hooks_clears_the_marker_but_keeps_the_status_env() {
+        // Global-bundle mode / skipped injection: status env present, but the marker is
+        // CLEARED (so a configured global bundle still reports, §8.3).
+        let s = status();
+        let env = child_env(ProgramKind::Claude, Some(&s), false);
+        assert!(env.set.iter().any(|(k, _)| k == "CRAWMUX_STATUS_SOCK"));
+        assert!(!env.set.iter().any(|(k, _)| k == INJECTED_HOOKS_MARKER));
+        assert_eq!(env.unset, vec![INJECTED_HOOKS_MARKER.to_string()]);
     }
 
     #[test]
     fn claude_without_a_status_env_still_clears_it() {
         // Claude recognized but hooks disabled (no StatusEnv) → no status vars, and
-        // the inherited ones are cleared.
-        let env = child_env(ProgramKind::Claude, None);
+        // the inherited ones (+ the marker) are cleared.
+        let env = child_env(ProgramKind::Claude, None, false);
         assert!(!env.set.iter().any(|(k, _)| k.starts_with("CRAWMUX_")));
-        assert_eq!(env.unset.len(), STATUS_ENV_VARS.len());
+        assert_eq!(env.unset.len(), STATUS_ENV_VARS.len() + 1);
+        assert!(env.unset.contains(&INJECTED_HOOKS_MARKER.to_string()));
     }
 
     #[test]
@@ -257,7 +296,7 @@ mod tests {
             !format!("{s:?}").contains("tok-secret"),
             "StatusEnv Debug leaks token"
         );
-        let env = child_env(ProgramKind::Claude, Some(&s));
+        let env = child_env(ProgramKind::Claude, Some(&s), true);
         let dbg = format!("{env:?}");
         assert!(
             !dbg.contains("tok-secret"),
@@ -272,7 +311,7 @@ mod tests {
         use std::ffi::OsStr;
         // Generic → the status vars are REMOVED from the child's env (the gate).
         let mut cmd = Command::new("/bin/true");
-        child_env(ProgramKind::Generic, Some(&status())).apply(&mut cmd);
+        child_env(ProgramKind::Generic, Some(&status()), false).apply(&mut cmd);
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.contains(&(OsStr::new("TERM"), Some(OsStr::new("xterm-256color")))),
@@ -285,7 +324,7 @@ mod tests {
 
         // Claude → the status vars are set.
         let mut cmd = Command::new("/bin/true");
-        child_env(ProgramKind::Claude, Some(&status())).apply(&mut cmd);
+        child_env(ProgramKind::Claude, Some(&status()), true).apply(&mut cmd);
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.contains(&(

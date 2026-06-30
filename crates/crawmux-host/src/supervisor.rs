@@ -24,6 +24,7 @@ use crawmux_core::ids::InstanceId;
 use crawmux_core::process::{boot_id, self_start_time, start_time};
 use crawmux_core::wire::{program_basename, AttachEndpoint, HostId};
 
+use crate::claude_argv;
 use crate::coordinator::{reserve_instance_id, CoordinatorClient, CoordinatorError, Registration};
 use crate::launch::{child_env, ProgramKind, StatusEnv};
 use crate::pty::{spawn_pty_child, PtyChild};
@@ -113,6 +114,11 @@ pub struct RunningSession {
     pub attach_path: PathBuf,
     /// The status socket path (Claude only) — unlinked at teardown.
     pub status_path: Option<PathBuf>,
+    /// The fresh Claude session UUID crawmux injected via `--session-id` (§4.4 step 5 /
+    /// §8.6), or `None` when injection was skipped (a non-allow-listed claude argv) or
+    /// the program is generic. The StatusEngine (M6 L108) enforces hook events'
+    /// `session_id` against this; `None` degrades that instance to `UNKNOWN`.
+    pub expected_session_id: Option<String>,
 }
 
 /// Why a launch failed.
@@ -252,13 +258,40 @@ pub async fn launch<C: CoordinatorClient>(
     descriptor::write_new(&descriptor_path, &desc)?;
     cleanup.track_path(descriptor_path.clone());
 
-    // Step 5: spawn the child on the PTY with the §4.4 environment. From the moment
-    // the child exists it is tracked for teardown — the child `setsid`'d, so its pgid
-    // equals its pid, which is enough to `killpg` it even if `getpgid` later fails.
-    let env = child_env(kind, status_env.as_ref());
+    // Step 5: the §4.4 step 5 Claude argv injection. For a recognized Claude whose argv
+    // is allow-listed (bare / single-prompt), inject `--session-id <uuid>` (always) and
+    // — in per-invocation hook mode — `--settings <source>`; the `CRAWMUX_INJECTED_HOOKS`
+    // marker tracks whether `--settings` went in (§8.3 D27). A non-allow-listed claude or
+    // a generic program is spawned with its argv unmutated.
+    //
+    // AIDEV-TODO(M6 L105): in `HookInstallMode::PerInvocation`, pass the generated
+    // `--settings` source (the §8.3 exec-form hooks shape) instead of `None` here.
+    let (spawn_args, expected_session_id, injected_hooks) = match kind {
+        ProgramKind::Claude => {
+            let session_id = claude_argv::generate_session_id();
+            let plan = claude_argv::plan_injection(&spec.args, None, &session_id);
+            if let Some(reason) = &plan.skipped {
+                tracing::warn!(
+                    skip_reason = %reason,
+                    "claude argv not allow-listed for --session-id/--settings injection (§4.4 step 5); status will be degraded"
+                );
+            }
+            (
+                plan.spawn_args,
+                plan.expected_session_id,
+                plan.settings_injected,
+            )
+        }
+        ProgramKind::Generic => (spec.args.clone(), None, false),
+    };
+
+    // Step 5 (cont.): spawn the child on the PTY with the §4.4 environment. From the
+    // moment the child exists it is tracked for teardown — the child `setsid`'d, so its
+    // pgid equals its pid, which is enough to `killpg` it even if `getpgid` later fails.
+    let env = child_env(kind, status_env.as_ref(), injected_hooks);
     let PtyChild { master, child } = spawn_pty_child(
         &spec.program,
-        &spec.args,
+        &spawn_args,
         Path::new(&spec.cwd),
         spec.size.cols,
         spec.size.rows,
@@ -311,6 +344,7 @@ pub async fn launch<C: CoordinatorClient>(
         descriptor_path,
         attach_path: instance_path,
         status_path,
+        expected_session_id,
     })
 }
 
@@ -476,6 +510,117 @@ mod tests {
         assert_ne!(a.instance_id, b.instance_id, "ids must be distinct");
         teardown_session(&mut a);
         teardown_session(&mut b);
+    }
+
+    /// Poll for `path` to appear and return its contents, bounded by `deadline`.
+    fn wait_for_file(path: &Path, deadline: Duration) -> Option<String> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+            if start.elapsed() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recognized_claude_gets_session_id_injected_into_its_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stub whose basename is `claude` (so `ProgramKind::detect` → Claude) that
+        // records the argv it actually received, then idles so teardown can kill it.
+        // It writes to "$0.out" (quoted, derived from the script's own path) so a
+        // tempdir containing spaces/metacharacters cannot break the redirection.
+        let stub = dir.path().join("claude");
+        let argv_out = dir.path().join("claude.out"); // == "$0.out"
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.out\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut client = FakeCoordinatorClient::new();
+        let launch_spec = spec(dir.path(), stub.to_str().unwrap(), &["redesign the thing"]);
+        let mut session = launch(&launch_spec, &mut client).await.expect("launch");
+
+        // Recognized claude → a status socket was bound and a session id injected.
+        assert!(
+            session.status_listener.is_some(),
+            "claude gets a status socket"
+        );
+        let sid = session
+            .expected_session_id
+            .clone()
+            .expect("a session id was injected");
+
+        // The stub recorded the argv it RECEIVED — it must carry the injection (this
+        // catches a regression where the supervisor spawns `spec.args`, not `spawn_args`).
+        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(
+            lines.contains(&"--session-id"),
+            "injected --session-id: {lines:?}"
+        );
+        assert!(
+            lines.contains(&sid.as_str()),
+            "the injected uuid reached the child: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"redesign the thing"),
+            "the original prompt is preserved after the injection: {lines:?}"
+        );
+        // No --settings yet (the per-invocation source is None until M6 L105).
+        assert!(
+            !lines.contains(&"--settings"),
+            "no --settings until L105: {lines:?}"
+        );
+
+        teardown_session(&mut session);
+    }
+
+    #[tokio::test]
+    async fn a_non_allow_listed_claude_is_spawned_unmutated_with_no_session_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Same argv-recording `claude` stub, but launched with a FLAG → the §4.4 step 5
+        // allow-list skips injection (fail-safe): the child must receive its argv
+        // UNMUTATED and the session must carry no expected session id.
+        let stub = dir.path().join("claude");
+        let argv_out = dir.path().join("claude.out");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.out\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut client = FakeCoordinatorClient::new();
+        // `--print` is a skip flag; `hi` is a trailing positional.
+        let launch_spec = spec(dir.path(), stub.to_str().unwrap(), &["--print", "hi"]);
+        let mut session = launch(&launch_spec, &mut client).await.expect("launch");
+
+        // Recognized claude → status socket bound, but injection was SKIPPED.
+        assert!(session.status_listener.is_some());
+        assert_eq!(
+            session.expected_session_id, None,
+            "a skipped injection must leave no expected session id (→ §8.6 degraded)"
+        );
+
+        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(
+            !lines.contains(&"--session-id"),
+            "no --session-id injected on the skip path: {lines:?}"
+        );
+        assert_eq!(lines, vec!["--print", "hi"], "argv passed through verbatim");
+
+        teardown_session(&mut session);
     }
 
     /// A client that accepts reservations but rejects registration — to exercise the

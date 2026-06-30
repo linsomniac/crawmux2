@@ -32,6 +32,9 @@ unicode-segmentation.workspace = true
 # `tool_input`/`tool_response` from ever being materialized (§8.3 streaming invariant).
 serde.workspace = true
 serde_json.workspace = true
+# The §4.4 step 5 argv injection (M6 line 103) mints a fresh `--session-id` v4 UUID — the
+# §8.6 correlation id the StatusEngine later enforces against the hook JSON's session_id.
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
