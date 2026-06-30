@@ -27,6 +27,11 @@ tracing.workspace = true
 # (M5 line 89) before emitting bytes — a multi-char / control-bearing Char is dropped so it
 # cannot inject raw escape sequences past the paste cap + bracketed-paste filter (§13).
 unicode-segmentation.workspace = true
+# `crawmux hook-report` (M6 line 102) streaming-extracts a few small fields from the Claude
+# hook JSON on stdin; serde's default unknown-field skip keeps the large `PostToolUse`
+# `tool_input`/`tool_response` from ever being materialized (§8.3 streaming invariant).
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
@@ -34,8 +39,6 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# Construct the opaque process-identity tokens (StartTime/BootId) in reconcile tests.
-serde_json.workspace = true
 
 # The real-Coordinator integration test (`tests/coord_client.rs`) is `#![cfg(unix)]`, so its
 # dev-dependency is unix-gated — non-unix builds never pull (or try to compile) the

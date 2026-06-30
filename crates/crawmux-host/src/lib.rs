@@ -64,3 +64,8 @@ pub mod output_ring;
 // handoff (M5 line 86); snapshot/delta fan-out + InputEncoder land in later M5 slices.
 #[cfg(unix)]
 pub mod viewer_hub;
+
+// The `crawmux hook-report` fire-and-forget status reporter — the producer side of
+// the §9.4 STATUS channel (M6 line 102 / §8.3 / §13). Env-only, bounded, exit-0.
+#[cfg(unix)]
+pub mod hook_report;

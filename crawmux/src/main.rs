@@ -2,10 +2,63 @@
 //! `serve`/`run`/`attach`/`ui`/`ls`/`kill`/`hook-report`/`init`/`diag`
 //! (impl-guide §2/ID1; spec §11).
 //!
-//! P0: skeleton only — the clap CLI lands in M7.
+//! The full clap CLI lands at M7. The `hook-report` fast path is built at M6
+//! (line 102): Claude invokes `crawmux hook-report --source <mode>` on every
+//! status hook, so it must be a real, bounded, always-exit-0 entry point now —
+//! it is dispatched here directly, ahead of the (still-pending) clap surface, and
+//! never loads config (env-only, §13).
 
+#[cfg(unix)]
 fn main() {
-    // Placeholder entry point; real CLI dispatch is built at M7.
+    let mut args = std::env::args_os();
+    let _argv0 = args.next();
+    let first = args.next();
+    if first
+        .as_deref()
+        .map(|s| s == "hook-report")
+        .unwrap_or(false)
+    {
+        let rest: Vec<std::ffi::OsString> = args.collect();
+        std::process::exit(dispatch_hook_report(&rest));
+    }
+
+    // Everything else: the real CLI dispatch is built at M7.
+    eprintln!("crawmux: not yet implemented (build phase in progress)");
+    std::process::exit(2);
+}
+
+/// `crawmux hook-report` — the §8.3/§9.4 status reporter. **Always returns 0**
+/// (the §18 fire-and-forget invariant): the whole dispatch is wrapped in
+/// `catch_unwind` so even a main-thread panic exits 0, never 2.
+#[cfg(unix)]
+fn dispatch_hook_report(rest: &[std::ffi::OsString]) -> i32 {
+    use crawmux_host::hook_report::{
+        injected_marker_present, run, Env, Source, DEADLINE, MAX_HOOK_STDIN_BYTES,
+    };
+
+    std::panic::catch_unwind(|| {
+        let source = Source::parse_args(rest);
+        let env = Env::from_process_env();
+        let marker = injected_marker_present();
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        run(
+            source,
+            env,
+            marker,
+            std::io::stdin(),
+            MAX_HOOK_STDIN_BYTES,
+            DEADLINE,
+            ts_ms,
+        )
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn main() {
     eprintln!("crawmux: not yet implemented (build phase in progress)");
     std::process::exit(2);
 }

@@ -352,6 +352,7 @@ dependencies = [
  "crawmux-proto",
  "crawmux-viewer",
  "crawmux-vt",
+ "tempfile",
 ]
 
 [[package]]
@@ -405,6 +406,7 @@ dependencies = [
  "futures",
  "libc",
  "nix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
