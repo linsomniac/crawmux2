@@ -14,9 +14,10 @@
 //! - **Append-preserving merge:** crawmux adds its own matcher-group to each event's
 //!   array and **never** removes/rewrites the operator's own hooks.
 //! - **Idempotent + self-healing:** re-running `install` first strips any prior crawmux
-//!   handler (identified structurally — a handler whose `args[0]` is `hook-report`),
-//!   then re-appends the current one, so a moved/rebuilt binary updates in place and a
-//!   no-op re-install rewrites nothing.
+//!   handler (identified structurally by crawmux's exact exec-form arg vector — NOT the
+//!   `command` path — so a moved/rebuilt binary is recognized while an unrelated operator
+//!   handler is never touched), then re-appends the current one, so a moved/rebuilt binary
+//!   updates in place and a no-op re-install rewrites nothing.
 //! - **Sidecar marker** (`.crawmux-hooks.json`, **not** a key inside `settings.json`):
 //!   records the installed command + a **SHA-256 of the crawmux binary** so
 //!   [`check`] detects drift/replacement of the trusted global hook path. Kept out of
@@ -42,7 +43,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -55,8 +56,14 @@ use crate::hook_settings::{self, HOOK_EVENTS, HOOK_REPORT_SUBCOMMAND};
 const SETTINGS_FILENAME: &str = "settings.json";
 /// The crawmux sidecar marker (next to `settings.json`), holding the install record.
 const MARKER_FILENAME: &str = ".crawmux-hooks.json";
-/// The marker record schema version (bump on an incompatible record change).
+/// The marker record schema version. **Bump this whenever the installed hook set
+/// ([`HOOK_EVENTS`]) or the record shape changes incompatibly** — [`check`] refuses a
+/// marker whose `schema` differs, so an old marker can't validate a new required set.
 const MARKER_SCHEMA: u32 = 1;
+/// Bounded read cap for the sidecar marker — it is tiny; the cap (plus a regular-file
+/// guard) stops a huge/FIFO file planted at the marker path from forcing an unbounded
+/// allocation or blocking a read (§13 defense-in-depth).
+const MARKER_READ_CAP: u64 = 64 * 1024;
 /// Bounded read cap for `settings.json` — it is tiny; the cap guards a pathological
 /// file (a truncated over-cap read fails to parse → treated as malformed, never
 /// clobbered).
@@ -112,7 +119,9 @@ struct Marker {
     command: String,
     /// Lowercase-hex SHA-256 of the crawmux binary at install time (drift detection).
     binary_sha256: String,
-    /// The events crawmux installed a handler on (self-consistent across versions).
+    /// The events crawmux installed a handler on — **diagnostic only**. [`check`] verifies
+    /// against the current [`HOOK_EVENTS`], never this (spoofable) list; version skew is
+    /// caught by [`MARKER_SCHEMA`].
     events: Vec<String>,
 }
 
@@ -173,9 +182,24 @@ fn hex_of(bytes: impl AsRef<[u8]>) -> String {
     s
 }
 
+/// Whether `path` resolves (following symlinks) to a **regular file** — a `stat` that
+/// never blocks (unlike *opening* a FIFO/device would). Guards the reads + the hash
+/// against a non-regular file planted at a config/binary path (§13; mirrors
+/// [`crate::hook_probe`]'s fingerprint guard). A missing path returns `false`.
+fn is_regular_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
 /// SHA-256 of the file at `path`, streamed under [`BINARY_HASH_CAP`]. An over-cap file
-/// is an error (never read unbounded).
+/// is an error (never read unbounded). Refuses a non-regular file (a FIFO/device at the
+/// recorded command path must not block the — blocking — per-launch decide path).
 fn hash_file(path: &Path) -> io::Result<String> {
+    if !is_regular_file(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hash target is not a regular file",
+        ));
+    }
     let mut f = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -203,11 +227,20 @@ fn hash_file(path: &Path) -> io::Result<String> {
 /// - `Err(_)` when it exists but is unreadable / not valid JSON / not an object
 ///   (never clobber an operator file we can't understand).
 fn read_settings(path: &Path) -> io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
-    let f = match fs::File::open(path) {
-        Ok(f) => f,
+    // `stat` first so absent is distinct from present-but-non-regular, and so we never
+    // *open* (and block on) a FIFO/device planted at the settings path.
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "settings.json is not a regular file",
+            ));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
-    };
+    }
+    let f = fs::File::open(path)?;
     let bounded = f.take(SETTINGS_READ_CAP);
     let value: serde_json::Value = serde_json::from_reader(bounded)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {e}")))?;
@@ -220,50 +253,58 @@ fn read_settings(path: &Path) -> io::Result<Option<serde_json::Map<String, serde
     }
 }
 
-/// Whether a hook handler object is crawmux's (structural — matches on the
-/// `hook-report` subcommand as `args[0]`, so it is recognized across binary-path
-/// changes). Only the global bundle is ever written to `settings.json`.
+/// Whether a hook handler object is crawmux's — matches crawmux's **exact** exec-form
+/// arg vector `["hook-report", "--source", <injected|global>]` (a recognized [`Source`]),
+/// regardless of the `command` path so a moved/rebuilt binary is still recognized
+/// (self-healing). Matching the full signature — not just `args[0]` — means an operator
+/// handler is stripped/overwritten only if it is byte-identical to crawmux's own, so we
+/// never delete an unrelated operator hook that merely starts with `hook-report`.
 #[must_use]
 fn is_crawmux_handler(handler: &serde_json::Value) -> bool {
-    handler
-        .get("args")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-        == Some(HOOK_REPORT_SUBCOMMAND)
+    let Some(args) = handler.get("args").and_then(|a| a.as_array()) else {
+        return false;
+    };
+    args.len() == 3
+        && args[0].as_str() == Some(HOOK_REPORT_SUBCOMMAND)
+        && args[1].as_str() == Some("--source")
+        && args[2]
+            .as_str()
+            .is_some_and(|s| Source::from_value(s).is_some())
 }
 
-/// Strip every crawmux handler from a `hooks` map in place: drop crawmux handlers from
-/// each group, drop groups whose handler array becomes empty, and drop event keys whose
-/// group array becomes empty. Returns `true` if anything was removed. Operator hooks are
-/// left untouched.
+/// Strip every crawmux handler from a `hooks` map in place, returning `true` if anything
+/// was removed. Precisely append-preserving: it drops a group (and then an event key)
+/// **only when this call emptied it** by removing a crawmux handler — an operator group
+/// that was *already* empty, or an event outside crawmux's scope, is left untouched.
 fn strip_crawmux(hooks: &mut serde_json::Map<String, serde_json::Value>) -> bool {
     let mut removed = false;
-    let mut empty_events: Vec<String> = Vec::new();
+    let mut emptied_events: Vec<String> = Vec::new();
     for (event, groups_val) in hooks.iter_mut() {
         let Some(groups) = groups_val.as_array_mut() else {
             continue;
         };
-        for group in groups.iter_mut() {
-            if let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) {
-                let before = handlers.len();
-                handlers.retain(|h| !is_crawmux_handler(h));
-                if handlers.len() != before {
-                    removed = true;
-                }
+        let mut emptied_a_group = false;
+        groups.retain_mut(|group| {
+            let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+                return true; // an operator group with no `hooks` array — leave it as-is
+            };
+            let before = handlers.len();
+            handlers.retain(|h| !is_crawmux_handler(h));
+            let removed_here = handlers.len() != before;
+            removed |= removed_here;
+            // Drop this group only if WE emptied it (removed a crawmux handler leaving
+            // it empty); an already-empty operator group (before == 0) is preserved.
+            if removed_here && handlers.is_empty() {
+                emptied_a_group = true;
+                return false;
             }
-        }
-        // Drop groups whose handler array is now empty (or was already empty).
-        groups.retain(|g| {
-            g.get("hooks")
-                .and_then(|h| h.as_array())
-                .is_none_or(|h| !h.is_empty())
+            true
         });
-        if groups.is_empty() {
-            empty_events.push(event.clone());
+        if emptied_a_group && groups.is_empty() {
+            emptied_events.push(event.clone());
         }
     }
-    for event in empty_events {
+    for event in emptied_events {
         hooks.remove(&event);
     }
     removed
@@ -371,15 +412,16 @@ pub fn install(crawmux_abs: &Path, paths: &BundlePaths) -> io::Result<InstallOut
         })?
         .to_string();
 
-    // Create the config dir if absent (a fresh one is 0700); an existing dir is left
-    // as-is (Claude's `~/.claude` is commonly 0755) — `ensure_secure_target` already
-    // rejected a group/other-writable one, which is the §13 requirement. We do NOT
-    // impose `fsval::ensure_dir`'s strict secure-ancestor contract here: that governs
-    // crawmux's own runtime dirs, not the operator's Claude config dir.
-    if !paths.config_dir.exists() {
-        fs::create_dir_all(&paths.config_dir)?;
-        fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700))?;
-    }
+    // Create the config dir if absent, **atomically 0700** (a single `mkdir` with the
+    // mode, not create-then-chmod — no window where the soon-trusted dir is group/other-
+    // writable). An existing dir is left as-is (Claude's `~/.claude` is commonly 0755) —
+    // `ensure_secure_target` already rejected a group/other-writable one, the §13
+    // requirement. We do NOT impose `fsval::ensure_dir`'s strict secure-ancestor contract
+    // here: that governs crawmux's own runtime dirs, not the operator's Claude config dir.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.config_dir)?;
 
     let original = read_settings(&paths.settings)?;
     let mut settings = original.clone().unwrap_or_default();
@@ -400,16 +442,22 @@ pub fn install(crawmux_abs: &Path, paths: &BundlePaths) -> io::Result<InstallOut
         .as_object_mut()
         .expect("hooks was just ensured to be an object");
 
+    // Refuse a malformed operator file rather than CLOBBER it (§13/never-clobber): every
+    // event value must be an array of matcher-groups (Claude's schema). Without this an
+    // off-schema non-array event value would be silently overwritten by `append_crawmux`.
+    if let Some((event, _)) = hooks.iter().find(|(_, v)| !v.is_array()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("settings.json `hooks.{event}` is present but not an array"),
+        ));
+    }
+
     let had_crawmux_before = strip_crawmux(hooks);
     append_crawmux(hooks, crawmux_abs, Source::Global)?;
 
     let settings_changed = original.as_ref() != Some(&settings);
-    if settings_changed {
-        let bytes = serde_json::to_vec_pretty(&settings).map_err(io::Error::from)?;
-        atomic_write(&paths.settings, &bytes, settings_mode(&paths.settings))?;
-    }
 
-    // Refresh the marker (its hash tracks the binary even when settings are unchanged).
+    // The refreshed marker (its hash tracks the binary even when settings are unchanged).
     let marker = Marker {
         schema: MARKER_SCHEMA,
         command,
@@ -418,9 +466,17 @@ pub fn install(crawmux_abs: &Path, paths: &BundlePaths) -> io::Result<InstallOut
     };
     let prior_marker = read_marker(&paths.marker);
     let marker_changed = prior_marker.as_ref() != Some(&marker);
+
+    // Write the MARKER first (transactional bias): if the settings write then fails,
+    // `check` sees marker-present + hooks-absent → `MissingHooks` (a clear "re-init"),
+    // never "hooks fire but the bundle reports NotInstalled" (a silent under-report).
     if marker_changed {
         let bytes = serde_json::to_vec_pretty(&marker).map_err(io::Error::from)?;
         atomic_write(&paths.marker, &bytes, 0o600)?;
+    }
+    if settings_changed {
+        let bytes = serde_json::to_vec_pretty(&settings).map_err(io::Error::from)?;
+        atomic_write(&paths.settings, &bytes, settings_mode(&paths.settings))?;
     }
 
     Ok(match (settings_changed, marker_changed) {
@@ -430,25 +486,29 @@ pub fn install(crawmux_abs: &Path, paths: &BundlePaths) -> io::Result<InstallOut
     })
 }
 
-/// Read + parse the sidecar marker; `None` when absent or unparseable.
+/// Read + parse the sidecar marker; `None` when absent, non-regular, over-cap, or
+/// unparseable. Bounded + regular-file-guarded (§13): a huge/FIFO file planted at the
+/// marker path can neither force an unbounded allocation nor block.
 fn read_marker(path: &Path) -> Option<Marker> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    if !is_regular_file(path) {
+        return None;
+    }
+    let f = fs::File::open(path).ok()?;
+    serde_json::from_reader(f.take(MARKER_READ_CAP)).ok()
 }
 
-/// Whether `settings.json`'s `hooks` map carries a crawmux handler (matching
-/// `command`) on **every** `events` entry.
-fn hooks_present_for(
-    settings: &serde_json::Map<String, serde_json::Value>,
-    command: &str,
-    events: &[String],
-) -> bool {
+/// Whether `settings.json`'s `hooks` map carries a crawmux handler (matching `command`)
+/// on **every** currently-required event ([`HOOK_EVENTS`]). Deliberately checks the
+/// current required set, NOT the marker's recorded `events` — a tampered marker with a
+/// truncated/empty `events` list therefore cannot shrink the check into a false `Healthy`
+/// (§13). Marker/version skew is caught separately by the [`MARKER_SCHEMA`] guard.
+fn hooks_present_for(settings: &serde_json::Map<String, serde_json::Value>, command: &str) -> bool {
     let Some(hooks) = settings.get("hooks").and_then(|v| v.as_object()) else {
         return false;
     };
-    events.iter().all(|event| {
+    HOOK_EVENTS.iter().all(|event| {
         hooks
-            .get(event)
+            .get(*event)
             .and_then(|v| v.as_array())
             .is_some_and(|groups| {
                 groups.iter().any(|g| {
@@ -471,13 +531,18 @@ fn hooks_present_for(
 #[must_use]
 pub fn check(paths: &BundlePaths) -> BundleState {
     let Some(marker) = read_marker(&paths.marker) else {
-        // Absent vs unparseable: an existing-but-bad marker is malformed.
+        // Absent vs unparseable/non-regular: an existing-but-unreadable marker is malformed.
         return if paths.marker.exists() {
             BundleState::Malformed
         } else {
             BundleState::NotInstalled
         };
     };
+    // A marker from an incompatible schema can't be relied on (its record shape / event
+    // coverage may differ) — treat as malformed rather than validate against stale facts.
+    if marker.schema != MARKER_SCHEMA {
+        return BundleState::Malformed;
+    }
 
     // Security first: a writable target means the bundle can't be trusted (§13).
     if fs::metadata(&paths.config_dir)
@@ -495,7 +560,7 @@ pub fn check(paths: &BundlePaths) -> BundleState {
         Ok(None) => return BundleState::MissingHooks, // marker but no settings file
         Err(_) => return BundleState::Malformed,
     };
-    if !hooks_present_for(&settings, &marker.command, &marker.events) {
+    if !hooks_present_for(&settings, &marker.command) {
         return BundleState::MissingHooks;
     }
 
@@ -549,6 +614,7 @@ pub fn uninstall(paths: &BundlePaths) -> io::Result<UninstallOutcome> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     /// A fresh 0700 config dir + a crawmux stub binary to hash. Returns
     /// (tempdir, BundlePaths, crawmux_abs).
@@ -774,5 +840,172 @@ mod tests {
     fn uninstall_is_idempotent() {
         let (_d, paths, _bin) = fixture();
         assert_eq!(uninstall(&paths).unwrap(), UninstallOutcome::NotInstalled);
+    }
+
+    // --- review-hardening regression tests ----------------------------------
+
+    #[test]
+    fn install_refuses_a_non_array_event_value_without_clobbering() {
+        // An off-schema operator file: `hooks` is an object (passes the object guard) but
+        // an event value is a scalar. Install must REFUSE, never overwrite it.
+        let (_d, paths, bin) = fixture();
+        let malformed = json!({ "hooks": { "Stop": 42, "PreToolUse": [
+            { "matcher": "Bash", "hooks": [ { "type": "command", "command": "/op" } ] }
+        ] } });
+        atomic_write(
+            &paths.settings,
+            &serde_json::to_vec_pretty(&malformed).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let err = install(&bin, &paths).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // The operator's file is byte-preserved (no clobber).
+        assert_eq!(read_json(&paths.settings), malformed);
+    }
+
+    #[test]
+    fn install_preserves_an_unrelated_operator_hook_report_handler() {
+        // An operator handler that merely STARTS with `hook-report` but is not crawmux's
+        // exact signature must survive install AND uninstall (the tightened predicate).
+        let (_d, paths, bin) = fixture();
+        let op = json!({ "hooks": { "Stop": [ { "hooks": [
+            { "type": "command", "command": "/opt/other", "args": ["hook-report", "--their-flag"] }
+        ] } ] } });
+        atomic_write(
+            &paths.settings,
+            &serde_json::to_vec_pretty(&op).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        install(&bin, &paths).unwrap();
+        let s = read_json(&paths.settings);
+        // Operator's group survives; crawmux appended its own group → 2 groups on Stop.
+        let stop = s["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "/opt/other");
+        // Uninstall removes only crawmux's; the operator's hook-report-ish handler stays.
+        uninstall(&paths).unwrap();
+        let s2 = read_json(&paths.settings);
+        let stop2 = s2["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop2.len(), 1);
+        assert_eq!(stop2[0]["hooks"][0]["command"], "/opt/other");
+    }
+
+    #[test]
+    fn install_preserves_an_empty_operator_group_outside_crawmux_scope() {
+        // PreCompact is NOT in HOOK_EVENTS; an operator group there (even with empty
+        // hooks) must survive install + uninstall untouched (strip is scope-precise).
+        let (_d, paths, bin) = fixture();
+        let op = json!({ "hooks": { "PreCompact": [ { "matcher": "docs", "hooks": [] } ] } });
+        atomic_write(
+            &paths.settings,
+            &serde_json::to_vec_pretty(&op).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        install(&bin, &paths).unwrap();
+        assert_eq!(
+            read_json(&paths.settings)["hooks"]["PreCompact"],
+            op["hooks"]["PreCompact"]
+        );
+        uninstall(&paths).unwrap();
+        assert_eq!(
+            read_json(&paths.settings)["hooks"]["PreCompact"],
+            op["hooks"]["PreCompact"]
+        );
+    }
+
+    #[test]
+    fn install_creates_a_fresh_config_dir_0700() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = dir.path().join("brand-new-claude"); // does not exist yet
+        let bin = dir.path().join("crawmux");
+        fs::write(&bin, b"crawmux\n").unwrap();
+        let paths = BundlePaths::under(&cfg);
+        install(&bin, &paths).unwrap();
+        let mode = fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "a freshly-created config dir must be 0700");
+    }
+
+    #[test]
+    fn check_reports_malformed_on_a_schema_mismatch() {
+        let (_d, paths, bin) = fixture();
+        install(&bin, &paths).unwrap();
+        // Rewrite the marker with a future/incompatible schema — check must not trust it.
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths.marker).unwrap()).unwrap();
+        m["schema"] = json!(MARKER_SCHEMA + 1);
+        atomic_write(
+            &paths.marker,
+            &serde_json::to_vec_pretty(&m).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        assert_eq!(check(&paths), BundleState::Malformed);
+        assert!(!bundle_verified(&paths));
+    }
+
+    #[test]
+    fn check_verifies_against_hook_events_not_a_tampered_marker_events() {
+        let (_d, paths, bin) = fixture();
+        install(&bin, &paths).unwrap();
+        // Then the operator removes crawmux's hooks from a couple of events but a tampered
+        // marker claims events=[] (would trivially "pass" if we trusted marker.events).
+        let mut s = read_json(&paths.settings);
+        s["hooks"].as_object_mut().unwrap().remove("Stop");
+        atomic_write(
+            &paths.settings,
+            &serde_json::to_vec_pretty(&s).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths.marker).unwrap()).unwrap();
+        m["events"] = json!([]);
+        atomic_write(
+            &paths.marker,
+            &serde_json::to_vec_pretty(&m).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        // Checked against the current HOOK_EVENTS (Stop is required) → MissingHooks.
+        assert_eq!(check(&paths), BundleState::MissingHooks);
+    }
+
+    #[test]
+    fn check_survives_a_fifo_at_the_binary_path_without_blocking() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        let (_d, paths, bin) = fixture();
+        install(&bin, &paths).unwrap();
+        // Replace the binary with a FIFO at the same path: hash_file must NOT block on
+        // open (the regular-file guard) and check must report drift, promptly.
+        fs::remove_file(&bin).unwrap();
+        mkfifo(&bin, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(check(&paths), BundleState::DriftedBinary);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "check must not block on a FIFO binary path"
+        );
+    }
+
+    #[test]
+    fn read_marker_ignores_a_fifo_without_blocking() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        let (_d, paths, _bin) = fixture();
+        // A FIFO planted at the marker path: read_marker must return None (not block),
+        // and check must promptly report Malformed (the path exists but isn't readable).
+        mkfifo(&paths.marker, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let start = std::time::Instant::now();
+        assert!(read_marker(&paths.marker).is_none());
+        assert_eq!(check(&paths), BundleState::Malformed);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "must not block on a FIFO marker"
+        );
     }
 }

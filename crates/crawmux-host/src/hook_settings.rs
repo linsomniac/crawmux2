@@ -58,13 +58,17 @@ pub const HOOK_TIMEOUT_SECS: u64 = 2;
 /// handler (the crawmux binary is invoked as `<crawmux> hook-report --source <mode>`).
 pub const HOOK_REPORT_SUBCOMMAND: &str = "hook-report";
 
-/// Every hook event the §8.2 state adapter consumes — crawmux installs its handler
-/// on **exactly** these (§8.3). All are real Claude 2.1.197 event names; ordering is
-/// stable so the generated JSON is deterministic (aids the global-bundle idempotency
-/// marker + `--check` drift detection, L105). Notably includes the failure/retry
-/// events (`PostToolUseFailure`, `StopFailure`) and the MCP elicitation pair
-/// (`Elicitation`/`ElicitationResult`), and **excludes** events the adapter ignores
-/// (e.g. `PreCompact`).
+/// The §8.2-consumed hook events that exist as real Claude 2.1.197 hook events —
+/// crawmux installs its handler on each (§8.3). Ordering is stable so the generated JSON
+/// is deterministic (aids the global-bundle idempotency marker + `--check` drift
+/// detection, L105). Includes the failure/retry events (`PostToolUseFailure`,
+/// `StopFailure`) and the MCP elicitation pair (`Elicitation`/`ElicitationResult`), and
+/// omits events the adapter ignores (e.g. `PreCompact`).
+///
+/// AIDEV-TODO(M6): §8.2 also maps the **"if present" (R3)** events `PermissionRequest`
+/// and `PermissionDenied`, which do NOT exist as hook events in 2.1.197 (permission is a
+/// `Notification` subtype there), so they are intentionally absent here. Add them if a
+/// future Claude exposes them as first-class hook events (bump the marker schema).
 pub const HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -95,6 +99,16 @@ const MATCH_ALL: &str = "*";
 /// rather than a `serde_json::json!` panic (upholding the never-panic contract, as
 /// in [`crate::hook_probe`]).
 fn handler(crawmux_abs: &Path, source: Source) -> io::Result<Value> {
+    // The hook `command` MUST be absolute (§8.3): Claude runs it in the session's cwd, so
+    // a relative path would resolve against the wrong dir (fail to fire, or run the wrong
+    // binary). Enforce here so both delivery paths (per-invocation + the global bundle,
+    // which builds its settings via this generator) reject a non-absolute command.
+    if !crawmux_abs.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "crawmux binary path must be absolute for a hook command",
+        ));
+    }
     let command = crawmux_abs.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -241,6 +255,18 @@ mod tests {
             reparsed,
             hooks_settings_value(&abs(), Source::Injected).unwrap()
         );
+    }
+
+    #[test]
+    fn a_relative_command_is_rejected() {
+        // Claude runs the hook in the session cwd, so a relative command would resolve
+        // wrong — the generator must refuse it (both source modes).
+        for source in [Source::Injected, Source::Global] {
+            let err = hooks_settings_value(Path::new("relative/crawmux"), source).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        // An absolute path is accepted.
+        assert!(hooks_settings_value(&abs(), Source::Injected).is_ok());
     }
 
     #[test]
