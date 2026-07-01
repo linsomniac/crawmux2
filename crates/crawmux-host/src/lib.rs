@@ -75,3 +75,9 @@ pub mod hook_report;
 // `claude`, plus the injection itself.
 #[cfg(unix)]
 pub mod claude_argv;
+
+// The §8.3 settings merge-confidence probe (M6 line 104): a bounded, cached,
+// side-effect-free `claude --settings` probe that establishes whether the installed
+// Claude merges injected hooks with ambient ones, plus the per-launch delivery choice.
+#[cfg(unix)]
+pub mod hook_probe;

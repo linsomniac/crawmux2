@@ -35,13 +35,17 @@ serde_json.workspace = true
 # The §4.4 step 5 argv injection (M6 line 103) mints a fresh `--session-id` v4 UUID — the
 # §8.6 correlation id the StatusEngine later enforces against the hook JSON's session_id.
 uuid.workspace = true
+# The §8.3 merge-confidence probe (M6 line 104): SHA-256 fingerprints the resolved settings
+# for the host-local cache key; `tempfile` builds the throwaway isolated probe env (0700,
+# auto-removed) that runs `claude --settings` with no side effects on the operator's config.
+sha2.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 
 # The real-Coordinator integration test (`tests/coord_client.rs`) is `#![cfg(unix)]`, so its
 # dev-dependency is unix-gated — non-unix builds never pull (or try to compile) the
