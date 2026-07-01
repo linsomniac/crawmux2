@@ -88,6 +88,19 @@ impl Source {
         }
     }
 
+    /// The `--source` argument value for this mode — the inverse of [`from_value`].
+    /// The settings-shape generator (§8.3) writes this as the handler's `--source`
+    /// arg, so `from_value(source.as_arg()) == Some(source)` always holds.
+    ///
+    /// [`from_value`]: Self::from_value
+    #[must_use]
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Injected => "injected",
+            Self::Global => "global",
+        }
+    }
+
     /// Parse the `--source <value>` argument out of the post-`hook-report` args.
     ///
     /// Accepts both `--source injected` and `--source=injected`. A missing or
@@ -519,6 +532,15 @@ mod tests {
         // Missing / unrecognized → the always-report default.
         assert_eq!(Source::parse_args(&["--source", "bogus"]), Source::Injected);
         assert_eq!(Source::parse_args::<&str>(&[]), Source::Injected);
+    }
+
+    #[test]
+    fn source_as_arg_round_trips_through_from_value() {
+        for s in [Source::Injected, Source::Global] {
+            assert_eq!(Source::from_value(s.as_arg()), Some(s));
+        }
+        assert_eq!(Source::Injected.as_arg(), "injected");
+        assert_eq!(Source::Global.as_arg(), "global");
     }
 
     // --- sock validation ----------------------------------------------------

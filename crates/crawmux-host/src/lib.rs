@@ -81,3 +81,9 @@ pub mod claude_argv;
 // Claude merges injected hooks with ambient ones, plus the per-launch delivery choice.
 #[cfg(unix)]
 pub mod hook_probe;
+
+// The §8.3 hook settings-shape generator (M6 line 105): the single source of truth
+// for the full Claude `hooks` map (every §8.2 event, exec-form handler) shared by the
+// per-invocation `--settings` injection and the `crawmux init` global bundle.
+#[cfg(unix)]
+pub mod hook_settings;
