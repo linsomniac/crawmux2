@@ -15,11 +15,13 @@
 #![cfg(unix)]
 
 use std::future::Future;
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use crawmux_core::hook::HookEvent;
 use crawmux_proto::status::{decode_status_frame, StatusFrameError, STATUS_MAX_FRAME};
@@ -43,6 +45,16 @@ pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(1);
 /// the loop (mirrors the ViewerHub accept loop).
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Hard cap on concurrently-handled STATUS connections. Each `hook-report` opens one
+/// short-lived connection; even a bursty Claude fires far fewer than this at once, so
+/// the cap is generous headroom that never bites the normal path. It bounds the
+/// transport's tasks/fds/memory even under a same-uid connection flood (defense-in-depth
+/// within the RC-1 same-uid model): when every slot is busy, a further connection is
+/// dropped (the reporter is fire-and-forget and simply fails to deliver that one event)
+/// rather than spawned. Paired with the per-connection deadline, in-flight work is
+/// hard-bounded and self-draining.
+const MAX_INFLIGHT_CONNS: usize = 64;
+
 /// Why a single STATUS connection ended — the classification is what the accept
 /// loop logs (distinctly per §9.4) and what the unit tests assert against. Carries
 /// only non-sensitive framing metadata (never the `token`/`detail`, §13). Internal:
@@ -54,6 +66,10 @@ enum ConnOutcome {
     /// A well-formed frame was decoded but the sink is gone (receiver dropped, e.g.
     /// during shutdown) — dropped.
     SinkClosed,
+    /// A well-formed frame was decoded but the sink stayed full past the send deadline
+    /// (a genuinely-wedged/overloaded StatusEngine) — dropped so the transport task/fd
+    /// cannot park forever. Logged distinctly as a degraded-engine signal.
+    SinkTimeout,
     /// The `frame_version` did not match — a **skew**, logged distinctly from a
     /// malformed body (§9.4).
     VersionSkew(u8),
@@ -92,7 +108,29 @@ pub async fn serve_status<S>(listener: UnixListener, sink: mpsc::Sender<HookEven
 where
     S: Future<Output = ()>,
 {
+    // The production gate is the §13 SEC-2 peer-cred check. `serve_status_with_gate` takes
+    // it as a seam so tests can inject a rejecting gate and prove the "gate BEFORE read"
+    // ordering (a same-uid unit test can never make `reject_foreign_peer` itself fail).
+    // `reject_foreign_peer` is generic over `AsFd`; the `G` bound pins it to `UnixStream`.
+    serve_status_with_gate(listener, sink, shutdown, reject_foreign_peer).await
+}
+
+/// The accept loop with the peer-cred gate abstracted as `gate` (see [`serve_status`]).
+/// `gate` runs synchronously at accept, **before** any frame byte is read; a gate error
+/// drops the connection (no task spawned, nothing read).
+async fn serve_status_with_gate<S, G>(
+    listener: UnixListener,
+    sink: mpsc::Sender<HookEvent>,
+    shutdown: S,
+    gate: G,
+) where
+    S: Future<Output = ()>,
+    G: Fn(&UnixStream) -> io::Result<()>,
+{
     tracing::info!("STATUS accept loop started");
+    // Hard-bounds concurrently-handled connections (§13 defense-in-depth); a permit is
+    // held for the whole per-connection task and released when it ends.
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS));
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -103,17 +141,27 @@ where
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _addr)) => {
-                    // AIDEV-NOTE: §13 SEC-2 / §9.4 — the peer-cred gate MUST run here, at
+                    // AIDEV-NOTE: §13 SEC-2 / §9.4 — the peer-cred `gate` MUST run here, at
                     // accept, BEFORE the per-connection task reads any frame bytes. The
                     // "no Hello" property of STATUS does not exempt the cross-uid check;
                     // the token guard (StatusEngine, L108) is for the same-uid confused-
                     // deputy, a distinct concern. Do not move this into the spawned task.
-                    if let Err(e) = reject_foreign_peer(&stream) {
-                        tracing::warn!(error = %e, "STATUS rejected a foreign peer at accept");
+                    if let Err(e) = gate(&stream) {
+                        tracing::warn!(error = %e, "STATUS rejected a peer at accept");
                         continue;
                     }
+                    // Acquire a slot without blocking the accept loop; at capacity, drop
+                    // this connection rather than spawn an unbounded task (§13).
+                    let permit = match Arc::clone(&inflight).try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            tracing::warn!("STATUS at capacity; dropping a connection");
+                            continue;
+                        }
+                    };
                     let conn_sink = sink.clone();
                     tokio::spawn(async move {
+                        let _permit = permit; // released when the task ends
                         let outcome =
                             handle_connection(stream, &conn_sink, FRAME_READ_DEADLINE).await;
                         log_outcome(&outcome);
@@ -145,16 +193,25 @@ async fn handle_connection(
         Ok(Err(FrameReadError::Io)) => return ConnOutcome::ReadError,
         Ok(Ok(frame)) => frame,
     };
+    // §9.4 is connect → one frame → close (no ack), so the fd is provably unused past the
+    // read: close it NOW, before decode/send, so a slow/blocked send can never keep a
+    // socket fd alive (it pins only cheap task memory, itself bounded below by `deadline`).
+    drop(stream);
     match decode_status_frame(&frame) {
-        // AIDEV-NOTE: `send().await` is lossless on the normal path (the StatusEngine,
-        // L108, is a fast in-process drain that applies one cheap state transition per
-        // event). If the receiver is gone (shutdown) the channel is closed and `send`
-        // returns immediately → `SinkClosed`. The channel capacity and any overload
-        // (drop-oldest vs backpressure) policy for a genuinely-wedged consumer belong to
-        // the StatusEngine that owns the receiver (L108) — not this transport module.
-        Ok(event) => match sink.send(event).await {
-            Ok(()) => ConnOutcome::Forwarded,
-            Err(_closed) => ConnOutcome::SinkClosed,
+        // AIDEV-NOTE: the send is BOUNDED by `deadline` — `send().await` stays lossless on
+        // the normal path (the StatusEngine, L108, is a fast in-process drain applying one
+        // cheap state transition per event, so a briefly-behind consumer still receives
+        // the event) BUT a genuinely-wedged/full consumer can never park this task or hold
+        // the accepted fd forever: the fd is already dropped above and past the deadline the
+        // event is dropped (`SinkTimeout`).
+        // If the receiver is gone (shutdown) the channel is closed and `send` returns
+        // immediately (`SinkClosed`). The channel capacity + overload (drop-oldest vs
+        // backpressure) policy belong to the StatusEngine that owns the receiver (L108);
+        // this transport only guarantees it does not leak on it.
+        Ok(event) => match tokio::time::timeout(deadline, sink.send(event)).await {
+            Ok(Ok(())) => ConnOutcome::Forwarded,
+            Ok(Err(_closed)) => ConnOutcome::SinkClosed,
+            Err(_elapsed) => ConnOutcome::SinkTimeout,
         },
         // §9.4: a version skew is reported DISTINCTLY from a malformed body.
         Err(StatusFrameError::VersionSkew(v)) => ConnOutcome::VersionSkew(v),
@@ -199,6 +256,11 @@ fn log_outcome(outcome: &ConnOutcome) {
         ConnOutcome::Forwarded => tracing::trace!("STATUS frame forwarded to the engine"),
         ConnOutcome::SinkClosed => {
             tracing::debug!("STATUS sink closed; dropping a decoded frame")
+        }
+        // A wedged/overloaded StatusEngine (full channel past the deadline) — a degraded
+        // signal, distinct from a clean shutdown-close.
+        ConnOutcome::SinkTimeout => {
+            tracing::warn!("STATUS sink full past the deadline; dropping a decoded frame")
         }
         // Distinct from a malformed frame per §9.4 (a reporter/host binary skew after a
         // global-bundle upgrade is diagnosable).
@@ -285,13 +347,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_oversized_declaration_is_dropped_without_the_body() {
-        // A length prefix over the cap; we send only the prefix (no body) — the reader
-        // must reject on the prefix alone, never awaiting the (unsent) body.
+    async fn an_oversized_declaration_is_classified_oversized() {
+        // A length prefix over the cap, then the peer closes: proves the CLASSIFICATION.
+        // (The stronger "without reading the body / without needing EOF" property is
+        // asserted by `an_oversized_prefix_is_rejected_while_the_peer_stays_open`.)
         let huge = (STATUS_MAX_FRAME as u32) + 1;
         let (outcome, got) = drive(huge.to_be_bytes().to_vec()).await;
         assert_eq!(outcome, ConnOutcome::Oversized(huge as usize));
         assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_prefix_is_rejected_while_the_peer_stays_open() {
+        // Send ONLY the oversized length prefix and hold the client open — never send the
+        // body, never close. The reader must reject on the prefix alone, returning
+        // Oversized WITHOUT awaiting body bytes or EOF. A large internal deadline (30 s)
+        // means a regression that read the body first would BLOCK, tripping the small
+        // outer 300 ms guard → the `.expect` panics. Correct code returns near-instantly.
+        let huge = (STATUS_MAX_FRAME as u32) + 1;
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut client = client;
+        client.write_all(&huge.to_be_bytes()).await.unwrap();
+        // Do NOT shut down or drop `client`; hold it open across the call.
+        let (tx, mut rx) = mpsc::channel(8);
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            handle_connection(server, &tx, Duration::from_secs(30)),
+        )
+        .await
+        .expect("must reject on the oversized prefix WITHOUT reading/awaiting the body");
+        assert_eq!(outcome, ConnOutcome::Oversized(huge as usize));
+        assert!(rx.try_recv().is_err());
+        drop(client);
     }
 
     #[tokio::test]
@@ -350,6 +437,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_sink_past_the_deadline_is_dropped_not_parked_forever() {
+        // A live-but-wedged StatusEngine: a capacity-1 channel, pre-filled and NEVER
+        // drained, with the receiver kept alive. The forward send blocks; the bounded
+        // send must give up at the deadline (SinkTimeout), not park the task/fd forever.
+        let frame = encode_status_frame(&sample_event()).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, _rx_kept_open) = mpsc::channel::<HookEvent>(1);
+        tx.send(sample_event()).await.unwrap(); // occupy the single slot; never drained
+        let writer = tokio::spawn(async move {
+            let mut client = client;
+            let _ = client.write_all(&frame).await;
+            let _ = client.shutdown().await;
+        });
+        // Tiny deadline: the read completes at once (frame present), then the wedged send
+        // trips the deadline quickly rather than hanging.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_connection(server, &tx, Duration::from_millis(50)),
+        )
+        .await
+        .expect("the bounded send must give up, not hang");
+        writer.await.unwrap();
+        assert_eq!(outcome, ConnOutcome::SinkTimeout);
+    }
+
+    #[tokio::test]
+    async fn the_concurrency_cap_bounds_in_flight_connections() {
+        // Fill every slot with a silent connection (each parks in the read until its
+        // deadline), then prove a further connection is dropped — not spawned — so the
+        // engine never sees it. Uses the real accept loop over a bound socket.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ABCDEFGH.status.sock");
+        let std_listener = crate::socket::safe_bind(&path).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(std_listener).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(MAX_INFLIGHT_CONNS * 2);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let loop_task = tokio::spawn(async move {
+            serve_status(listener, tx, async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // Open MAX_INFLIGHT_CONNS silent connections and hold them open (never write) so
+        // each occupies a slot for the full 1 s production read deadline.
+        let mut held = Vec::new();
+        for _ in 0..MAX_INFLIGHT_CONNS {
+            held.push(UnixStream::connect(&path).await.unwrap());
+        }
+        // Give the loop a moment to accept + occupy all slots (generous margin, yet well
+        // under the 1 s hold window so no permit frees before the assertion).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // One more connection sends a real frame; at capacity it is dropped, so the
+        // engine must NOT receive it within a short window.
+        let event = sample_event();
+        send_one_frame(&path, &encode_status_frame(&event).unwrap()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
+            "a connection over the concurrency cap must be dropped, not forwarded"
+        );
+
+        let _ = shutdown_tx.send(());
+        drop(held);
+        // The held silent connections drop at their deadline; the loop stops on shutdown.
+        tokio::time::timeout(Duration::from_secs(3), loop_task)
+            .await
+            .expect("the loop must stop on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn serve_accepts_a_real_connection_and_forwards_then_shuts_down() {
         // Full accept-loop e2e over a bound socket: peer-cred gate (same-uid ok) → read
         // → forward; a second version-skewed frame is dropped; shutdown ends the loop.
@@ -378,11 +541,11 @@ mod tests {
             .expect("a forwarded event");
         assert_eq!(got, event);
 
-        // A version-skewed frame on a fresh connection is dropped, and the loop lives on.
+        // A version-skewed frame on a fresh connection is dropped.
         let mut skewed = encode_status_frame(&event).unwrap();
         skewed[4] = 9;
         send_one_frame(&path, &skewed).await;
-        // Nothing new should arrive.
+        // Nothing new should arrive from the skewed frame.
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
                 .await
@@ -390,11 +553,144 @@ mod tests {
             "a skewed frame must not be forwarded"
         );
 
+        // A THIRD well-formed frame on a fresh connection MUST be received — proving the
+        // accept loop is still ALIVE (it accepted a later connection). Because the accept
+        // queue is FIFO, this also proves the skewed connection was accepted-and-dropped,
+        // not merely left unaccepted in the listen backlog (which would masquerade as a
+        // dead loop). Without this, both prior assertions pass even if the loop had exited.
+        send_one_frame(&path, &frame).await;
+        let got3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the loop must still accept a connection after a skew")
+            .expect("the third frame must be forwarded");
+        assert_eq!(got3, event);
+
         let _ = shutdown_tx.send(());
         tokio::time::timeout(Duration::from_secs(2), loop_task)
             .await
             .expect("the loop must stop on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_gate_rejection_blocks_the_frame_and_the_loop_continues() {
+        // A same-uid unit test can never make `reject_foreign_peer` itself fail, so inject
+        // a gate that REJECTS the first connection and accepts the rest. Prove:
+        //   (a) the gate is ENFORCED — a well-formed frame on the REJECTED connection is
+        //       never forwarded (catches the "gate deleted / Err ignored" regression, where
+        //       the frame WOULD reach the sink);
+        //   (b) the loop CONTINUES past a rejection — a frame on a later accepted connection
+        //       is forwarded.
+        // The strict "gate runs BEFORE the read" micro-ordering is not behaviourally
+        // observable in-process (a rejected connection forwards nothing whether the gate
+        // runs before or after a read), so it is guaranteed structurally — the gate sits in
+        // the accept arm ahead of `tokio::spawn` — and by the AIDEV-NOTE there; the cross-uid
+        // REJECTION itself is exercised by the dedicated multi-uid security gate (§13).
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ABCDEFGH.status.sock");
+        let std_listener = crate::socket::safe_bind(&path).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(std_listener).unwrap();
+
+        let reject_next = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&reject_next);
+        let gate = move |_s: &UnixStream| {
+            if flag.swap(false, Ordering::SeqCst) {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test reject",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let loop_task = tokio::spawn(async move {
+            serve_status_with_gate(
+                listener,
+                tx,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+                gate,
+            )
+            .await;
+        });
+
+        let event = sample_event();
+        let frame = encode_status_frame(&event).unwrap();
+
+        // (a) First connection is gate-rejected → its frame must never be forwarded.
+        send_one_frame(&path, &frame).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "a gate-rejected connection's frame must never be forwarded"
+        );
+
+        // (b) Second connection is accepted → forwarded, proving the loop continued.
+        send_one_frame(&path, &frame).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("an accepted connection must forward")
+            .expect("event");
+        assert_eq!(got, event);
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("the loop must stop on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exactly_one_frame_is_read_per_connection() {
+        // §9.4 is connect → ONE frame → close. Two valid frames concatenated on ONE
+        // connection: exactly one must be forwarded (a loop-until-EOF regression would
+        // forward both).
+        let event = sample_event();
+        let frame = encode_status_frame(&event).unwrap();
+        let mut two = frame.clone();
+        two.extend_from_slice(&frame);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let writer = tokio::spawn(async move {
+            let mut client = client;
+            let _ = client.write_all(&two).await;
+            let _ = client.shutdown().await;
+        });
+        let outcome = handle_connection(server, &tx, FRAME_READ_DEADLINE).await;
+        writer.await.unwrap();
+        assert_eq!(outcome, ConnOutcome::Forwarded);
+        assert_eq!(rx.try_recv().ok(), Some(event));
+        assert!(
+            rx.try_recv().is_err(),
+            "only ONE frame per connection — the second must be left unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_length_at_the_cap_is_not_oversized() {
+        // The gate is `> STATUS_MAX_FRAME`, so a declared length of EXACTLY the cap must be
+        // read (not rejected as oversized). We fill a full-cap payload with garbage: it is
+        // read past the length check, then fails to DECODE → Malformed — proving `>` not
+        // `>=` (a boundary regression would classify this Oversized).
+        let payload_len = STATUS_MAX_FRAME;
+        let mut bytes = Vec::with_capacity(LEN_PREFIX + payload_len);
+        bytes.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        bytes.push(STATUS_FRAME_VERSION);
+        bytes.resize(LEN_PREFIX + payload_len, 0xff); // version + garbage body, up to the cap
+        let (outcome, got) = drive(bytes).await;
+        assert_eq!(
+            outcome,
+            ConnOutcome::Malformed,
+            "an at-cap length must be READ then fail to decode, not classified Oversized"
+        );
+        assert!(got.is_none());
     }
 
     /// Connect to `path`, write `frame`, close — mimics one `hook-report` invocation.
