@@ -87,3 +87,9 @@ pub mod hook_probe;
 // per-invocation `--settings` injection and the `crawmux init` global bundle.
 #[cfg(unix)]
 pub mod hook_settings;
+
+// `crawmux init` — the §8.3 global hook bundle installer/checker/uninstaller (M6 line
+// 105): append-preserving merge into the operator's settings.json + a sidecar marker
+// (binary-hash drift detection); the CLI surface is wired in M7.
+#[cfg(unix)]
+pub mod hook_install;
