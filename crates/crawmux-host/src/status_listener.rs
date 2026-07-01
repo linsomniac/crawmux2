@@ -31,14 +31,15 @@ use crate::socket::reject_foreign_peer;
 /// The length prefix is a `u32` big-endian (§9.4).
 const LEN_PREFIX: usize = 4;
 
-/// Read deadline for one whole STATUS frame, measured from `accept()` (i.e. after
-/// the peer's `connect` has already completed). A reporter writes its single frame
-/// immediately after connecting within its own ~250 ms budget
-/// ([`crate::hook_report::DEADLINE`]); this coarse backstop (§8.3, "1–2 s") is
-/// comfortably larger so a legitimate frame is never dropped on scheduling jitter,
-/// while a peer that connects and then stalls (or never writes a full frame) is
-/// dropped promptly rather than wedging its per-connection task. A fixed const like
-/// the reporter's deadline — not an operator-tunable §14 key.
+/// Per-connection deadline, measured from `accept()` (i.e. after the peer's `connect`
+/// has already completed). It bounds **both** the one-frame read **and** the subsequent
+/// sink hand-off (see `handle_connection`), so a per-connection task self-drains rather
+/// than wedging. A reporter writes its single frame immediately after connecting within
+/// its own ~250 ms budget ([`crate::hook_report::DEADLINE`]); this coarse backstop
+/// (§8.3, "1–2 s") is comfortably larger so a legitimate frame is never dropped on
+/// scheduling jitter, while a peer that connects and then stalls (or never writes a full
+/// frame) is dropped promptly. A fixed const like the reporter's deadline — not an
+/// operator-tunable §14 key.
 pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(1);
 
 /// Backoff after a transient `accept()` error, so a wedged listener fd cannot spin
