@@ -99,3 +99,10 @@ pub mod hook_install;
 // the Supervisor threads into a launched `claude` (probe runs off the async path).
 #[cfg(unix)]
 pub mod hook_delivery;
+
+// The §9.4 host STATUS listener (M6 line 106): the consumer side of `<id>.status.sock`
+// — accept loop + accept-time peer-cred (before reading the frame) + one bounded frame
+// per connection + version-skew-vs-malformed classification. Forwards decoded
+// `HookEvent`s to the StatusEngine sink (validation/adapter land in M6 lines 107–108).
+#[cfg(unix)]
+pub mod status_listener;
