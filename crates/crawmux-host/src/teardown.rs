@@ -195,6 +195,7 @@ mod tests {
             claude_program: "claude".into(),
             reserve_max_attempts: 16,
             kill_grace: Duration::from_secs(5),
+            hook_delivery: None,
         }
     }
 

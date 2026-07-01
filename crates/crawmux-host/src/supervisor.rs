@@ -26,6 +26,8 @@ use crawmux_core::wire::{program_basename, AttachEndpoint, HostId};
 
 use crate::claude_argv;
 use crate::coordinator::{reserve_instance_id, CoordinatorClient, CoordinatorError, Registration};
+use crate::hook_delivery::HookDeliveryPlan;
+use crate::hook_probe::{HookDelivery, DEGRADED_HINT};
 use crate::launch::{child_env, ProgramKind, StatusEnv};
 use crate::pty::{spawn_pty_child, PtyChild};
 use crate::reconcile::{reconcile_own_orphan, ReconcileOutcome};
@@ -67,6 +69,12 @@ pub struct LaunchSpec {
     /// Grace for the §5.2 Register-rejection teardown — `SIGTERM`→`kill_grace`→`SIGKILL` of
     /// the just-spawned child group before failing startup (§14 `kill-grace`, default 5 s).
     pub kill_grace: Duration,
+    /// The §8.3 hook delivery decided upstream (M6 L105 — via
+    /// [`crate::hook_delivery::decide`], run off the async path by the `crawmux run`
+    /// glue). `Some(PerInvocation)` injects the generated `--settings`; `GlobalBundle`/
+    /// `Degraded` inject none. `None` means no decision was made (pre-M7 / a test), which
+    /// launches a recognized `claude` with `--session-id` only — no `--settings`.
+    pub hook_delivery: Option<HookDeliveryPlan>,
 }
 
 impl fmt::Debug for LaunchSpec {
@@ -89,6 +97,12 @@ impl fmt::Debug for LaunchSpec {
             .field("claude_program", &self.claude_program)
             .field("reserve_max_attempts", &self.reserve_max_attempts)
             .field("kill_grace", &self.kill_grace)
+            // Summarize the delivery mode only (the injected `--settings` JSON is not a
+            // secret, but keep Debug terse).
+            .field(
+                "hook_delivery",
+                &self.hook_delivery.as_ref().map(|p| p.delivery),
+            )
             .finish()
     }
 }
@@ -172,6 +186,35 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Resolve the per-invocation `--settings` source from the upstream §8.3 delivery
+/// decision, logging the chosen path (§8.3: "the chosen path is logged"). Returns the
+/// inline hooks JSON to inject **only** for [`HookDelivery::PerInvocation`]; `None`
+/// (no `--settings`) for `GlobalBundle` (the installed bundle reports), `Degraded`
+/// (status degrades — surface the actionable hint), or no decision yet.
+fn hook_delivery_settings(plan: Option<&HookDeliveryPlan>) -> Option<&str> {
+    match plan {
+        Some(p) => match p.delivery {
+            HookDelivery::PerInvocation => {
+                tracing::debug!("§8.3 hook delivery: per-invocation --settings injection");
+                if p.injected_settings.is_none() {
+                    // Defensive: PerInvocation should always carry generated settings.
+                    tracing::warn!("per-invocation hook delivery without generated --settings; degrading to none");
+                }
+                p.injected_settings.as_deref()
+            }
+            HookDelivery::GlobalBundle => {
+                tracing::debug!("§8.3 hook delivery: global bundle (crawmux init)");
+                None
+            }
+            HookDelivery::Degraded => {
+                tracing::warn!("{DEGRADED_HINT}");
+                None
+            }
+        },
+        None => None,
+    }
 }
 
 /// Run the §4.4 post-fork launch ordering, returning the running session's handles.
@@ -260,16 +303,15 @@ pub async fn launch<C: CoordinatorClient>(
 
     // Step 5: the §4.4 step 5 Claude argv injection. For a recognized Claude whose argv
     // is allow-listed (bare / single-prompt), inject `--session-id <uuid>` (always) and
-    // — in per-invocation hook mode — `--settings <source>`; the `CRAWMUX_INJECTED_HOOKS`
-    // marker tracks whether `--settings` went in (§8.3 D27). A non-allow-listed claude or
-    // a generic program is spawned with its argv unmutated.
-    //
-    // AIDEV-TODO(M6 L105): in `HookInstallMode::PerInvocation`, pass the generated
-    // `--settings` source (the §8.3 exec-form hooks shape) instead of `None` here.
+    // — in per-invocation hook mode (§8.3, decided upstream in `spec.hook_delivery`) —
+    // `--settings <generated hooks JSON>`; the `CRAWMUX_INJECTED_HOOKS` marker tracks
+    // whether `--settings` went in (§8.3 D27). A non-allow-listed claude or a generic
+    // program is spawned with its argv unmutated.
     let (spawn_args, expected_session_id, injected_hooks) = match kind {
         ProgramKind::Claude => {
             let session_id = claude_argv::generate_session_id();
-            let plan = claude_argv::plan_injection(&spec.args, None, &session_id);
+            let settings_source = hook_delivery_settings(spec.hook_delivery.as_ref());
+            let plan = claude_argv::plan_injection(&spec.args, settings_source, &session_id);
             if let Some(reason) = &plan.skipped {
                 tracing::warn!(
                     skip_reason = %reason,
@@ -463,6 +505,7 @@ mod tests {
             claude_program: "claude".into(),
             reserve_max_attempts: 16,
             kill_grace: Duration::from_secs(5),
+            hook_delivery: None,
         }
     }
 
@@ -619,6 +662,112 @@ mod tests {
             "no --session-id injected on the skip path: {lines:?}"
         );
         assert_eq!(lines, vec!["--print", "hi"], "argv passed through verbatim");
+
+        teardown_session(&mut session);
+    }
+
+    #[tokio::test]
+    async fn a_per_invocation_plan_injects_settings_and_sets_the_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        // §8.3 L105 end-to-end at the launch seam: an allow-listed claude + a
+        // `PerInvocation` delivery plan → the generated `--settings` JSON reaches the
+        // child argv (right after `--settings`) AND the `CRAWMUX_INJECTED_HOOKS=1`
+        // de-dup marker is set in the child env (D27). The stub records both argv + the
+        // marker env so we assert the whole plumbing (spec.hook_delivery →
+        // plan_injection → spawn_args → child_env).
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("claude");
+        let argv_out = dir.path().join("claude.out");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.out\"\n\
+             printf 'INJECTED=[%s]\\n' \"${CRAWMUX_INJECTED_HOOKS:-unset}\" >> \"$0.out\"\n\
+             exec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The real generated injected settings (source=injected) for a known path.
+        let injected = crate::hook_settings::hooks_settings_string(
+            Path::new("/opt/crawmux"),
+            crate::hook_report::Source::Injected,
+        )
+        .unwrap();
+        let mut launch_spec = spec(dir.path(), stub.to_str().unwrap(), &["do a thing"]);
+        launch_spec.hook_delivery = Some(HookDeliveryPlan {
+            delivery: HookDelivery::PerInvocation,
+            injected_settings: Some(injected.clone()),
+        });
+
+        let mut client = FakeCoordinatorClient::new();
+        let mut session = launch(&launch_spec, &mut client).await.expect("launch");
+        assert!(session.expected_session_id.is_some());
+
+        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        // `--settings <generated JSON>` is present, in order, immediately adjacent.
+        let idx = lines
+            .iter()
+            .position(|l| *l == "--settings")
+            .expect("--settings injected");
+        assert_eq!(
+            lines.get(idx + 1),
+            Some(&injected.as_str()),
+            "the generated hooks JSON is the --settings value: {lines:?}"
+        );
+        // The original prompt survives after the injection.
+        assert!(lines.contains(&"do a thing"));
+        // The de-dup marker is set in the child env (settings_injected → D27).
+        assert!(
+            lines.contains(&"INJECTED=[1]"),
+            "CRAWMUX_INJECTED_HOOKS=1 set in the child env: {lines:?}"
+        );
+
+        teardown_session(&mut session);
+    }
+
+    #[tokio::test]
+    async fn a_degraded_plan_injects_session_id_only_and_no_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        // A `Degraded` plan (no usable hook delivery) must still inject `--session-id`
+        // (decoupled, §8.6) but NO `--settings`, and must NOT set the de-dup marker
+        // (there is no per-invocation hook, so a global bundle — if any — reports).
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("claude");
+        let argv_out = dir.path().join("claude.out");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.out\"\n\
+             printf 'INJECTED=[%s]\\n' \"${CRAWMUX_INJECTED_HOOKS:-unset}\" >> \"$0.out\"\n\
+             exec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut launch_spec = spec(dir.path(), stub.to_str().unwrap(), &["do a thing"]);
+        launch_spec.hook_delivery = Some(HookDeliveryPlan {
+            delivery: HookDelivery::Degraded,
+            injected_settings: None,
+        });
+
+        let mut client = FakeCoordinatorClient::new();
+        let mut session = launch(&launch_spec, &mut client).await.expect("launch");
+        assert!(
+            session.expected_session_id.is_some(),
+            "--session-id decoupled"
+        );
+
+        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(lines.contains(&"--session-id"));
+        assert!(
+            !lines.contains(&"--settings"),
+            "degraded delivery injects no --settings: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"INJECTED=[unset]"),
+            "no de-dup marker without a per-invocation hook: {lines:?}"
+        );
 
         teardown_session(&mut session);
     }

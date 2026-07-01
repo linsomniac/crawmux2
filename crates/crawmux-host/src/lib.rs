@@ -93,3 +93,9 @@ pub mod hook_settings;
 // (binary-hash drift detection); the CLI surface is wired in M7.
 #[cfg(unix)]
 pub mod hook_install;
+
+// The §8.3 per-launch hook delivery decision (M6 line 105): composes the L104 merge
+// probe + the global-bundle check + the settings generator into the `HookDeliveryPlan`
+// the Supervisor threads into a launched `claude` (probe runs off the async path).
+#[cfg(unix)]
+pub mod hook_delivery;
