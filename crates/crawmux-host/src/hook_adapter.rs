@@ -160,28 +160,51 @@ mod tests {
     use crawmux_core::hook::StatusToken;
     use crawmux_core::ids::InstanceId;
 
+    /// The authoritative §8.2 expectation table: one `(event_name, subtype, expected)`
+    /// row per meaningful `(name, subtype)`. Both the specific-transition oracle
+    /// (`every_known_event_maps_to_its_documented_transition`) and the installed-bundle
+    /// completeness check (`every_installed_hook_event_has_a_verified_transition`) drive
+    /// from THIS single table, so the two can never silently drift apart. It is a
+    /// superset of `HOOK_EVENTS` — it also pins the R3 speculative
+    /// `PermissionRequest`/`PermissionDenied` rows, which are handled for
+    /// forward-compatibility but not installed.
+    const EXPECTED: &[(&str, Option<&str>, HookTransition)] = &[
+        ("SessionStart", None, SessionStarted),
+        ("UserPromptSubmit", None, Working),
+        ("PreToolUse", None, Working),
+        ("PostToolUse", None, Working),
+        ("PostToolUseFailure", None, Working),
+        (
+            "Notification",
+            Some("permission_prompt"),
+            AwaitingPermission,
+        ),
+        ("Notification", Some("idle_prompt"), ActivityRefreshOnly),
+        ("PermissionRequest", None, AwaitingPermission), // R3 (not installed)
+        ("PermissionDenied", None, Denied),              // R3 (not installed)
+        ("Elicitation", None, AwaitingElicitation),
+        ("ElicitationResult", None, ElicitationAnswered),
+        ("Stop", None, TurnEnded),
+        ("StopFailure", None, TurnEndedError),
+        ("SubagentStop", None, SubagentStopped),
+        ("SessionEnd", None, SessionEndAdvisory),
+    ];
+
     // --- the mapping table, event by event ----------------------------------
 
     #[test]
     fn every_known_event_maps_to_its_documented_transition() {
-        // The exhaustive §8.2 table (Notification handled separately, below).
-        let cases: &[(&str, HookTransition)] = &[
-            ("SessionStart", SessionStarted),
-            ("UserPromptSubmit", Working),
-            ("PreToolUse", Working),
-            ("PostToolUse", Working),
-            ("PostToolUseFailure", Working),
-            ("PermissionRequest", AwaitingPermission),
-            ("PermissionDenied", Denied),
-            ("Elicitation", AwaitingElicitation),
-            ("ElicitationResult", ElicitationAnswered),
-            ("Stop", TurnEnded),
-            ("StopFailure", TurnEndedError),
-            ("SubagentStop", SubagentStopped),
-            ("SessionEnd", SessionEndAdvisory),
-        ];
-        for &(name, want) in cases {
-            assert_eq!(classify(name, None), want, "{name}");
+        for &(name, sub, want) in EXPECTED {
+            assert_eq!(classify(name, sub), want, "{name}/{sub:?}");
+            // Subtype-independence for the NON-`Notification` rows: a leftover/spurious
+            // `notification_type` on a `Stop`/`SessionStart`/etc. frame must never alter
+            // its classification (only `Notification` inspects the subtype). This pins
+            // the contract so a subtype-first/tuple refactor that mis-routed e.g.
+            // `("Stop", Some("permission_prompt"))` cannot pass unnoticed.
+            if name != "Notification" {
+                assert_eq!(classify(name, Some("permission_prompt")), want, "{name}+p");
+                assert_eq!(classify(name, Some("idle_prompt")), want, "{name}+i");
+            }
         }
     }
 
@@ -271,55 +294,67 @@ mod tests {
     // --- cross-module completeness: the adapter covers the installed bundle --
 
     #[test]
-    fn every_installed_hook_event_is_recognized() {
+    fn every_installed_hook_event_has_a_verified_transition() {
         // The global-bundle / per-invocation settings install a handler on exactly
-        // HOOK_EVENTS (line 105). Every one of those must be recognized by the
-        // adapter, else we would install a hook whose events we silently ignore. This
-        // ties the two modules: adding an event to HOOK_EVENTS without teaching the
-        // adapter fails here. `Notification` is name-recognized but subtype-driven, so
-        // it is checked with a representative subtype.
+        // HOOK_EVENTS (line 105). Every one of those must have a SPECIFIC transition
+        // pinned in EXPECTED — not merely be "recognized" — so a newly-installed event
+        // whose transition is left unverified fails here, and a wrong-but-non-Unknown
+        // mapping (e.g. Stop => Working) is caught by the exact-match assertion below.
+        // This ties the two modules: adding to HOOK_EVENTS forces a pinned, checked
+        // transition rather than a silent Unknown or an untested arm.
         for &event in HOOK_EVENTS {
-            let t = if event == "Notification" {
-                classify(event, Some("permission_prompt"))
-            } else {
-                classify(event, None)
-            };
-            assert_ne!(t, Unknown, "installed event {event} is not handled");
+            let rows: Vec<_> = EXPECTED.iter().filter(|(n, _, _)| *n == event).collect();
+            assert!(
+                !rows.is_empty(),
+                "installed event {event} has no pinned transition in EXPECTED"
+            );
+            for &(name, sub, want) in rows {
+                assert_ne!(want, Unknown, "installed event {name} is pinned to Unknown");
+                assert_eq!(classify(name, sub), want, "{name}/{sub:?}");
+            }
         }
     }
 
     // --- from_event reads only event_name + subtype -------------------------
 
     #[test]
-    fn from_event_ignores_session_id_and_detail() {
-        // The classification must depend ONLY on event_name + subtype; the sensitive
-        // session_id/detail must not change the result (the §8.2 field boundary — and
-        // a §13 guard that detail/session_id can't steer the adapter).
-        let base = HookEvent {
+    fn from_event_uses_only_event_name_and_subtype() {
+        // The classification must depend ONLY on event_name + subtype. Vary EVERY other
+        // field (instance_id, token, session_id, detail, ts) between two events sharing
+        // the same name+subtype and assert an identical result — proving the §8.2 field
+        // boundary and the §13 guard that no sensitive field (token/session_id/detail)
+        // can steer the adapter.
+        let a = HookEvent {
             instance_id: InstanceId::parse("ABCDEFGH").unwrap(),
-            token: StatusToken::new("t"),
+            token: StatusToken::new("token-a"),
             session_id: Some("11111111-2222-3333-4444-555555555555".into()),
             event_name: "Notification".into(),
             subtype: Some("permission_prompt".into()),
             detail: Some("Bash: rm -rf /".into()),
             ts: 1,
         };
-        assert_eq!(HookTransition::from_event(&base), AwaitingPermission);
-
-        // Same event/subtype but wildly different session_id/detail → same result.
-        let other = HookEvent {
+        let b = HookEvent {
+            instance_id: InstanceId::parse("23456789").unwrap(),
+            token: StatusToken::new("token-b-entirely-different"),
             session_id: None,
             detail: None,
-            ..base.clone()
+            ts: 9_999_999,
+            ..a.clone() // shares only event_name + subtype with `a`
         };
-        assert_eq!(HookTransition::from_event(&other), AwaitingPermission);
+        assert_eq!(HookTransition::from_event(&a), AwaitingPermission);
+        assert_eq!(
+            HookTransition::from_event(&b),
+            HookTransition::from_event(&a),
+            "only event_name+subtype may affect the classification"
+        );
 
-        // And a Working event carrying a full detail still classifies purely by name.
+        // A different name+subtype classifies purely by those two fields (a full detail
+        // present but irrelevant).
         let working = HookEvent {
             event_name: "PreToolUse".into(),
             subtype: None,
             detail: Some("secret detail".into()),
-            ..base
+            ..a
         };
         assert_eq!(HookTransition::from_event(&working), Working);
     }
