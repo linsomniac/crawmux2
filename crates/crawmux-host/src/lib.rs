@@ -106,3 +106,10 @@ pub mod hook_delivery;
 // `HookEvent`s to the StatusEngine sink (validation/adapter land in M6 lines 107–108).
 #[cfg(unix)]
 pub mod status_listener;
+
+// The §8.2 hook → state adapter (M6 line 107): the pure, subtype-aware mapping from
+// a Claude hook event name to a `HookTransition` (the state-transition intent). No
+// state, no I/O — the StatusEngine (lines 108–111) applies validation, precedence,
+// the PENDING_IDLE settle window, summary projection and the stall backstop on top.
+#[cfg(unix)]
+pub mod hook_adapter;
