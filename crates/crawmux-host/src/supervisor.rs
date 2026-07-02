@@ -117,8 +117,11 @@ impl fmt::Debug for LaunchSpec {
 /// (mirroring the [`LaunchSpec`] impl above).
 pub struct RunningSession {
     pub instance_id: InstanceId,
-    /// The PTY master (the host's I/O end).
-    pub master: OwnedFd,
+    /// The PTY master (the host's I/O end). `Some` until the M7 daemon moves it
+    /// into the PtyIo/producer loop via [`Self::take_master`] — the split that
+    /// lets `run_session` keep owning the child/reap/teardown lifecycle while
+    /// the producer owns the I/O concurrently.
+    pub master: Option<OwnedFd>,
     /// The child handle (the Supervisor owns `wait()`).
     pub child: Child,
     /// The child's process-group id (== `child.id()`, since it `setsid`'d) — the
@@ -146,6 +149,16 @@ pub struct RunningSession {
     /// Together with [`Self::expected_session_id`] these are the two §8.6 validation
     /// inputs the engine is constructed from.
     pub status_token: Option<StatusToken>,
+}
+
+impl RunningSession {
+    /// Move the PTY master out for the producer/PtyIo loop (M7): callable once;
+    /// `run_session` and the teardown never touch the master (the reap is
+    /// `wait()`-based and EOF is the producer's signal).
+    #[must_use]
+    pub fn take_master(&mut self) -> Option<OwnedFd> {
+        self.master.take()
+    }
 }
 
 impl fmt::Debug for RunningSession {
@@ -421,7 +434,7 @@ pub async fn launch<C: CoordinatorClient>(
     let status_token = status_env.as_ref().map(|e| e.token.clone());
     Ok(RunningSession {
         instance_id,
-        master,
+        master: Some(master),
         child,
         child_pgid,
         instance_listener,

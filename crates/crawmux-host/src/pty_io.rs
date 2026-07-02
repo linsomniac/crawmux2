@@ -4,12 +4,18 @@
 //! The loop reads the program's output from the PTY master, feeds it to the
 //! [`VtBackend`] (which updates the authoritative grid), and writes any **device-
 //! query response bytes** the engine returns straight back to the master so a
-//! querying TUI does not hang. A separate channel delivers already-encoded input
-//! bytes (from the ViewerHub's InputEncoder at M5) to write to the master.
+//! querying TUI does not hang. A bounded [`PtyCommand`] channel delivers the
+//! producer's byte-bearing input — semantic `Key`/`Paste` from the hub, encoded
+//! HERE against the **live** `backend.mode_flags()` (§7.5; the M5 `HubCommand`
+//! contract), plus raw `Write` for tests — and a separate out-of-band
+//! [`ResizeWatch`] delivers latest-wins resizes that are never gated behind the
+//! byte backpressure (§6.4). The `after` observer hands the backend to the M7
+//! producer after every grid-changing step, which publishes `ScreenState` to the
+//! hub's watch.
 //!
-//! Producing/broadcasting the screen snapshot+delta to viewers is the ViewerHub's
-//! job (M5); PtyIo only `feed_bytes` here and hands the backend (with its final
-//! grid) back when the master reaches EOF (the child exited).
+//! Fanning snapshots/deltas out to viewers is the ViewerHub's job (M5); PtyIo
+//! hands the backend (with its final grid) back when the master reaches EOF
+//! (the child exited).
 
 #![cfg(unix)]
 
@@ -26,7 +32,6 @@ use crawmux_vt::VtBackend;
 use crate::input_encoder::{encode, wrap_paste, EncodeOptions};
 use crate::output_ring::OutputRing;
 use crate::pty::set_winsize;
-use crate::viewer_hub::HubCommand;
 
 /// Read chunk size for draining the PTY master.
 const READ_BUF: usize = 8192;
@@ -53,15 +58,17 @@ pub struct PtyOutcome<B> {
     pub output: OutputRing,
 }
 
-/// One producer-side command for the PTY loop. The hub's [`HubCommand`] maps
-/// 1:1 onto the `Key`/`Paste`/`Resize` subset (the daemon passes the hub's
-/// receiver straight through via the `Into` bound on [`PtyIo::run`]); `Write`
-/// is the raw already-encoded path (device-query responses are internal, so in
-/// production nothing outside this module writes raw bytes — tests do).
+/// One byte-bearing producer command for the PTY loop (the producer's adapter
+/// routes the hub's [`HubCommand`] `Key`/`Paste` here and `Resize` to the
+/// out-of-band resize watch — see [`PtyIo::run`]); `Write` is the raw
+/// already-encoded path (device-query responses are internal, so in production
+/// nothing outside this module writes raw bytes — tests do).
 ///
 /// Encoding happens HERE, not in the hub, because the §7.5 encoder needs the
 /// **live** `backend.mode_flags()` and the backend lives inside the running
 /// loop (the M5 `HubCommand` AIDEV-NOTE names this contract).
+///
+/// [`HubCommand`]: crate::viewer_hub::HubCommand
 #[derive(Clone, PartialEq, Eq)]
 pub enum PtyCommand {
     /// Already-encoded bytes for the master.
@@ -71,22 +78,14 @@ pub enum PtyCommand {
     /// An assembled, already-capped paste — wrapped per the live bracketed-paste
     /// mode.
     Paste(String),
-    /// Cap-clamped resize (the hub clamps): `TIOCSWINSZ` on the master (a
-    /// failure is a logged degradation, not a teardown — the grid still
-    /// resizes, the child merely misses `SIGWINCH`), then `backend.resize`,
-    /// then the [`PtyMoment::Resized`] observation.
-    Resize { cols: u16, rows: u16 },
 }
 
-impl From<HubCommand> for PtyCommand {
-    fn from(c: HubCommand) -> Self {
-        match c {
-            HubCommand::Resize { cols, rows } => Self::Resize { cols, rows },
-            HubCommand::Key { event } => Self::Key(event),
-            HubCommand::Paste { text } => Self::Paste(text),
-        }
-    }
-}
+/// The out-of-band resize input: latest-wins (a resize storm coalesces) and
+/// deliberately NOT subject to the byte-bearing command backpressure — a resize
+/// adds no outbound bytes, and §6.4's newly-granted-controller resize must take
+/// effect promptly even when a non-reading child has the input path
+/// backpressured.
+pub type ResizeWatch = tokio::sync::watch::Receiver<Option<(u16, u16)>>;
 
 /// Why the run loop is handing the backend to the `after` observer: the grid
 /// (may have) changed. The M7 producer publishes a fresh snapshot to the
@@ -120,10 +119,22 @@ impl<B: VtBackend> PtyIo<B> {
         })
     }
 
+    /// Apply one (hub-clamped) resize: `TIOCSWINSZ` is non-fatal by design —
+    /// the grid still resizes and the fan-out stays coherent; the child merely
+    /// misses its `SIGWINCH` (and a non-PTY test fd has no winsize).
+    fn apply_resize(&mut self, cols: u16, rows: u16, after: &mut impl FnMut(&mut B, PtyMoment)) {
+        if let Err(e) = set_winsize(self.master.get_ref().as_raw_fd(), cols, rows) {
+            tracing::warn!(error = %e, "TIOCSWINSZ failed; resizing engine only");
+        }
+        self.backend.resize(cols, rows);
+        after(&mut self.backend, PtyMoment::Resized);
+    }
+
     /// Run until the master reaches EOF (the child exited), returning the backend
-    /// (with its final grid). `commands` delivers producer commands (the hub's
-    /// `HubCommand` receiver passes straight through via the `Into` bound); when
-    /// it closes, the loop keeps serving the master until EOF. `after` observes
+    /// (with its final grid). `commands` delivers byte-bearing producer commands
+    /// (backpressured); `resizes` is the out-of-band latest-wins resize input
+    /// (never gated — see [`ResizeWatch`]); when both close, the loop keeps
+    /// serving the master until EOF. `after` observes
     /// the backend right after every grid-changing step (output batch / resize)
     /// — the M7 producer publishes snapshots from it; pass `|_, _| {}` when no
     /// observation is needed.
@@ -139,9 +150,10 @@ impl<B: VtBackend> PtyIo<B> {
     // OUTBOUND_HARD_CAP ceiling (run errors → Supervisor teardown, no host OOM), and
     // the select! is deliberately NOT `biased` so continuous program output cannot
     // starve viewer input (a user must be able to ^C through a runaway output burst).
-    pub async fn run<C: Into<PtyCommand>>(
+    pub async fn run(
         mut self,
-        mut commands: mpsc::Receiver<C>,
+        mut commands: mpsc::Receiver<PtyCommand>,
+        mut resizes: ResizeWatch,
         opts: EncodeOptions,
         mut after: impl FnMut(&mut B, PtyMoment),
     ) -> io::Result<PtyOutcome<B>> {
@@ -149,6 +161,12 @@ impl<B: VtBackend> PtyIo<B> {
         let mut buf = vec![0u8; READ_BUF];
         let mut outbound: VecDeque<u8> = VecDeque::new();
         let mut input_open = true;
+        let mut resizes_open = true;
+        // Apply a resize that was already pending before the loop started
+        // (e.g. the controller's initial §6.4 Resize racing the spawn).
+        if let Some((cols, rows)) = *resizes.borrow_and_update() {
+            self.apply_resize(cols, rows, &mut after);
+        }
         loop {
             let want_write = !outbound.is_empty();
             let want_input = input_open && outbound.len() < MAX_OUTBOUND;
@@ -206,9 +224,10 @@ impl<B: VtBackend> PtyIo<B> {
                     outbound.extend(response);
                     after(&mut self.backend, PtyMoment::Output);
                 }
-                // Queue a producer command (bounded → backpressures the sender).
+                // Queue a byte-bearing producer command (bounded → backpressures
+                // the sender via the `want_input` gate).
                 msg = commands.recv(), if want_input => {
-                    match msg.map(Into::into) {
+                    match msg {
                         Some(PtyCommand::Write(bytes)) => {
                             if outbound.len() + bytes.len() > OUTBOUND_HARD_CAP {
                                 return Err(outbound_overflow());
@@ -231,19 +250,21 @@ impl<B: VtBackend> PtyIo<B> {
                             }
                             outbound.extend(bytes);
                         }
-                        Some(PtyCommand::Resize { cols, rows }) => {
-                            // Non-fatal by design: the grid still resizes and the
-                            // fan-out stays coherent; the child merely misses its
-                            // SIGWINCH (and a non-PTY test fd has no winsize).
-                            if let Err(e) =
-                                set_winsize(self.master.get_ref().as_raw_fd(), cols, rows)
-                            {
-                                tracing::warn!(error = %e, "TIOCSWINSZ failed; resizing engine only");
-                            }
-                            self.backend.resize(cols, rows);
-                            after(&mut self.backend, PtyMoment::Resized);
-                        }
                         None => input_open = false, // command channel closed; stop polling it
+                    }
+                }
+                // Out-of-band resize: latest-wins and NEVER gated behind the byte
+                // backpressure (it adds no outbound bytes; §6.4 wants a newly-
+                // granted controller's resize applied promptly even when a
+                // non-reading child has the input path saturated).
+                changed = resizes.changed(), if resizes_open => {
+                    match changed {
+                        Ok(()) => {
+                            if let Some((cols, rows)) = *resizes.borrow_and_update() {
+                                self.apply_resize(cols, rows, &mut after);
+                            }
+                        }
+                        Err(_) => resizes_open = false, // sender gone; no more resizes
                     }
                 }
             }
@@ -309,7 +330,11 @@ mod tests {
     use crawmux_core::screen::{ScreenDelta, ScreenSnapshot};
     use crawmux_vt::{ModeFlags, Vt100Backend};
     use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Generous bound for loaded-machine robustness.
+    const RECV_LONG: Duration = Duration::from_secs(10);
     use tokio::net::UnixStream;
 
     /// A test backend that answers a marker query with a canned response — exercises
@@ -370,7 +395,12 @@ mod tests {
         let (master, mut child) = pty_like_pair();
         let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
-        let handle = tokio::spawn(io.run(rx, EncodeOptions::default(), |_, _| {}));
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
 
         // The "program" emits a query → PtyIo feeds it → writes the response back.
         child.write_all(b"QUERY").await.unwrap();
@@ -387,7 +417,12 @@ mod tests {
         let (master, mut child) = pty_like_pair();
         let (tx, rx) = mpsc::channel(8);
         let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
-        let handle = tokio::spawn(io.run(rx, EncodeOptions::default(), |_, _| {}));
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
 
         tx.send(PtyCommand::Write(b"hello-from-viewer".to_vec()))
             .await
@@ -413,7 +448,12 @@ mod tests {
         let handle = tokio::spawn(
             PtyIo::new(master, Vt100Backend::new(80, 24, 64))
                 .unwrap()
-                .run(rx, EncodeOptions::default(), |_, _| {}),
+                .run(
+                    rx,
+                    tokio::sync::watch::channel(None).1,
+                    EncodeOptions::default(),
+                    |_, _| {},
+                ),
         );
 
         tx.send(PtyCommand::Write(vec![b'z'; 2_000_000])) // child will never read this
@@ -439,6 +479,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         let handle = tokio::spawn(PtyIo::new(master, FloodBackend).unwrap().run(
             rx,
+            tokio::sync::watch::channel(None).1,
             EncodeOptions::default(),
             |_, _| {},
         ));
@@ -466,7 +507,12 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24, 64)).unwrap();
         let mut outcome = io
-            .run(rx, EncodeOptions::default(), |_, _| {})
+            .run(
+                rx,
+                tokio::sync::watch::channel(None).1,
+                EncodeOptions::default(),
+                |_, _| {},
+            )
             .await
             .expect("EIO/EOF must be a clean exit");
         let snap = outcome.backend.snapshot();
@@ -488,7 +534,12 @@ mod tests {
 
         let io = PtyIo::new(master, Vt100Backend::new(80, 24, 64)).unwrap();
         let mut outcome = io
-            .run(rx, EncodeOptions::default(), |_, _| {})
+            .run(
+                rx,
+                tokio::sync::watch::channel(None).1,
+                EncodeOptions::default(),
+                |_, _| {},
+            )
             .await
             .unwrap();
 
@@ -504,5 +555,259 @@ mod tests {
             b"Hello",
             "the raw output reached the host-local ring buffer"
         );
+    }
+
+    // --- the L115 review round's mutation pins ------------------------------
+
+    /// W7: the MAX_OUTBOUND backpressure gate — with the gate, a producer whose
+    /// child never drains observes send-side backpressure (the capacity-8
+    /// channel fills and a further send does NOT complete); without it, the
+    /// pump keeps recv'ing and the send sails through.
+    #[tokio::test]
+    async fn a_non_draining_child_backpressures_the_command_sender() {
+        let (master, _child) = pty_like_pair();
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
+
+        // One oversized write fills outbound well past MAX_OUTBOUND even after
+        // the kernel socket buffer absorbs its fill (accepted: the gate is
+        // checked before recv, not per message)…
+        tx.send(PtyCommand::Write(vec![b'z'; MAX_OUTBOUND + (4 << 20)]))
+            .await
+            .unwrap();
+        // …then fill the channel itself; the pump must NOT drain it.
+        for _ in 0..8 {
+            tx.send(PtyCommand::Write(vec![b'y'])).await.unwrap();
+        }
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(500),
+            tx.send(PtyCommand::Write(vec![b'x'])),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "the 9th send must backpressure: {blocked:?}"
+        );
+
+        drop(tx);
+        drop(_child); // EOF ends the pump
+        handle.await.unwrap().unwrap();
+    }
+
+    /// W8: a peer that closed its READ side makes master writes fail EPIPE —
+    /// deterministically — and `run` must end CLEANLY (Ok) with the final grid.
+    #[tokio::test]
+    async fn a_write_to_a_read_closed_peer_is_a_clean_break_not_an_error() {
+        let (master, child) = StdUnixStream::pair().unwrap();
+        child.shutdown(std::net::Shutdown::Read).unwrap();
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let io = PtyIo::new(OwnedFd::from(master), EchoQueryBackend { fed: Vec::new() }).unwrap();
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
+
+        // Enough bytes to overrun the socket buffer and surface the EPIPE.
+        for _ in 0..64 {
+            if tx
+                .send(PtyCommand::Write(vec![b'p'; 64 * 1024]))
+                .await
+                .is_err()
+            {
+                break; // the pump already ended cleanly
+            }
+        }
+        drop(tx);
+        drop(child);
+        tokio::time::timeout(RECV_LONG, handle)
+            .await
+            .expect("terminates")
+            .unwrap()
+            .expect("EPIPE is a clean break, not an Err");
+    }
+
+    /// W9: partial-write bookkeeping — a large patterned payload must arrive
+    /// byte-exact at the child (an `outbound.clear()`-style regression loses
+    /// the tail after the first partial write and hangs this test's read loop).
+    #[tokio::test]
+    async fn queued_input_is_delivered_byte_exact_across_partial_writes() {
+        let (master, mut child) = pty_like_pair();
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
+
+        let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        tx.send(PtyCommand::Write(payload.clone())).await.unwrap();
+
+        let mut got = Vec::with_capacity(payload.len());
+        let mut buf = vec![0u8; 64 * 1024];
+        while got.len() < payload.len() {
+            let n = tokio::time::timeout(RECV_LONG, child.read(&mut buf))
+                .await
+                .expect("bytes within the deadline")
+                .unwrap();
+            assert_ne!(n, 0, "master closed early");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, payload, "byte-exact delivery across partial writes");
+
+        drop(tx);
+        drop(child);
+        handle.await.unwrap().unwrap();
+    }
+
+    /// W13: the outbound hard cap is enforced on the byte-bearing command arms
+    /// (not only on engine responses): a single over-cap Write to a
+    /// non-draining child must end `run` with the overflow error.
+    #[tokio::test]
+    async fn an_over_cap_command_errors_instead_of_unbounded_buffering() {
+        let (master, _child) = pty_like_pair();
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
+        let handle = tokio::spawn(io.run(
+            rx,
+            tokio::sync::watch::channel(None).1,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
+        tx.send(PtyCommand::Write(vec![b'z'; OUTBOUND_HARD_CAP + 1]))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(RECV_LONG, handle)
+            .await
+            .expect("terminates")
+            .unwrap();
+        assert!(err.is_err(), "over-cap must be an error");
+    }
+
+    /// W11 + C2: on a REAL pty, a resize actually lands in the kernel winsize
+    /// (TIOCGWINSZ round-trip) — pinning that set_winsize is not removable.
+    #[tokio::test]
+    async fn a_resize_lands_in_the_kernel_winsize_on_a_real_pty() {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let slave_fd = {
+            use std::os::fd::AsRawFd;
+            pty.slave.as_raw_fd()
+        };
+        let _slave_keepalive = pty.slave; // keep the slave open (no EIO)
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(None);
+        let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24, 64)).unwrap();
+        let handle = tokio::spawn(io.run(rx, resize_rx, EncodeOptions::default(), |_, _| {}));
+
+        resize_tx.send(Some((100, 40))).unwrap();
+
+        let deadline = std::time::Instant::now() + RECV_LONG;
+        loop {
+            let mut ws = nix::pty::Winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let rc = unsafe { libc::ioctl(slave_fd, libc::TIOCGWINSZ, &mut ws) };
+            assert_ne!(rc, -1, "TIOCGWINSZ failed");
+            if (ws.ws_col, ws.ws_row) == (100, 40) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "winsize never reached (100,40): got ({}, {})",
+                ws.ws_col,
+                ws.ws_row
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(tx);
+        drop(resize_tx);
+        drop(_slave_keepalive); // EIO/EOF ends the pump
+        tokio::time::timeout(RECV_LONG, handle)
+            .await
+            .expect("terminates")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// C2: a resize is serviced PROMPTLY even while the byte path is fully
+    /// backpressured by a non-draining child (the out-of-band watch is never
+    /// gated) — pinned via the `after(Resized)` observation on the backend.
+    #[tokio::test]
+    async fn a_resize_is_not_stuck_behind_byte_backpressure() {
+        struct ResizeProbe {
+            resized: std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
+        }
+        impl VtBackend for ResizeProbe {
+            fn feed_bytes(&mut self, _b: &[u8]) -> Vec<u8> {
+                Vec::new()
+            }
+            fn resize(&mut self, cols: u16, rows: u16) {
+                self.resized.lock().unwrap().push((cols, rows));
+            }
+            fn snapshot(&mut self) -> ScreenSnapshot {
+                unreachable!()
+            }
+            fn mode_flags(&self) -> ModeFlags {
+                ModeFlags::default()
+            }
+            fn diff(&mut self, _baseline: &ScreenSnapshot) -> ScreenDelta {
+                unreachable!()
+            }
+        }
+
+        let (master, mut child) = pty_like_pair();
+        let resized = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(None);
+        let io = PtyIo::new(
+            master,
+            ResizeProbe {
+                resized: resized.clone(),
+            },
+        )
+        .unwrap();
+        let handle = tokio::spawn(io.run(rx, resize_rx, EncodeOptions::default(), |_, _| {}));
+
+        // Saturate the byte path (gate closes: outbound > MAX_OUTBOUND even
+        // after the kernel socket buffer absorbs its fill).
+        tx.send(PtyCommand::Write(vec![b'z'; MAX_OUTBOUND + (4 << 20)]))
+            .await
+            .unwrap();
+        // The resize must still land promptly.
+        resize_tx.send(Some((120, 50))).unwrap();
+        let deadline = std::time::Instant::now() + RECV_LONG;
+        while resized.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resize stuck behind byte backpressure"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(resized.lock().unwrap().as_slice(), &[(120, 50)]);
+
+        drop(tx);
+        drop(resize_tx);
+        // End via a write-shutdown (a clean read-EOF): dropping the peer with
+        // megabytes still queued raises socketpair-only ECONNRESET on read (a
+        // real PTY master reports EIO instead, which the pump handles).
+        child.shutdown().await.unwrap();
+        tokio::time::timeout(RECV_LONG, handle)
+            .await
+            .expect("terminates")
+            .unwrap()
+            .unwrap();
     }
 }

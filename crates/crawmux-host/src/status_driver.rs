@@ -20,10 +20,15 @@
 //! itself. The driver is *told* about the exit (the `child_exited` watch) so it
 //! can flip the engine terminal — from then on every late hook event is ignored
 //! and every deadline accessor returns `None` — and the engine's own `(EXITED,
-//! exited, None)` emission is deliberately **swallowed** here: forwarding it
-//! would follow the session loop's coded `EXITED` with a code-less one and
-//! clobber the exit code on the Coordinator. (The session loop additionally
-//! stops forwarding emissions once it has reported `EXITED` — defense in depth.)
+//! exited, None)` emission is deliberately **swallowed** here: the coded
+//! `EXITED` has already been sent, so forwarding would only re-emit a redundant
+//! terminal update (the Coordinator registry preserves an existing exit code
+//! when a later update carries `None`, so this is about keeping `EXITED`
+//! single-sourced per §4.5, not about clobbering — and the registry DOES
+//! overwrite `status_summary`/`stall_hint` unconditionally, so a redundant
+//! frame is not even guaranteed content-neutral). (The session loop
+//! additionally stops forwarding emissions once it has reported `EXITED` —
+//! defense in depth.)
 //!
 //! **Lifecycle.** The driver returns when `shutdown` resolves or when the
 //! emission receiver is gone (the session is being torn down). A closed event
@@ -95,6 +100,18 @@ pub async fn drive_status(
         let stall_at = engine.stall_deadline();
 
         let forward = tokio::select! {
+            // Biased + ordered ON PURPOSE: shutdown first; then the exit flag
+            // and any QUEUED events BEFORE the deadline arms — an event that
+            // arrived (in real time) before a window elapsed must cancel it,
+            // even when the driver resumes an iteration late (e.g. after a
+            // blocked emission send) and finds both arms ready. An unbiased
+            // poll could fire the elapsed settle sleep ahead of the queued
+            // canceling event and emit exactly the false IDLE the §8.2 window
+            // exists to withhold. Hook events are low-rate, so events-before-
+            // timers cannot starve the deadline arms (deadlines are re-read
+            // every iteration).
+            biased;
+
             () = &mut shutdown => return,
 
             // The session loop reaped the child: flip the engine terminal and
@@ -154,9 +171,15 @@ pub async fn drive_status(
         };
 
         if let Some(e) = forward {
-            if emissions.send(e).await.is_err() {
-                // The session loop is gone; nothing left to report to.
-                return;
+            // Stay shutdown-prompt even while the emission channel is full.
+            tokio::select! {
+                () = &mut shutdown => return,
+                sent = emissions.send(e) => {
+                    if sent.is_err() {
+                        // The session loop is gone; nothing left to report to.
+                        return;
+                    }
+                }
             }
         }
     }
@@ -189,16 +212,25 @@ mod tests {
         InstanceId::parse("ABCDEFGH").unwrap()
     }
 
-    fn engine() -> InstanceStatusEngine {
+    /// Arm ONLY the window(s) a test exercises: the shared 60/80ms
+    /// STARTING/stall deadlines otherwise race every other test's timeline on
+    /// a loaded machine (a demonstrated flake, not a hypothetical).
+    fn engine_with(starting: Option<Duration>, stall: Option<Duration>) -> InstanceStatusEngine {
         InstanceStatusEngine::new(EngineParams {
             instance: id(),
             status_token: Some(StatusToken::new(TOKEN)),
             expected_session_id: Some(UUID.to_string()),
             settle: SETTLE,
-            starting_timeout: Some(STARTING),
+            starting_timeout: starting,
             spawned_at: Instant::now(),
-            working_stall: Some(STALL),
+            working_stall: stall,
         })
+    }
+
+    /// The no-timer default: only the settle window (armed by a turn end) can
+    /// ever fire.
+    fn engine() -> InstanceStatusEngine {
+        engine_with(None, None)
     }
 
     fn event(name: &str) -> HookEvent {
@@ -330,7 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_starting_deadline_fires_the_hooks_silent_diagnostic() {
-        let mut h = spawn_driver(engine());
+        let mut h = spawn_driver(engine_with(Some(STARTING), None));
         let _ = recv(&mut h).await; // Starting
 
         // No events at all: the driver's own STARTING sleep must produce the
@@ -344,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_stall_backstop_fires_and_recovers() {
-        let mut h = spawn_driver(engine());
+        let mut h = spawn_driver(engine_with(None, Some(STALL)));
         let _ = recv(&mut h).await;
         h.events.send(event("UserPromptSubmit")).await.unwrap();
         let _ = recv(&mut h).await; // Working
@@ -388,7 +420,7 @@ mod tests {
         let (emissions_tx, mut emissions_rx) = mpsc::channel(16);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(drive_status(
-            engine(),
+            engine_with(Some(STARTING), None),
             events_rx,
             exited_rx,
             emissions_tx,
@@ -440,5 +472,48 @@ mod tests {
     async fn shutdown_ends_the_driver_promptly() {
         let h = spawn_driver(engine());
         stop(h).await;
+    }
+
+    /// W14: the two disable guards (`events_open`, the watch-Err `exited`
+    /// flip) keep the loop from hot-spinning once both channels are gone. The
+    /// shutdown future is polled once per iteration, so its poll count bounds
+    /// the loop rate.
+    #[tokio::test]
+    async fn closed_channels_do_not_hot_spin_the_driver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (events_tx, events_rx) = mpsc::channel::<HookEvent>(16);
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let (emissions_tx, mut emissions_rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let counted = {
+            let polls = polls.clone();
+            let mut stop_rx = stop_rx;
+            std::future::poll_fn(move |cx| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                std::pin::Pin::new(&mut stop_rx).poll(cx).map(|_| ())
+            })
+        };
+        let task = tokio::spawn(drive_status(
+            engine(),
+            events_rx,
+            exited_rx,
+            emissions_tx,
+            counted,
+        ));
+        let _ = emissions_rx.recv().await; // the initial Starting emission
+
+        // Close BOTH inputs, then let the driver idle in real time.
+        drop(events_tx);
+        drop(exited_tx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let n = polls.load(Ordering::Relaxed);
+        assert!(n < 50, "the driver hot-spun: {n} shutdown polls in 100ms");
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(RECV, task).await.unwrap().unwrap();
     }
 }

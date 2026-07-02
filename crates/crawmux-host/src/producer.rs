@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, watch};
 use crawmux_vt::VtBackend;
 
 use crate::input_encoder::EncodeOptions;
-use crate::pty_io::{PtyIo, PtyOutcome};
+use crate::pty_io::{PtyCommand, PtyIo, PtyOutcome};
 use crate::viewer_hub::{Exit, HubCommand, ScreenState};
 
 /// Build the producer's side of the screen watch: the initial state is a
@@ -60,16 +60,33 @@ pub fn screen_channel<B: VtBackend>(
     watch::channel(initial)
 }
 
+/// The byte-bearing command buffer between the hub adapter and the pump. Small
+/// on purpose: the real backpressure lives in the pump's `want_input` gate, and
+/// the hub's own send-side awaits propagate it to the controller.
+const CMD_BUFFER: usize = 8;
+
 /// Run the PTY loop, publishing a fresh [`ScreenState`] after every
 /// grid-changing step, until master EOF. See the module docs for the exit
 /// contract ([`publish_final`] is the daemon's job, post-reap).
+///
+/// Internally splits the hub's single [`HubCommand`] channel (the reviewed M5
+/// seam) into the pump's two inputs: byte-bearing `Key`/`Paste` onto the
+/// bounded command channel (backpressured), and `Resize` onto the out-of-band
+/// latest-wins [`ResizeWatch`](crate::pty_io::ResizeWatch) — so a resize is
+/// never stuck behind a non-reading child's input backlog (§6.4). The adapter
+/// and the pump are polled **concurrently** in one `select!`: an adapter
+/// forward that backpressures never stops the pump from draining (no
+/// self-deadlock), and the pump finishing (EOF) ends everything.
 pub async fn produce_screen<B: VtBackend>(
     io: PtyIo<B>,
-    commands: mpsc::Receiver<HubCommand>,
+    mut commands: mpsc::Receiver<HubCommand>,
     screen: watch::Sender<Arc<ScreenState>>,
     opts: EncodeOptions,
 ) -> io::Result<PtyOutcome<B>> {
-    io.run(commands, opts, |backend, _moment| {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PtyCommand>(CMD_BUFFER);
+    let (resize_tx, resize_rx) = watch::channel(None);
+
+    let run = io.run(cmd_rx, resize_rx, opts, |backend, _moment| {
         // The bell counter is carried forward (see the module AIDEV-TODO).
         let bell = screen.borrow().bell;
         screen.send_replace(Arc::new(ScreenState {
@@ -77,8 +94,39 @@ pub async fn produce_screen<B: VtBackend>(
             bell,
             exited: None,
         }));
-    })
-    .await
+    });
+
+    // The hub->pump adapter. Once the hub channel closes (or the pump is gone)
+    // it parks forever — the select below ends when the RUN future ends.
+    let adapter = async move {
+        loop {
+            match commands.recv().await {
+                Some(HubCommand::Resize { cols, rows }) => {
+                    // latest-wins; a send error means the pump ended (EOF).
+                    if resize_tx.send(Some((cols, rows))).is_err() {
+                        break;
+                    }
+                }
+                Some(HubCommand::Key { event }) => {
+                    if cmd_tx.send(PtyCommand::Key(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(HubCommand::Paste { text }) => {
+                    if cmd_tx.send(PtyCommand::Paste(text)).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        std::future::pending::<()>().await
+    };
+
+    tokio::select! {
+        outcome = run => outcome,
+        () = adapter => unreachable!("the adapter parks forever"),
+    }
 }
 
 /// Publish the terminal `ScreenState`: the final grid and the reap's exit code
@@ -289,25 +337,87 @@ mod tests {
 
     #[tokio::test]
     async fn publish_final_carries_the_grid_and_code_atomically() {
-        let mut rig = rig(ModeFlags::default());
-        rig.child.write_all(b"final!").await.unwrap();
-        let _ = next_state(&mut rig).await;
+        // The daemon keeps a CLONE of the watch sender (produce_screen consumes
+        // the original): after EOF + reap it publishes the terminal state
+        // through it, and the HUB'S receiver — the original channel — must see
+        // the fresh final grid and the code in ONE value.
+        let (master, mut child) = pty_like_pair();
+        let mut backend = CountingBackend::new(80, 24, ModeFlags::default());
+        let (screen_tx, mut screen_rx) = screen_channel(&mut backend);
+        let final_tx = screen_tx.clone();
+        let io = PtyIo::new(master, backend).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let task = tokio::spawn(produce_screen(
+            io,
+            cmd_rx,
+            screen_tx,
+            EncodeOptions::default(),
+        ));
 
-        // Child "exits": EOF ends the producer, returning the backend.
-        drop(rig.child);
-        drop(rig.commands);
-        let mut outcome = rig.task.await.unwrap().unwrap();
+        child.write_all(b"final!").await.unwrap();
+        tokio::time::timeout(RECV, screen_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(child);
+        drop(cmd_tx);
+        let mut outcome = task.await.unwrap().unwrap();
 
-        // The daemon (post-reap) publishes the terminal state.
-        let screen_tx = {
-            // Recreate a sender for the same receiver is impossible; use a fresh
-            // channel to exercise publish_final's atomicity contract instead.
-            let (tx, rx) = screen_channel(&mut outcome.backend);
-            (tx, rx)
-        };
-        publish_final(&screen_tx.0, &mut outcome.backend, Exit { code: Some(3) });
-        let s = screen_tx.1.borrow().clone();
+        // Mutate the backend BEFORE the final publish: only a genuinely fresh
+        // backend.snapshot() (not the stale watch value) can carry seq == 42.
+        outcome.backend.fed = 42;
+        publish_final(&final_tx, &mut outcome.backend, Exit { code: Some(3) });
+
+        let s = screen_rx.borrow_and_update().clone();
         assert_eq!(s.exited, Some(Exit { code: Some(3) }));
-        assert_eq!(s.snapshot.seq, 6, "the FINAL grid rides with the exit");
+        assert_eq!(s.snapshot.seq, 42, "a FRESH final grid rides with the exit");
+    }
+
+    /// W10: keys are encoded against the LIVE mode flags — application cursor
+    /// mode turns Up into SS3 `ESC O A` instead of CSI `ESC [ A`.
+    #[tokio::test]
+    async fn key_encoding_follows_application_cursor_mode() {
+        let mut rig = rig(ModeFlags {
+            cursor_keys_application: true,
+            ..ModeFlags::default()
+        });
+        rig.commands
+            .send(HubCommand::Key {
+                event: InputEvent::Key {
+                    code: KeyCode::Up,
+                    mods: Modifiers::empty(),
+                    kind: KeyKind::Press,
+                },
+            })
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 16];
+        let n = tokio::time::timeout(RECV, rig.child.read(&mut buf))
+            .await
+            .expect("bytes within the deadline")
+            .unwrap();
+        assert_eq!(&buf[..n], b"\x1bOA", "application-mode SS3 encoding");
+        drop(rig.commands);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    /// W12: with bracketed paste OFF, the paste bytes go through bare.
+    #[tokio::test]
+    async fn an_unbracketed_paste_is_sent_bare() {
+        let mut rig = rig(ModeFlags::default());
+        rig.commands
+            .send(HubCommand::Paste { text: "hi".into() })
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 16];
+        let n = tokio::time::timeout(RECV, rig.child.read(&mut buf))
+            .await
+            .expect("bytes within the deadline")
+            .unwrap();
+        assert_eq!(&buf[..n], b"hi");
+        drop(rig.commands);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
     }
 }

@@ -74,25 +74,6 @@ impl PtyChild {
 /// `env_set` adds/overrides environment variables and `env_unset` removes inherited
 /// ones (the §4.4-step-5 child environment); these are ordinary pre-fork `Command`
 /// builder calls — the post-fork `pre_exec` stays async-signal-safe and untouched.
-/// Runtime `TIOCSWINSZ` on the PTY master — the §6.4 resize path (the initial
-/// size is set at `openpty`). The kernel delivers `SIGWINCH` to the foreground
-/// process group on change.
-pub fn set_winsize(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> io::Result<()> {
-    let ws = Winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: `fd` is a valid open descriptor owned by the caller; TIOCSWINSZ
-    // only reads `ws` for the duration of the call.
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 pub fn spawn_pty_child(
     program: &OsStr,
     args: &[OsString],
@@ -247,6 +228,25 @@ fn is_executable_file(p: &Path) -> bool {
     std::fs::metadata(p)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// Runtime `TIOCSWINSZ` on the PTY master — the §6.4 resize path (the initial
+/// size is set at `openpty`). The kernel delivers `SIGWINCH` to the foreground
+/// process group on change.
+pub fn set_winsize(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> io::Result<()> {
+    let ws = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; TIOCSWINSZ
+    // only reads `ws` for the duration of the call.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
