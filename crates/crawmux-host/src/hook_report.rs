@@ -709,6 +709,45 @@ mod tests {
     }
 
     #[test]
+    fn run_returns_zero_when_the_socket_path_is_absent() {
+        // SS18 "socket absent ... always exits 0": validation fails (no leaf),
+        // the event is dropped, exit 0.
+        let (dir, sock, l) = listener();
+        drop(l);
+        std::fs::remove_file(&sock).unwrap();
+        let code = run(
+            Source::Injected,
+            Some(env_for(&sock)),
+            false,
+            &b"{\"hook_event_name\":\"Stop\"}"[..],
+            MAX_HOOK_STDIN_BYTES,
+            DEADLINE,
+            1,
+        );
+        assert_eq!(code, 0);
+        drop(dir);
+    }
+
+    #[test]
+    fn run_returns_zero_when_the_connect_is_refused() {
+        // SS18 "socket ... refusing": the leaf is still a socket (passes the
+        // defensive validation) but nobody is accepting -> connect fails ->
+        // drop -> exit 0.
+        let (_dir, sock, l) = listener();
+        drop(l); // the bound socket file remains; connections are refused
+        let code = run(
+            Source::Injected,
+            Some(env_for(&sock)),
+            false,
+            &b"{\"hook_event_name\":\"Stop\"}"[..],
+            MAX_HOOK_STDIN_BYTES,
+            DEADLINE,
+            1,
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn run_returns_zero_within_the_deadline_for_a_stuck_reader() {
         let (_dir, sock, _l) = listener();
         let start = std::time::Instant::now();

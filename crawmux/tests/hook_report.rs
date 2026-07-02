@@ -134,6 +134,29 @@ fn no_status_sock_env_is_a_silent_no_op_exit_zero() {
 }
 
 #[test]
+fn an_absent_token_env_sends_nothing_exit_zero() {
+    // SS18 "wrong/ABSENT token drop", producer side: a valid status socket but
+    // no CRAWMUX_STATUS_TOKEN -> the event cannot be attributed (SS8.6), so the
+    // reporter no-ops (no frame) and still exits 0.
+    let dir = dir0700();
+    let sock = dir.path().join("ABCDEFGH.status.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let sp = sock.to_str().unwrap();
+
+    let status = run_report(
+        &["--source", "injected"],
+        &[
+            ("CRAWMUX_STATUS_SOCK", sp),
+            ("CRAWMUX_INSTANCE_ID", "ABCDEFGH"),
+            // no CRAWMUX_STATUS_TOKEN
+        ],
+        br#"{"hook_event_name":"Stop","session_id":"sid-7"}"#,
+    );
+    assert!(status.success(), "must exit 0: {status:?}");
+    assert!(no_frame(&l), "nothing may be attributed without the token");
+}
+
+#[test]
 fn garbage_and_empty_stdin_never_exit_two() {
     let dir = dir0700();
     let sock = dir.path().join("ABCDEFGH.status.sock");

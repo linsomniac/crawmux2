@@ -216,6 +216,14 @@ mod tests {
         );
         // Never shell-form: no `sh`/`-c`, and `command` is the bare binary path.
         assert_ne!(h["command"], "sh");
+        // The handler key SET is closed (SS18 "plain async"): exactly these five
+        // keys - a regression adding the conversation-injecting `asyncRewake`/
+        // `rewakeMessage` (or anything else) fails here, not just their values.
+        let keys: Vec<&str> = h.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 5, "{keys:?}");
+        for k in ["type", "command", "args", "async", "timeout"] {
+            assert!(keys.contains(&k), "missing {k}: {keys:?}");
+        }
     }
 
     #[test]

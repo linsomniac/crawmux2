@@ -306,8 +306,23 @@ mod tests {
         }
     }
 
+    /// Serializes the two scoped-subscriber capture tests below: tracing's
+    /// max-level hint is process-GLOBAL while `with_default` is thread-local,
+    /// so a parallel test dropping its subscriber can transiently lower the
+    /// hint and short-circuit this thread's event before its live thread-local
+    /// subscriber is consulted (the flake class fixed in crawmux-host's
+    /// `testutil::capture_lock`). Poison-tolerant so one failing capture test
+    /// cannot cascade.
+    fn capture_lock() -> std::sync::MutexGuard<'static, ()> {
+        static CAPTURE: Mutex<()> = Mutex::new(());
+        CAPTURE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn redacting_fields_masks_secret_fields() {
+        let _capture_guard = capture_lock();
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -334,6 +349,7 @@ mod tests {
 
     #[test]
     fn process_tagged_format_prefixes_every_line() {
+        let _capture_guard = capture_lock();
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
