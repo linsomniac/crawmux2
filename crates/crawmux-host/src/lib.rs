@@ -131,3 +131,11 @@ pub mod status_attribution;
 // post-settle prefer-WORKING). EXITED only via the host reap.
 #[cfg(unix)]
 pub mod status_model;
+
+// The per-instance StatusEngine composition (M6 line 110): §8.4 summary +
+// stall-hint projection over the lines-106..109 seam, the STARTING→UNKNOWN
+// policy (claude timeout / non-claude immediate), and the hooks-degraded
+// postures + hooks-not-firing diagnostic. Change-driven StatusUpdate emissions;
+// the M7 driver owns the channel/sleeps; line 111 adds the WORKING-stall hint.
+#[cfg(unix)]
+pub mod status_engine;

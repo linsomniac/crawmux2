@@ -126,6 +126,8 @@ pub struct Config {
 
     // --- status timeouts (§8) ---
     /// STARTING→UNKNOWN timeout for a `claude` session (non-claude is immediate).
+    /// `0` disables the flip (§8.1 "long/disabled"): the session stays STARTING until
+    /// a hook or the reap moves it.
     pub starting_timeout_claude_secs: u64,
     pub working_stall_secs: u64,
     /// PENDING_IDLE settle window (§8.2).
@@ -567,9 +569,13 @@ impl Config {
     pub fn election_poll_backoff(&self) -> Duration {
         Duration::from_millis(self.election_poll_backoff_ms)
     }
+    /// The claude STARTING→UNKNOWN timeout, if enabled (`0` disables the flip,
+    /// §8.1 — the one authoritative interpretation of the key; the StatusEngine
+    /// takes the `Option` and never sees the sentinel).
     #[must_use]
-    pub fn starting_timeout_claude(&self) -> Duration {
-        Duration::from_secs(self.starting_timeout_claude_secs)
+    pub fn starting_timeout_claude(&self) -> Option<Duration> {
+        (self.starting_timeout_claude_secs > 0)
+            .then(|| Duration::from_secs(self.starting_timeout_claude_secs))
     }
     /// The EXITED linger timeout, if a finite one is configured.
     #[must_use]
@@ -619,6 +625,15 @@ mod tests {
         assert_eq!(c.heartbeat_secs, 5);
         assert_eq!(c.missed_heartbeat_threshold, 3);
         assert_eq!(c.starting_timeout_claude_secs, 60);
+        assert_eq!(
+            c.starting_timeout_claude(),
+            Some(std::time::Duration::from_secs(60))
+        );
+        let disabled = Config {
+            starting_timeout_claude_secs: 0,
+            ..Config::default()
+        };
+        assert_eq!(disabled.starting_timeout_claude(), None, "0 disables");
         assert_eq!(c.working_stall_secs, 120);
         assert_eq!(c.pending_idle_settle_ms, 1500);
         assert_eq!(c.reserve_id_ttl_secs, 30);
