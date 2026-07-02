@@ -149,6 +149,12 @@ impl Attribution {
     /// [`StatusToken::fingerprint`]; it must **never** log the raw `token`, the
     /// `session_id` value, or `detail`. (`diagnostics_never_log_token_or_session_id`
     /// guards this.)
+    ///
+    /// `#[must_use]`: the returned [`Admission`] is the trust verdict the L109
+    /// run-loop must act on — and `admit` also mutates the handshake and emits its
+    /// own §8.6 logs, so a discarded return would silently advance state / drop the
+    /// accept without applying it. Force the caller to consume it.
+    #[must_use]
     pub fn admit(&mut self, ev: &HookEvent) -> Admission {
         // §8.6 drop (1): the token must match the live spawn token. A wrong token is
         // unattributable — drop it, and (crucially) do NOT let it resolve the
@@ -211,7 +217,17 @@ impl Attribution {
                     // §8.6 drop (2): a nested Claude / inherited-token confused-deputy
                     // reporting into the parent's socket. Drop it; the parent stays
                     // trusted (NOT degraded).
-                    tracing::warn!(
+                    //
+                    // debug!, not warn!: §8.6 frames the nested Claude as a real
+                    // *non-malicious* confused-deputy (claude-in-claude, or a `claude`
+                    // spawned via a Bash tool — the M0 gate deliberately exercises it),
+                    // and because the phase stays Established, EVERY hook that nested
+                    // session emits for its whole lifetime re-enters this arm. Logging
+                    // each at warn! would drown genuinely-anomalous warnings for a
+                    // routine, expected condition — mirror the near-silent `Degraded`
+                    // arm above (the one-time transitions WrongToken / echo-break stay
+                    // warn!).
+                    tracing::debug!(
                         instance = %ev.instance_id,
                         "STATUS session_id mismatch — nested Claude / inherited token; dropping event (§8.6)"
                     );
@@ -357,6 +373,13 @@ mod tests {
         // ...WITHOUT degrading the parent — the parent's own next event still accepts.
         assert!(!a.is_degraded());
         assert_eq!(a.admit(&event(TOKEN, Some(UUID))), Admission::Accept);
+        // The token check is still enforced in the Established phase (an already-valid
+        // socket does not exempt a later wrong-token event) — a refactor making the
+        // token check phase-conditional would be caught here.
+        assert_eq!(a.admit(&event("wrong", Some(UUID))), Admission::WrongToken);
+        assert!(!a.is_degraded());
+        // ...and the parent is still trusted afterwards.
+        assert_eq!(a.admit(&event(TOKEN, Some(UUID))), Admission::Accept);
     }
 
     #[test]
@@ -399,24 +422,50 @@ mod tests {
 
     #[test]
     fn debug_is_redacted() {
+        // §13: the manual Debug must never render the injected UUID or the raw token in
+        // ANY phase. `Established` (and `AwaitingFirst`) both carry the UUID, so assert
+        // all three phases redact — a mutation interpolating `expected` into any arm's
+        // output would be caught here.
+        let assert_safe = |a: &Attribution, phase: &str| {
+            let dbg = format!("{a:?}");
+            assert!(
+                !dbg.contains(UUID),
+                "session_id must not appear ({phase}): {dbg}"
+            );
+            assert!(
+                !dbg.contains(TOKEN),
+                "the raw token must not appear ({phase}): {dbg}"
+            );
+            assert!(dbg.contains(phase), "phase name shown ({phase}): {dbg}");
+            assert!(
+                dbg.contains("redacted"),
+                "the token renders via its redacting Debug ({phase}): {dbg}"
+            );
+        };
+
+        // AwaitingFirst.
         let a = gate();
-        let dbg = format!("{a:?}");
-        assert!(
-            !dbg.contains(UUID),
-            "the injected session_id must not appear"
+        assert_safe(&a, "awaiting-first");
+
+        // Established (holds the UUID).
+        let mut established = gate();
+        assert_eq!(
+            established.admit(&event(TOKEN, Some(UUID))),
+            Admission::Accept
         );
-        assert!(!dbg.contains(TOKEN), "the raw token must not appear");
-        assert!(dbg.contains("awaiting-first"));
-        assert!(
-            dbg.contains("redacted"),
-            "the token renders via its redacting Debug"
-        );
+        assert_safe(&established, "established");
+
+        // Degraded.
+        let degraded = Attribution::new(StatusToken::new(TOKEN), None);
+        assert_safe(&degraded, "degraded");
     }
 
-    /// §13 (CRITICAL): every §8.6 drop/degrade diagnostic path must be free of the raw
-    /// token and the raw `session_id` value — proving the call-site contract directly
+    /// §13 (CRITICAL): every §8.6 diagnostic path must be free of the raw token, the raw
+    /// `session_id` value, AND the raw `detail` — proving the call-site contract directly
     /// (independent of the production field-name backstop). Capture the raw subscriber
-    /// output with NO redacting layer and assert the secrets never appear, while the
+    /// output at TRACE with NO redacting layer and drive ALL FOUR `admit` log sites
+    /// (token-mismatch warn, echo-break warn, nested-drop debug, degraded-steady trace)
+    /// over events carrying all three secrets; assert none appear, while the
     /// non-reversible fingerprint + non-secret instance id do.
     #[test]
     fn diagnostics_never_log_token_or_session_id() {
@@ -441,7 +490,9 @@ mod tests {
 
         // Sentinels that must never reach a log line.
         const SECRET_TOKEN: &str = "SUPERSECRETtoken1234";
+        const EXPECTED_SECRET_TOKEN: &str = "EXPECTEDsecretTOKEN";
         const SECRET_SID: &str = "SECRETsession-abcd-ef01";
+        const SECRET_DETAIL: &str = "SECRETdetail-rm-rf-slash";
 
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
@@ -451,36 +502,60 @@ mod tests {
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
-            // (a) token mismatch — the received token is SECRET_TOKEN.
-            let mut a = gate();
-            let mut wrong = event(SECRET_TOKEN, Some(SECRET_SID));
-            // Give the *expected* token a distinct secret too.
+            // An event carrying ALL THREE secrets (token/session_id/detail), so every
+            // diagnostic path is checked against each.
+            let secret_event = |token: &str, sid: Option<&str>| HookEvent {
+                detail: Some(SECRET_DETAIL.to_string()),
+                ..event(token, sid)
+            };
+
+            // (a) token mismatch → WrongToken warn (site 1). The EXPECTED token is a
+            //     secret too, so the diagnostic must reveal neither (only fingerprints).
             let mut b =
-                Attribution::new(StatusToken::new("EXPECTEDsecretTOKEN"), Some(UUID.into()));
-            assert_eq!(b.admit(&wrong), Admission::WrongToken);
-            wrong.token = StatusToken::new(TOKEN); // fall through the token check next
+                Attribution::new(StatusToken::new(EXPECTED_SECRET_TOKEN), Some(UUID.into()));
+            assert_eq!(
+                b.admit(&secret_event(SECRET_TOKEN, Some(SECRET_SID))),
+                Admission::WrongToken
+            );
 
-            // (b) verbatim-echo break — the mismatching session_id is a secret.
-            let echo = event(TOKEN, Some(SECRET_SID));
-            assert_eq!(a.admit(&echo), Admission::EchoMismatchDegraded);
+            // (b) verbatim-echo break → EchoMismatchDegraded warn (site 3).
+            let mut a = gate();
+            assert_eq!(
+                a.admit(&secret_event(TOKEN, Some(SECRET_SID))),
+                Admission::EchoMismatchDegraded
+            );
 
-            // (c) nested-session drop — establish then a secret-session nested event.
+            // (c) nested-session drop → SessionMismatch debug (site 4): establish, then a
+            //     secret-session nested event.
             let mut c = gate();
             assert_eq!(c.admit(&event(TOKEN, Some(UUID))), Admission::Accept);
             assert_eq!(
-                c.admit(&event(TOKEN, Some(SECRET_SID))),
+                c.admit(&secret_event(TOKEN, Some(SECRET_SID))),
                 Admission::SessionMismatch
+            );
+
+            // (d) token-only degraded steady-state → Degraded trace (site 2): the
+            //     highest-frequency line (fires on EVERY token-valid event in degraded
+            //     mode over a secret-bearing event — the whole HIGH-r8 posture).
+            let mut d = Attribution::new(StatusToken::new(TOKEN), None);
+            assert_eq!(
+                d.admit(&secret_event(TOKEN, Some(SECRET_SID))),
+                Admission::Degraded
             );
         });
 
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(
-            !out.contains(SECRET_TOKEN) && !out.contains("EXPECTEDsecretTOKEN"),
+            !out.contains(SECRET_TOKEN) && !out.contains(EXPECTED_SECRET_TOKEN),
             "a raw token must never be logged: {out}"
         );
         assert!(
             !out.contains(SECRET_SID),
             "a raw session_id value must never be logged: {out}"
+        );
+        assert!(
+            !out.contains(SECRET_DETAIL),
+            "a raw detail must never be logged: {out}"
         );
         // The safe diagnostics ARE present: the non-secret instance id and a
         // non-reversible token fingerprint on the token-mismatch line.

@@ -108,7 +108,13 @@ impl fmt::Debug for LaunchSpec {
 }
 
 /// The handles of a successfully-launched session.
-#[derive(Debug)]
+///
+/// `Debug` is **hand-written, not derived** (§13): the struct holds the two §8.6
+/// secrets — the injected `--session-id` UUID (`expected_session_id`, a sensitive
+/// correlation id) and the per-spawn `status_token`. A derive would print the UUID
+/// verbatim, so a stray `tracing::debug!(?session)` would leak it. The manual impl
+/// renders the UUID as presence-only and the token via its own redacting `Debug`
+/// (mirroring the [`LaunchSpec`] impl above).
 pub struct RunningSession {
     pub instance_id: InstanceId,
     /// The PTY master (the host's I/O end).
@@ -140,6 +146,32 @@ pub struct RunningSession {
     /// Together with [`Self::expected_session_id`] these are the two §8.6 validation
     /// inputs the engine is constructed from.
     pub status_token: Option<StatusToken>,
+}
+
+impl fmt::Debug for RunningSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningSession")
+            .field("instance_id", &self.instance_id)
+            .field("master", &self.master)
+            .field("child", &self.child)
+            .field("child_pgid", &self.child_pgid)
+            .field("instance_listener", &self.instance_listener)
+            .field("status_listener", &self.status_listener)
+            .field("descriptor_path", &self.descriptor_path)
+            .field("attach_path", &self.attach_path)
+            .field("status_path", &self.status_path)
+            // §13: the injected Claude session UUID is a sensitive correlation id —
+            // render presence only, never the value (matches the `crate::redact`
+            // doctrine + `HookEvent`/`Attribution` Debug).
+            .field(
+                "expected_session_id",
+                &self.expected_session_id.as_ref().map(|_| "<redacted>"),
+            )
+            // The token renders via `StatusToken`'s own redacting Debug (never the raw
+            // secret) — shown so the presence of a retained token is still visible.
+            .field("status_token", &self.status_token)
+            .finish()
+    }
 }
 
 /// Why a launch failed.
@@ -619,6 +651,21 @@ mod tests {
         assert!(
             session.status_token.is_some(),
             "claude retains its status token for the StatusEngine"
+        );
+        // §13: the manual Debug must NOT leak the injected session_id UUID (nor the raw
+        // token) — it holds both §8.6 secrets. Render presence only.
+        let dbg = format!("{session:?}");
+        assert!(
+            !dbg.contains(sid.as_str()),
+            "the session_id value must not appear in Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains(r#"expected_session_id: Some("<redacted>")"#),
+            "session_id is rendered presence-only: {dbg}"
+        );
+        assert!(
+            dbg.contains("StatusToken(redacted"),
+            "the token renders via its redacting Debug: {dbg}"
         );
 
         // The stub recorded the argv it RECEIVED — it must carry the injection (this
