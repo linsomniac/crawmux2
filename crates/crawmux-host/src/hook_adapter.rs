@@ -332,6 +332,7 @@ mod tests {
             subtype: Some("permission_prompt".into()),
             detail: Some("Bash: rm -rf /".into()),
             ts: 1,
+            tool_name: Some("Bash".into()),
         };
         let b = HookEvent {
             instance_id: InstanceId::parse("23456789").unwrap(),
@@ -339,6 +340,7 @@ mod tests {
             session_id: None,
             detail: None,
             ts: 9_999_999,
+            tool_name: None,
             ..a.clone() // shares only event_name + subtype with `a`
         };
         assert_eq!(HookTransition::from_event(&a), AwaitingPermission);

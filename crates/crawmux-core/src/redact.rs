@@ -133,13 +133,16 @@ impl Redact for HookEvent {
             .detail
             .as_ref()
             .map_or_else(|| "absent".to_string(), |d| format!("{} bytes", d.len()));
+        // A tool name can be secret-bearing (§8.4) — presence only, like detail.
         format!(
-            "HookEvent{{instance_id={}, event={}, subtype={}, session_id={}, detail={}, ts={}}}",
+            "HookEvent{{instance_id={}, event={}, subtype={}, session_id={}, detail={}, \
+             tool_name={}, ts={}}}",
             self.instance_id,
             sanitize_to_printable(&self.event_name, LABEL_CAP),
             subtype,
             presence(&self.session_id),
             detail,
+            presence(&self.tool_name),
             self.ts,
         )
     }
@@ -253,15 +256,18 @@ mod tests {
             subtype: Some("permission_prompt".into()),
             detail: Some("Bash: rm -rf /secret/path".into()),
             ts: 1_700_000_000_000,
+            tool_name: Some("mcp__srv__send_AKIASECRET".into()),
         };
         let r = ev.redact();
         assert!(!r.contains("supersecret"), "no token");
         assert!(!r.contains("rm -rf"), "no detail text");
         assert!(!r.contains("11111111"), "no session_id value");
+        assert!(!r.contains("AKIASECRET"), "no tool_name text (§8.4)");
         assert!(r.contains("event=Notification"));
         assert!(r.contains("subtype=permission_prompt"));
         assert!(r.contains("session_id=present"));
         assert!(r.contains("detail=25 bytes"));
+        assert!(r.contains("tool_name=present"));
     }
 
     #[test]
@@ -277,11 +283,13 @@ mod tests {
             subtype: None,
             detail: None,
             ts: 0,
+            tool_name: None,
         };
         let r = ev.redact();
         assert!(!r.contains('\u{1b}'), "escape stripped from event_name");
         assert!(r.contains("session_id=absent"));
         assert!(r.contains("detail=absent"));
+        assert!(r.contains("tool_name=absent"));
     }
 
     #[test]

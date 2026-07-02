@@ -15,7 +15,9 @@ use crate::CodecId;
 ///
 /// AIDEV-NOTE: bump only on an incompatible STATUS frame change; the host treats a
 /// different value as a logged version skew, not a malformed frame (§9.4).
-pub const STATUS_FRAME_VERSION: u8 = 1;
+/// v2: appended `HookEvent.tool_name` (the §8.4 summary-tail source; postcard is
+/// not self-describing, so a struct field addition is a frame break).
+pub const STATUS_FRAME_VERSION: u8 = 2;
 
 /// Maximum STATUS frame body (`frame_version` + postcard `HookEvent`). A `HookEvent`
 /// is small; an oversized frame is dropped (§9.4).
@@ -118,6 +120,7 @@ mod tests {
             subtype: None,
             detail: Some("redacted host-local detail".into()),
             ts: 1_700_000_000_000,
+            tool_name: Some("Bash".into()),
         }
     }
 

@@ -276,6 +276,7 @@ mod tests {
             subtype: None,
             detail: None,
             ts: 0,
+            tool_name: None,
         }
     }
 

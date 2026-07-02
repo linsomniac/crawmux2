@@ -296,6 +296,7 @@ mod tests {
             subtype: None,
             detail: Some("host-local detail".into()),
             ts: 1_700_000_000_000,
+            tool_name: Some("Bash".into()),
         }
     }
 

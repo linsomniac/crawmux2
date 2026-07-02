@@ -60,6 +60,11 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 8 * 1024 * 1024;
 /// downstream `status_summary` (§8.4) re-derives a tighter allowlisted label + tail.
 pub const DETAIL_MAX_CHARS: usize = 256;
 
+/// The separately-carried `tool_name` is capped to this many scalars after
+/// sanitization (tool names are short; the §8.4 `SummaryTail` re-caps to 32 on
+/// projection — this is just a transport bound).
+pub const TOOL_NAME_MAX_CHARS: usize = 128;
+
 /// The reporter's internal connect+write+validate deadline (§8.3). Distinct from
 /// the seconds-valued Claude-side hook `timeout`. The whole operation (stdin read,
 /// `realpath`/stat, connect, write) is bounded by this on a detached worker thread.
@@ -185,6 +190,11 @@ pub struct Extracted {
     pub subtype: Option<String>,
     /// The sanitized, length-capped message / tool fields — **host-local** (§13).
     pub detail: Option<String>,
+    /// `tool_name`, carried separately as the §8.4 summary-tail source (the
+    /// composed `detail` cannot be un-fused without risking message text where
+    /// only a tool name belongs). Sanitized + capped like `detail`; treated as
+    /// secret-bearing downstream (§8.4).
+    pub tool_name: Option<String>,
 }
 
 /// The struct the streaming extractor deserializes into. Only these small top-level
@@ -236,11 +246,17 @@ pub fn extract<R: Read>(reader: R, max_bytes: usize, detail_cap: usize) -> Extra
         return Extracted::default();
     };
     let detail = compose_detail(&j, detail_cap);
+    let tool_name = j
+        .tool_name
+        .as_deref()
+        .map(|t| sanitize_to_printable(t, TOOL_NAME_MAX_CHARS))
+        .filter(|t| !t.is_empty());
     Extracted {
         session_id: j.session_id.filter(|s| !s.is_empty()),
         event_name: j.hook_event_name.filter(|s| !s.is_empty()),
         subtype: j.notification_type.filter(|s| !s.is_empty()),
         detail,
+        tool_name,
     }
 }
 
@@ -258,6 +274,7 @@ pub fn build_event(env: &Env, ex: Extracted, ts_ms: u64) -> Option<HookEvent> {
         subtype: ex.subtype,
         detail: ex.detail,
         ts: ts_ms,
+        tool_name: ex.tool_name,
     })
 }
 
@@ -444,6 +461,8 @@ mod tests {
             Some("11111111-2222-3333-4444-555555555555")
         );
         assert_eq!(ex.detail.as_deref(), Some("Bash: Allow running rm?"));
+        // The tool name is ALSO carried separately - the SS8.4 summary-tail source.
+        assert_eq!(ex.tool_name.as_deref(), Some("Bash"));
     }
 
     #[test]
@@ -500,6 +519,24 @@ mod tests {
             ),
             Extracted::default()
         );
+    }
+
+    #[test]
+    fn extract_sanitizes_and_caps_the_separate_tool_name() {
+        // Escape bytes are stripped and the transport cap applies; an
+        // empty-after-sanitizing tool_name becomes None (like detail).
+        let json = format!(
+            "{{\"hook_event_name\":\"Notification\",\"notification_type\":\"permission_prompt\",\"tool_name\":\"mcp\\u001b[2J__{}\"}}",
+            "x".repeat(TOOL_NAME_MAX_CHARS * 2)
+        );
+        let ex = extract(json.as_bytes(), MAX_HOOK_STDIN_BYTES, DETAIL_MAX_CHARS);
+        let tool = ex.tool_name.expect("tool_name present");
+        assert!(!tool.contains('\u{1b}'), "ESC stripped: {tool:?}");
+        assert_eq!(tool.chars().count(), TOOL_NAME_MAX_CHARS, "capped");
+
+        let json = br#"{"hook_event_name":"Stop","tool_name":""}"#;
+        let ex = extract(&json[..], MAX_HOOK_STDIN_BYTES, DETAIL_MAX_CHARS);
+        assert_eq!(ex.tool_name, None, "empty after sanitizing -> None");
     }
 
     #[test]

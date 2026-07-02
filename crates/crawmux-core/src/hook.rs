@@ -88,6 +88,18 @@ pub struct HookEvent {
     pub detail: Option<String>,
     /// Event timestamp, milliseconds since the Unix epoch (set by the reporter).
     pub ts: u64,
+    /// The hook JSON `tool_name`, carried **separately** from the composed
+    /// [`detail`](Self::detail) because it is the §8.4 `status_summary` tail
+    /// source (`awaiting-permission:<tool>`) — recovering it from `detail` would
+    /// be ambiguous and could put message text where only a tool name belongs.
+    /// Treated as secret-bearing like `detail` (an MCP tool name can embed a
+    /// secret, §8.4): redacted in `Debug`; only the `SummaryTail`-sanitized
+    /// projection ever reaches the wire.
+    ///
+    /// AIDEV-NOTE: appended for STATUS frame v2 (postcard field order is
+    /// wire-significant — new fields go at the END, and the frame version was
+    /// bumped with it; see `crawmux-proto::status::STATUS_FRAME_VERSION`).
+    pub tool_name: Option<String>,
 }
 
 impl fmt::Debug for HookEvent {
@@ -110,6 +122,7 @@ mod tests {
             subtype: None,
             detail: Some("rm -rf /home/user/secret".into()),
             ts: 1_700_000_000_000,
+            tool_name: Some("mcp__srv__send_SECRETBEARINGNAME".into()),
         }
     }
 
@@ -151,6 +164,8 @@ mod tests {
         assert!(!dbg.contains("supersecret"), "no token");
         assert!(!dbg.contains("rm -rf"), "no detail text");
         assert!(!dbg.contains("11111111"), "no session_id value");
+        // A tool name can be secret-bearing (§8.4) — presence only, never the text.
+        assert!(!dbg.contains("SECRETBEARINGNAME"), "no tool_name text");
         // It DOES carry the non-sensitive routing/category metadata.
         assert!(dbg.contains("PreToolUse"));
     }

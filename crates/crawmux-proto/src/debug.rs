@@ -70,6 +70,7 @@ mod tests {
             subtype: None,
             detail: Some("a secret detail body the operator must not see".into()),
             ts: 7,
+            tool_name: Some("mcp__srv__secret_bearing_tool".into()),
         };
         // A HookEvent arrives on the connectionless STATUS frame, not a ChannelId.
         let line = redacted_frame_line(TraceOrigin::Status, CodecId::Postcard, 321, &event);
