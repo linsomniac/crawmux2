@@ -32,8 +32,10 @@
 //!   immediately drops the urgency to this non-urgent provisional `WORKING` (NOT
 //!   kept urgent), a `Stop` from `WORKING` simply stays `WORKING`, and the `IDLE`
 //!   emit is **withheld** until the settle window (§14 `pending_idle_settle_ms`)
-//!   elapses quietly ([`settle_if_elapsed`](StatusModel::settle_if_elapsed)) — a
-//!   premature `Stop` never shows a false `IDLE`.
+//!   elapses quietly ([`settle_if_elapsed`](StatusModel::settle_if_elapsed), which
+//!   then reports via [`SettledIdle`] whether the window saw a `StopFailure` so
+//!   line 110 can pair the `IDLE` with the §8.4 `error` hint) — a premature `Stop`
+//!   never shows a false `IDLE`.
 //! - **(d)** after settling there is **no turn-id-less "ignore stale activity"
 //!   heuristic** (Claude provides no causal turn id, so such a guess is unsound): a
 //!   post-settle activity event moves the session back to `WORKING` (prefer
@@ -97,11 +99,20 @@ pub enum ModelState {
     Working,
     /// Claude is blocked needing the operator now (urgent).
     WaitingInput(WaitKind),
-    /// A `Stop`/`StopFailure` arrived; the `IDLE` emit is withheld until `deadline`
-    /// passes with no genuine activity. Wire projection: `WORKING` (non-urgent).
+    /// A `Stop`/`StopFailure` arrived; the `IDLE` emit is withheld until the settle
+    /// window has passed with no genuine activity. Wire projection: `WORKING`
+    /// (non-urgent).
     PendingIdle {
-        /// When the settle window elapses (`stop-arrival + pending_idle_settle`).
-        deadline: Instant,
+        /// Arrival instant of the **last** turn-end signal — the quiet window is
+        /// measured from here (the model stores the start, not the deadline, so
+        /// elapse checks are saturating and an absurd configured window can never
+        /// panic on `Instant` overflow).
+        since: Instant,
+        /// Whether any turn-end signal in this window was a `StopFailure` — the
+        /// memory line 110 needs to attach the §8.4 `error` hint to the *settled*
+        /// `IDLE` (returned by [`StatusModel::settle_if_elapsed`]). Sticky within
+        /// the window; evaporates with it if activity cancels the settle.
+        errored: bool,
     },
     /// The turn ended and the settle window elapsed quietly — awaiting the next
     /// human prompt (needs attention).
@@ -112,6 +123,17 @@ pub enum ModelState {
     /// The program process ended (authoritative, from the host reap only).
     /// Terminal: no hook event ever applies past this.
     Exited,
+}
+
+/// A settle window elapsed quietly and the model moved to `IDLE` — returned by
+/// [`StatusModel::settle_if_elapsed`] so the run-loop emits the withheld `IDLE`
+/// exactly once per window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettledIdle {
+    /// Whether any turn-end signal in the settled window was a `StopFailure`: the
+    /// turn ended with an error, so line 110 pairs the `IDLE` emit with the §8.4
+    /// `error` stall hint (Coordinator `attention_reason = error`).
+    pub errored: bool,
 }
 
 /// The pure §8.2 precedence model for one instance. See the module docs for the
@@ -174,6 +196,24 @@ impl StatusModel {
         }
     }
 
+    /// The **emission key** for the run-loop: the wire status plus, when
+    /// `WAITING_INPUT`, the [`WaitKind`] that selects the §8.4 summary label
+    /// (`awaiting-permission[:tool]` vs `awaiting-elicitation[:server]`). Diff THIS
+    /// around [`apply`](Self::apply) — not [`wire_status`](Self::wire_status)
+    /// alone: a kind flip (a prompt overshadowed by an elicitation, or the
+    /// overshadow re-raise on `ElicitationResult`) keeps the `Status` at
+    /// `WaitingInput` but changes the spec-required `status_summary`, which must
+    /// reach the Coordinator (§9.2). See [`apply`](Self::apply) for the one
+    /// remaining caveat (a repeated same-kind prompt raise).
+    #[must_use]
+    pub fn wire_view(&self) -> (Status, Option<WaitKind>) {
+        let kind = match self.state {
+            ModelState::WaitingInput(kind) => Some(kind),
+            _ => None,
+        };
+        (self.wire_status(), kind)
+    }
+
     /// §8.2 (b): whether a permission prompt is pending and unresolved. Line 110
     /// uses this (with [`WaitKind`]) for the summary projection.
     #[must_use]
@@ -182,20 +222,30 @@ impl StatusModel {
     }
 
     /// When the current settle window elapses, if one is running — the run-loop
-    /// arms its wake-up from this and then calls [`settle_if_elapsed`].
+    /// arms its wake-up from this and then calls [`settle_if_elapsed`]. Returns
+    /// `None` outside a window, and also for a window whose configured length
+    /// overflows `Instant` arithmetic (an absurd `pending_idle_settle_ms`): the
+    /// engine then simply never arms a wake-up, which is exactly the configured
+    /// semantics — the `IDLE` is withheld indefinitely, without a panic path.
     ///
     /// [`settle_if_elapsed`]: Self::settle_if_elapsed
     #[must_use]
     pub fn settle_deadline(&self) -> Option<Instant> {
         match self.state {
-            ModelState::PendingIdle { deadline } => Some(deadline),
+            ModelState::PendingIdle { since, .. } => since.checked_add(self.settle),
             _ => None,
         }
     }
 
     /// The most recent "refresh `last_activity_at`" point (§8.2 table). `None`
-    /// until the first refreshing event. The line-111 WORKING-stall timer reads
-    /// this.
+    /// until the first refreshing event.
+    ///
+    /// The line-111 WORKING-stall timer reads this — gated on
+    /// `state() == ModelState::Working` (host-internal), **never** on the wire
+    /// projection: [`ModelState::PendingIdle`] projects `WORKING` too, but a
+    /// settling session is not "WORKING with no hook activity" (turn-end signals
+    /// deliberately do not refresh this clock, so during a window it predates the
+    /// `Stop` and would read as spuriously stalled).
     #[must_use]
     pub fn last_activity_at(&self) -> Option<Instant> {
         self.last_activity_at
@@ -205,9 +255,18 @@ impl StatusModel {
     /// precedence rules. `now` is the arrival instant (used only to start/extend a
     /// settle window and to refresh `last_activity_at` — never to order events).
     ///
-    /// The caller detects a wire-visible change by comparing
-    /// [`wire_status`](Self::wire_status) before/after (an internal
-    /// `WORKING → PENDING_IDLE` move, for example, is wire-invisible on purpose).
+    /// **Emission contract (line 110).** The caller detects a wire-relevant change
+    /// by comparing [`wire_view`](Self::wire_view) — NOT
+    /// [`wire_status`](Self::wire_status) alone — before/after: the intra-
+    /// `WAITING_INPUT` kind flips change the spec-required summary while the
+    /// `Status` stays put. An internal `WORKING → PENDING_IDLE` move (and a window
+    /// restart) is `wire_view`-invisible on purpose; the settled `IDLE` emit comes
+    /// from [`settle_if_elapsed`](Self::settle_if_elapsed) returning `Some`. One
+    /// caveat remains: a repeated **same-kind** prompt raise (a new prompt with a
+    /// different tool/detail tail) is `wire_view`-invisible too, so line 110 must
+    /// re-project the summary tail on every admitted prompt-raise event — and it
+    /// keeps the last admitted, sanitized tail itself (the model deliberately
+    /// stores no `detail`, §13).
     pub fn apply(&mut self, transition: HookTransition, now: Instant) {
         use HookTransition as T;
         use ModelState as S;
@@ -316,18 +375,30 @@ impl StatusModel {
             // pending_permission flag — the §8.2 clear list) but withholds IDLE:
             // enter/extend PENDING_IDLE, projecting non-urgent WORKING on the wire.
             // From IDLE a duplicate/late Stop stays IDLE — re-entering the window
-            // would flap the wire IDLE→WORKING→IDLE for no new information. The
-            // error-vs-success distinction (`error` stall hint) is line-110's,
-            // derived from the transition itself; the state handling is identical.
+            // would flap the wire IDLE→WORKING→IDLE for no new information.
             T::TurnEnded | T::TurnEndedError => {
                 self.pending_permission = false;
+                let errored_now = transition == T::TurnEndedError;
                 match self.state {
                     S::Idle => {}
                     // A second Stop during the window restarts it: the "quiet
                     // window" runs from the LAST turn-end signal.
+                    // AIDEV-NOTE(M6 L109): `errored` is STICKY within a window
+                    // (not last-signal-wins): arrival order is unreliable, and
+                    // §8.2's "ambiguity prefers needs-attention" says a window
+                    // that saw ANY StopFailure settles to an IDLE that line 110
+                    // annotates with the `error` hint (§8.4). A canceled window
+                    // discards the memory with it (the turn continued).
+                    S::PendingIdle { errored, .. } => {
+                        self.state = S::PendingIdle {
+                            since: now,
+                            errored: errored || errored_now,
+                        };
+                    }
                     _ => {
                         self.state = S::PendingIdle {
-                            deadline: now + self.settle,
+                            since: now,
+                            errored: errored_now,
                         };
                     }
                 }
@@ -354,17 +425,27 @@ impl StatusModel {
     }
 
     /// Poll the settle window (§8.2 (c)): if the model is in
-    /// [`ModelState::PendingIdle`] and `now` has reached the deadline, the window
-    /// elapsed quietly — the model moves to [`ModelState::Idle`] and this returns
-    /// `true` (the withheld `IDLE` may now be emitted). Any other state, or a
-    /// still-running window, returns `false` with no change.
-    pub fn settle_if_elapsed(&mut self, now: Instant) -> bool {
+    /// [`ModelState::PendingIdle`] and the window has elapsed at `now`, it elapsed
+    /// quietly — the model moves to [`ModelState::Idle`] and this returns
+    /// `Some(SettledIdle)`, carrying whether the window saw a `StopFailure` (line
+    /// 110 attaches the §8.4 `error` hint to this settled-`IDLE` emit). Any other
+    /// state — including `Idle` after a previous settle (at most one `Some` per
+    /// window, so the run-loop never double-emits) — or a still-running window
+    /// returns `None` with no change.
+    ///
+    /// The elapse check is saturating (`now` at-or-past `since + settle`, computed
+    /// without `Instant` addition), so a stale wake-up from an already-canceled or
+    /// restarted window is safely a `None`, and no configured window length can
+    /// panic.
+    pub fn settle_if_elapsed(&mut self, now: Instant) -> Option<SettledIdle> {
         match self.state {
-            ModelState::PendingIdle { deadline } if now >= deadline => {
+            ModelState::PendingIdle { since, errored }
+                if now.saturating_duration_since(since) >= self.settle =>
+            {
                 self.state = ModelState::Idle;
-                true
+                Some(SettledIdle { errored })
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -461,7 +542,13 @@ mod tests {
             (S::WaitingInput(WaitKind::Elicitation), Status::WaitingInput),
             // The §8.2 (c) projection: PENDING_IDLE is host-internal and reports
             // as non-urgent WORKING on the wire, never as IDLE.
-            (S::PendingIdle { deadline: t0 }, Status::Working),
+            (
+                S::PendingIdle {
+                    since: t0,
+                    errored: false,
+                },
+                Status::Working,
+            ),
             (S::Idle, Status::Idle),
             (S::Unknown, Status::Unknown),
             (S::Exited, Status::Exited),
@@ -470,6 +557,43 @@ mod tests {
             let m = model_in(state, t0);
             assert_eq!(m.wire_status(), want, "{state:?}");
         }
+    }
+
+    #[test]
+    fn wire_view_exposes_the_kind_flips_that_wire_status_hides() {
+        // The line-110 emission key: across the overshadow sequence the Status
+        // stays WaitingInput throughout, but each step changes the §8.4 summary
+        // label — wire_view() must expose every flip so the run-loop re-emits.
+        let t0 = Instant::now();
+        let mut m = model_in(S::Working, t0);
+        assert_eq!(m.wire_view(), (Status::Working, None));
+
+        m.apply(T::AwaitingPermission, t0);
+        assert_eq!(
+            m.wire_view(),
+            (Status::WaitingInput, Some(WaitKind::Permission))
+        );
+
+        m.apply(T::AwaitingElicitation, t0);
+        assert_eq!(
+            m.wire_view(),
+            (Status::WaitingInput, Some(WaitKind::Elicitation)),
+            "the overshadow flip is wire_view-visible"
+        );
+
+        m.apply(T::ElicitationAnswered, t0);
+        assert_eq!(
+            m.wire_view(),
+            (Status::WaitingInput, Some(WaitKind::Permission)),
+            "the overshadow re-raise is wire_view-visible"
+        );
+
+        // And outside WAITING_INPUT the kind is None — incl. the settle window,
+        // which projects exactly like plain WORKING (deliberately indistinct).
+        m.apply(T::TurnEnded, t0);
+        assert_eq!(m.wire_view(), (Status::Working, None));
+        assert!(m.settle_if_elapsed(t0 + SETTLE).is_some());
+        assert_eq!(m.wire_view(), (Status::Idle, None));
     }
 
     // --- (a) SessionStart precedence ------------------------------------------
@@ -492,7 +616,10 @@ mod tests {
             S::Working,
             S::WaitingInput(WaitKind::Permission),
             S::WaitingInput(WaitKind::Elicitation),
-            S::PendingIdle { deadline: t0 },
+            S::PendingIdle {
+                since: t0,
+                errored: false,
+            },
             S::Idle,
         ] {
             let mut m = model_in(from, t0);
@@ -517,7 +644,10 @@ mod tests {
             S::Working,
             S::WaitingInput(WaitKind::Permission),
             S::WaitingInput(WaitKind::Elicitation),
-            S::PendingIdle { deadline: t0 },
+            S::PendingIdle {
+                since: t0,
+                errored: false,
+            },
             S::Idle,
         ] {
             let mut m = model_in(from, t0);
@@ -539,7 +669,8 @@ mod tests {
             S::Working,
             S::WaitingInput(WaitKind::Elicitation),
             S::PendingIdle {
-                deadline: t0 + SETTLE,
+                since: t0,
+                errored: false,
             },
             S::Idle,
         ] {
@@ -572,7 +703,8 @@ mod tests {
         assert_eq!(
             m.state(),
             S::PendingIdle {
-                deadline: t0 + SETTLE
+                since: t0,
+                errored: false
             }
         );
         assert_eq!(m.wire_status(), Status::Working);
@@ -592,7 +724,8 @@ mod tests {
             assert_eq!(
                 m.state(),
                 S::PendingIdle {
-                    deadline: t0 + SETTLE
+                    since: t0,
+                    errored: turn_end == T::TurnEndedError
                 },
                 "{turn_end:?}"
             );
@@ -605,19 +738,39 @@ mod tests {
 
     #[test]
     fn idle_is_withheld_until_the_window_elapses_quietly() {
+        // Both turn-end variants walk the identical window: provisional WORKING,
+        // no settle 1ms early, settle exactly at the deadline — with the settled
+        // IDLE carrying the error memory iff the signal was a StopFailure.
         let t0 = Instant::now();
-        let mut m = model_in(S::Working, t0);
-        m.apply(T::TurnEnded, t0);
+        for turn_end in [T::TurnEnded, T::TurnEndedError] {
+            let mut m = model_in(S::Working, t0);
+            m.apply(turn_end, t0);
 
-        assert_eq!(m.wire_status(), Status::Working, "no premature IDLE");
-        assert_eq!(m.settle_deadline(), Some(t0 + SETTLE));
+            assert_eq!(m.wire_status(), Status::Working, "no premature IDLE");
+            assert_eq!(m.settle_deadline(), Some(t0 + SETTLE), "{turn_end:?}");
 
-        assert!(!m.settle_if_elapsed(t0 + SETTLE - Duration::from_millis(1)));
-        assert_eq!(m.wire_status(), Status::Working, "still withheld");
+            assert_eq!(
+                m.settle_if_elapsed(t0 + SETTLE - Duration::from_millis(1)),
+                None,
+                "{turn_end:?}"
+            );
+            assert_eq!(m.wire_status(), Status::Working, "still withheld");
 
-        assert!(m.settle_if_elapsed(t0 + SETTLE));
-        assert_eq!(m.state(), S::Idle);
-        assert_eq!(m.wire_status(), Status::Idle);
+            assert_eq!(
+                m.settle_if_elapsed(t0 + SETTLE),
+                Some(SettledIdle {
+                    errored: turn_end == T::TurnEndedError
+                }),
+                "{turn_end:?}"
+            );
+            assert_eq!(m.state(), S::Idle);
+            assert_eq!(m.wire_status(), Status::Idle);
+
+            // At most one Some per window: a later poll from IDLE is None (the
+            // run-loop can never double-emit the settled IDLE).
+            assert_eq!(m.settle_if_elapsed(t0 + SETTLE * 2), None, "{turn_end:?}");
+            assert_eq!(m.state(), S::Idle);
+        }
     }
 
     #[test]
@@ -632,7 +785,11 @@ mod tests {
 
         assert_eq!(m.state(), S::Working);
         assert_eq!(m.settle_deadline(), None, "window canceled");
-        assert!(!m.settle_if_elapsed(t0 + SETTLE * 10), "nothing to settle");
+        assert_eq!(
+            m.settle_if_elapsed(t0 + SETTLE * 10),
+            None,
+            "nothing to settle"
+        );
         assert_eq!(m.wire_status(), Status::Working);
     }
 
@@ -651,35 +808,79 @@ mod tests {
             m.apply(raise, t0 + Duration::from_millis(500));
             assert_eq!(m.state(), want, "{raise:?}");
             assert_eq!(m.wire_status(), Status::WaitingInput, "{raise:?}");
-            assert!(!m.settle_if_elapsed(t0 + SETTLE * 10), "{raise:?}");
+            assert_eq!(m.settle_if_elapsed(t0 + SETTLE * 10), None, "{raise:?}");
         }
     }
 
     #[test]
-    fn a_second_stop_restarts_the_window() {
-        // The quiet window runs from the LAST turn-end signal.
+    fn a_second_turn_end_restarts_the_window_whichever_the_variants() {
+        // The quiet window runs from the LAST turn-end signal — for every variant
+        // pairing, not just Stop-then-StopFailure — and the error memory is STICKY
+        // within the window (any StopFailure in it settles errored, regardless of
+        // arrival order).
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_millis(1000);
-        let mut m = model_in(S::Working, t0);
-        m.apply(T::TurnEnded, t0);
-        m.apply(T::TurnEndedError, t1);
+        for (first, second, want_errored) in [
+            (T::TurnEnded, T::TurnEnded, false),
+            (T::TurnEnded, T::TurnEndedError, true),
+            (T::TurnEndedError, T::TurnEnded, true),
+            (T::TurnEndedError, T::TurnEndedError, true),
+        ] {
+            let mut m = model_in(S::Working, t0);
+            m.apply(first, t0);
+            m.apply(second, t1);
 
-        assert_eq!(m.settle_deadline(), Some(t1 + SETTLE));
-        assert!(!m.settle_if_elapsed(t0 + SETTLE), "old deadline is gone");
-        assert!(m.settle_if_elapsed(t1 + SETTLE));
+            assert_eq!(
+                m.settle_deadline(),
+                Some(t1 + SETTLE),
+                "{first:?}+{second:?}"
+            );
+            assert_eq!(
+                m.settle_if_elapsed(t0 + SETTLE),
+                None,
+                "old deadline is gone: {first:?}+{second:?}"
+            );
+            assert_eq!(
+                m.settle_if_elapsed(t1 + SETTLE),
+                Some(SettledIdle {
+                    errored: want_errored
+                }),
+                "{first:?}+{second:?}"
+            );
+            assert_eq!(m.state(), S::Idle);
+        }
+    }
+
+    #[test]
+    fn erroredness_does_not_leak_across_windows() {
+        // A StopFailure window canceled by activity (the turn continued) discards
+        // its error memory with it: a fresh clean Stop later settles un-errored.
+        let t0 = Instant::now();
+        let mut m = model_in(S::Working, t0);
+        m.apply(T::TurnEndedError, t0);
+        m.apply(T::Working, t0 + Duration::from_millis(100));
+        m.apply(T::TurnEnded, t0 + Duration::from_millis(200));
+
+        assert_eq!(
+            m.settle_if_elapsed(t0 + Duration::from_millis(200) + SETTLE),
+            Some(SettledIdle { errored: false })
+        );
         assert_eq!(m.state(), S::Idle);
     }
 
     #[test]
     fn a_stop_when_already_idle_stays_idle_without_a_wire_blip() {
         // Re-entering the window from IDLE would flap the wire
-        // IDLE→WORKING→IDLE on a duplicate/late Stop for no new information.
+        // IDLE→WORKING→IDLE on a duplicate/late Stop for no new information —
+        // for BOTH variants (a late StopFailure must not flap either).
         let t0 = Instant::now();
-        let mut m = model_in(S::Idle, t0);
-        m.apply(T::TurnEnded, t0 + Duration::from_millis(1));
-        assert_eq!(m.state(), S::Idle);
-        assert_eq!(m.settle_deadline(), None);
-        assert_eq!(m.wire_status(), Status::Idle);
+        for turn_end in [T::TurnEnded, T::TurnEndedError] {
+            let mut m = model_in(S::Idle, t0);
+            m.apply(turn_end, t0 + Duration::from_millis(1));
+            assert_eq!(m.state(), S::Idle, "{turn_end:?}");
+            assert_eq!(m.settle_deadline(), None, "{turn_end:?}");
+            assert_eq!(m.wire_status(), Status::Idle, "{turn_end:?}");
+        }
     }
 
     #[test]
@@ -688,11 +889,19 @@ mod tests {
         // STARTING/UNKNOWN still applies — the turn genuinely ended.
         let t0 = Instant::now();
         for from in [S::Starting, S::Unknown] {
-            let mut m = model_in(from, t0);
-            m.apply(T::TurnEnded, t0);
-            assert_eq!(m.wire_status(), Status::Working, "from {from:?}");
-            assert!(m.settle_if_elapsed(t0 + SETTLE), "from {from:?}");
-            assert_eq!(m.state(), S::Idle, "from {from:?}");
+            for turn_end in [T::TurnEnded, T::TurnEndedError] {
+                let mut m = model_in(from, t0);
+                m.apply(turn_end, t0);
+                assert_eq!(m.wire_status(), Status::Working, "{turn_end:?} {from:?}");
+                assert_eq!(
+                    m.settle_if_elapsed(t0 + SETTLE),
+                    Some(SettledIdle {
+                        errored: turn_end == T::TurnEndedError
+                    }),
+                    "{turn_end:?} from {from:?}"
+                );
+                assert_eq!(m.state(), S::Idle, "{turn_end:?} from {from:?}");
+            }
         }
     }
 
@@ -702,8 +911,35 @@ mod tests {
         let mut m = StatusModel::new(id(), Duration::ZERO);
         m.apply(T::Working, t0);
         m.apply(T::TurnEnded, t0);
-        assert!(m.settle_if_elapsed(t0));
+        assert_eq!(
+            m.settle_if_elapsed(t0),
+            Some(SettledIdle { errored: false })
+        );
         assert_eq!(m.state(), S::Idle);
+    }
+
+    #[test]
+    fn an_absurdly_long_window_withholds_forever_without_panicking() {
+        // The settle window is operator-configured (§14 pending_idle_settle_ms is
+        // unbounded): entering, polling, and arming a window whose length
+        // overflows Instant arithmetic must never panic — it just never settles
+        // (exactly the configured semantics), and settle_deadline() reports
+        // "nothing to arm".
+        let t0 = Instant::now();
+        let mut m = StatusModel::new(id(), Duration::MAX);
+        m.apply(T::Working, t0);
+        m.apply(T::TurnEnded, t0);
+        assert_eq!(m.settle_if_elapsed(t0 + SETTLE * 1000), None);
+        assert_eq!(
+            m.settle_deadline(),
+            None,
+            "overflowing deadline is un-armable"
+        );
+        assert_eq!(
+            m.wire_status(),
+            Status::Working,
+            "provisional WORKING forever"
+        );
     }
 
     // --- (d) post-settle: prefer-WORKING, no staleness heuristic ---------------
@@ -713,7 +949,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = model_in(S::Working, t0);
         m.apply(T::TurnEnded, t0);
-        assert!(m.settle_if_elapsed(t0 + SETTLE));
+        assert!(m.settle_if_elapsed(t0 + SETTLE).is_some());
         assert_eq!(m.state(), S::Idle);
 
         // No turn-id-less "ignore stale activity" guess: activity after settling
@@ -731,18 +967,32 @@ mod tests {
         let t1 = t0 + Duration::from_millis(10);
         for from in [
             S::Starting,
+            S::Unknown,
             S::Working,
             S::WaitingInput(WaitKind::Permission),
+            S::WaitingInput(WaitKind::Elicitation),
             S::Idle,
         ] {
             let mut m = model_in(from, t0);
             let (state, flag) = (m.state(), m.pending_permission());
             m.apply(T::ActivityRefreshOnly, t1);
             assert_eq!(m.state(), state, "from {from:?}");
-            // In particular it must NOT clear a pending prompt.
+            // In particular it must NOT clear a pending prompt — neither a
+            // permission wait nor an urgent elicitation dialog.
             assert_eq!(m.pending_permission(), flag, "from {from:?}");
             assert_eq!(m.last_activity_at(), Some(t1), "from {from:?}");
         }
+
+        // The overshadowed composite (an elicitation on top of a still-pending
+        // permission prompt) survives an idle_prompt untouched too.
+        let mut m = model_in(S::WaitingInput(WaitKind::Permission), t0);
+        m.apply(T::AwaitingElicitation, t0);
+        m.apply(T::ActivityRefreshOnly, t1);
+        assert_eq!(m.state(), S::WaitingInput(WaitKind::Elicitation));
+        assert!(
+            m.pending_permission(),
+            "the overshadowed prompt still pends"
+        );
     }
 
     #[test]
@@ -754,7 +1004,7 @@ mod tests {
         m.apply(T::TurnEnded, t0);
         m.apply(T::ActivityRefreshOnly, t0 + Duration::from_millis(500));
         assert_eq!(m.settle_deadline(), Some(t0 + SETTLE), "window unchanged");
-        assert!(m.settle_if_elapsed(t0 + SETTLE));
+        assert!(m.settle_if_elapsed(t0 + SETTLE).is_some());
         assert_eq!(m.state(), S::Idle);
     }
 
@@ -779,10 +1029,14 @@ mod tests {
         // Ambiguity prefers needs-attention: an (out-of-order) ElicitationResult
         // must not clear a WAITING_INPUT the operator still has to answer.
         let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
         let mut m = model_in(S::WaitingInput(WaitKind::Permission), t0);
-        m.apply(T::ElicitationAnswered, t0 + Duration::from_millis(1));
+        m.apply(T::ElicitationAnswered, t1);
         assert_eq!(m.state(), S::WaitingInput(WaitKind::Permission));
         assert!(m.pending_permission());
+        // But it still refreshes the activity clock (§8.2 table row) — the
+        // refresh-only leg of the ElicitationAnswered arm.
+        assert_eq!(m.last_activity_at(), Some(t1));
     }
 
     #[test]
@@ -791,14 +1045,16 @@ mod tests {
         // elicitation is answered: the still-pending prompt returns to urgent
         // WAITING_INPUT (permission) instead of a wrong WORKING.
         let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
         let mut m = model_in(S::WaitingInput(WaitKind::Permission), t0);
         m.apply(T::AwaitingElicitation, t0);
         assert_eq!(m.state(), S::WaitingInput(WaitKind::Elicitation));
         assert!(m.pending_permission(), "the prompt is still pending");
 
-        m.apply(T::ElicitationAnswered, t0 + Duration::from_millis(1));
+        m.apply(T::ElicitationAnswered, t1);
         assert_eq!(m.state(), S::WaitingInput(WaitKind::Permission));
         assert!(m.pending_permission());
+        assert_eq!(m.last_activity_at(), Some(t1), "still an activity refresh");
     }
 
     #[test]
@@ -806,7 +1062,8 @@ mod tests {
         let t0 = Instant::now();
         for from in [
             S::PendingIdle {
-                deadline: t0 + SETTLE,
+                since: t0,
+                errored: false,
             },
             S::Idle,
         ] {
@@ -822,21 +1079,44 @@ mod tests {
     #[test]
     fn denied_subagent_stop_session_end_and_unknown_change_nothing() {
         let t0 = Instant::now();
-        for from in [
+        let no_ops = [
+            T::Denied,
+            T::SubagentStopped,
+            T::SessionEndAdvisory,
+            T::Unknown,
+        ];
+        // Every live from-state, plus the overshadowed composite (an elicitation
+        // on top of a still-pending permission prompt), which model_in cannot
+        // build alone.
+        let from_states = [
+            S::Starting,
+            S::Unknown,
             S::Working,
             S::WaitingInput(WaitKind::Permission),
+            S::WaitingInput(WaitKind::Elicitation),
             S::PendingIdle {
-                deadline: t0 + SETTLE,
+                since: t0,
+                errored: false,
             },
             S::Idle,
-        ] {
-            for t in [
-                T::Denied,
-                T::SubagentStopped,
-                T::SessionEndAdvisory,
-                T::Unknown,
-            ] {
-                let mut m = model_in(from, t0);
+        ];
+        let fixtures: Vec<(String, Box<dyn Fn() -> StatusModel>)> = from_states
+            .into_iter()
+            .map(|from| -> (String, Box<dyn Fn() -> StatusModel>) {
+                (format!("{from:?}"), Box::new(move || model_in(from, t0)))
+            })
+            .chain([(
+                "overshadowed".to_string(),
+                Box::new(move || {
+                    let mut m = model_in(S::WaitingInput(WaitKind::Permission), t0);
+                    m.apply(T::AwaitingElicitation, t0);
+                    m
+                }) as Box<dyn Fn() -> StatusModel>,
+            )])
+            .collect();
+        for (name, build) in &fixtures {
+            for t in no_ops {
+                let mut m = build();
                 let (state, flag, deadline, activity) = (
                     m.state(),
                     m.pending_permission(),
@@ -844,13 +1124,13 @@ mod tests {
                     m.last_activity_at(),
                 );
                 m.apply(t, t0 + Duration::from_millis(1));
-                assert_eq!(m.state(), state, "{t:?} from {from:?}");
-                assert_eq!(m.pending_permission(), flag, "{t:?} from {from:?}");
+                assert_eq!(m.state(), state, "{t:?} from {name}");
+                assert_eq!(m.pending_permission(), flag, "{t:?} from {name}");
                 // A SubagentStop/SessionEnd/Denied must not settle, extend, or
                 // cancel the window either.
-                assert_eq!(m.settle_deadline(), deadline, "{t:?} from {from:?}");
+                assert_eq!(m.settle_deadline(), deadline, "{t:?} from {name}");
                 // None of these is an activity refresh (§8.2 table).
-                assert_eq!(m.last_activity_at(), activity, "{t:?} from {from:?}");
+                assert_eq!(m.last_activity_at(), activity, "{t:?} from {name}");
             }
         }
     }
@@ -866,7 +1146,8 @@ mod tests {
             S::Working,
             S::WaitingInput(WaitKind::Permission),
             S::PendingIdle {
-                deadline: t0 + SETTLE,
+                since: t0,
+                errored: false,
             },
             S::Idle,
         ] {
@@ -905,7 +1186,7 @@ mod tests {
             assert_eq!(m.last_activity_at(), None, "{t:?}");
         }
         let mut m = model_in(S::Exited, t0);
-        assert!(!m.settle_if_elapsed(t0 + SETTLE * 10));
+        assert_eq!(m.settle_if_elapsed(t0 + SETTLE * 10), None);
         assert_eq!(m.state(), S::Exited);
     }
 
@@ -932,7 +1213,8 @@ mod tests {
             S::Working,
             S::WaitingInput(WaitKind::Permission),
             S::PendingIdle {
-                deadline: t0 + SETTLE,
+                since: t0,
+                errored: false,
             },
             S::Idle,
             S::Exited,
