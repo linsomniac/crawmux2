@@ -152,6 +152,14 @@ pub(crate) mod testutil {
     }
 }
 
+// The async status driver (M7 line 115): the per-instance run-loop over the M6
+// seam — drains the line-106 listener channel into the line-110 engine, arms one
+// sleep per state-derived deadline (settle/STARTING/stall), learns of the reap
+// from the session loop, and forwards change-driven emissions to it (the session
+// loop owns the CoordinatorConn and maps them onto StatusUpdate frames).
+#[cfg(unix)]
+pub mod status_driver;
+
 // The per-instance StatusEngine composition (M6 line 110): §8.4 summary +
 // stall-hint projection over the lines-106..109 seam, the STARTING→UNKNOWN
 // policy (claude timeout / non-claude immediate), and the hooks-degraded
