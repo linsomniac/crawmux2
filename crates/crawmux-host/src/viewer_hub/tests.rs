@@ -1332,7 +1332,12 @@ async fn an_observer_resize_is_ignored() {
     assert_eq!(
         h.next_command().await,
         None,
-        "an observer must not resize the grid"
+        "an observer must not reach the input channel"
+    );
+    assert_eq!(
+        h.next_resize().await,
+        None,
+        "an observer must not resize the grid (the out-of-band watch too)"
     );
     h.stop().await;
 }
@@ -1349,7 +1354,12 @@ async fn a_resize_after_exit_is_ignored() {
         rows: 40,
     })
     .await;
-    assert_eq!(h.next_command().await, None, "no resize after exit");
+    assert_eq!(h.next_command().await, None, "no input after exit");
+    assert_eq!(
+        h.next_resize().await,
+        None,
+        "no resize after exit (the out-of-band watch too)"
+    );
     h.stop().await;
 }
 

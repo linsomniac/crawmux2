@@ -577,7 +577,7 @@ mod tests {
     /// pump keeps recv'ing and the send sails through.
     #[tokio::test]
     async fn a_non_draining_child_backpressures_the_command_sender() {
-        let (master, _child) = pty_like_pair();
+        let (master, mut child) = pty_like_pair();
         let (tx, rx) = mpsc::channel::<PtyCommand>(8);
         let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
         let handle = tokio::spawn(io.run(
@@ -608,8 +608,15 @@ mod tests {
         );
 
         drop(tx);
-        drop(_child); // EOF ends the pump
-        handle.await.unwrap().unwrap();
+        // End via a write-shutdown (clean read-EOF): dropping the peer with
+        // unread data raises socketpair-only ECONNRESET on the master's read
+        // (environment-dependent; a real PTY reports handled EIO instead).
+        child.shutdown().await.unwrap();
+        tokio::time::timeout(RECV_LONG, handle)
+            .await
+            .expect("terminates")
+            .unwrap()
+            .unwrap();
     }
 
     /// W8: a peer that closed its READ side makes master writes fail EPIPE —
