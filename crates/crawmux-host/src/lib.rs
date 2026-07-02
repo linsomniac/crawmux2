@@ -122,3 +122,12 @@ pub mod hook_adapter;
 // projects a degraded instance.
 #[cfg(unix)]
 pub mod status_attribution;
+
+// The §8.2 per-instance status state model (M6 line 109): the state-precedence
+// guards + the PENDING_IDLE settle window — the pure, time-injected core that
+// resolves an admitted `HookTransition` against the instance's current state
+// (late SessionStart never demotes; Stop clears a resolved WAITING_INPUT with
+// `pending_permission` re-raise; IDLE withheld until the window elapses quietly;
+// post-settle prefer-WORKING). EXITED only via the host reap.
+#[cfg(unix)]
+pub mod status_model;
