@@ -394,13 +394,18 @@ impl InstanceStatusEngine {
             // `admit` is the sole drop/degrade log site.
             Admission::WrongToken | Admission::SessionMismatch | Admission::Degraded => {}
         }
-        // Invariant: the stall clock exists only in the host-internal WORKING
-        // state (every leaving path clears it), so the state gates in
-        // `on_stall_elapsed`/`stall_deadline` are redundant defense in depth —
-        // this assert is what actually pins the invariant.
-        debug_assert!(
-            self.stall_clock.is_none() || self.model.state() == ModelState::Working,
-            "stall_clock must imply the host-internal WORKING state"
+        // Invariant, BOTH directions: the stall clock exists exactly in the
+        // host-internal WORKING state. clock => WORKING makes the state gates
+        // in `on_stall_elapsed`/`stall_deadline` redundant defense in depth;
+        // WORKING => clock keeps the backstop ALIVE — the arming match above
+        // names the only two transitions that can enter WORKING (a documented
+        // cross-module coupling with status_model), and if a future model
+        // change adds a third entry path, this assert trips in tests instead
+        // of silently killing the §8.2 backstop for that stretch.
+        debug_assert_eq!(
+            self.stall_clock.is_some(),
+            self.model.state() == ModelState::Working,
+            "stall_clock iff the host-internal WORKING state"
         );
         self.pending_emission()
     }
@@ -477,7 +482,7 @@ impl InstanceStatusEngine {
                     self.stalled = true;
                     tracing::info!(
                         instance = %self.instance,
-                        "no WORKING-refreshing hook for the working-stall interval;                          emitting stalled (§8.2 backstop)"
+                        "no WORKING-refreshing hook for the working-stall interval; emitting stalled (§8.2 backstop)"
                     );
                 }
             }
@@ -1169,7 +1174,7 @@ mod tests {
 
         let _ = e.on_event(&event("UserPromptSubmit", None), t0);
         assert!(e.is_working());
-        assert_eq!(e.last_activity_at(), Some(t0), "the L111 stall clock");
+        assert_eq!(e.last_activity_at(), Some(t0), "the diagnostics clock");
 
         let _ = e.on_event(&event("Stop", None), t0);
         assert_eq!(e.settle_deadline(), Some(t0 + SETTLE));
@@ -1493,6 +1498,10 @@ mod tests {
             let _ = normal.pending_emission();
             let _ = normal.on_starting_elapsed(t0 + STARTING_TIMEOUT);
             let _ = normal.on_event(&secret_event("SomeFutureEvent"), t0);
+
+            // Site 5: the WORKING-stall info (fixed text + instance only).
+            let _ = normal.on_event(&secret_event("UserPromptSubmit"), t0);
+            let _ = normal.on_stall_elapsed(t0 + STALL);
         });
 
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
@@ -1504,6 +1513,10 @@ mod tests {
         assert!(
             out.contains("SomeFutureEvent"),
             "the §8.2 unknown-event log names the event: {out}"
+        );
+        assert!(
+            out.contains("working-stall"),
+            "the stall site must actually have fired: {out}"
         );
     }
 
@@ -1585,6 +1598,26 @@ mod tests {
     }
 
     #[test]
+    fn non_refreshing_transitions_while_working_leave_the_clock_ticking() {
+        // Denied / SubagentStop / unknown events are not WORKING-refreshing:
+        // the stall still fires on the original schedule.
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        let _ = e.on_event(&event("PermissionDenied", None), t0 + STALL / 4);
+        let _ = e.on_event(&event("SubagentStop", None), t0 + STALL / 3);
+        let _ = e.on_event(&event("SomeFutureEvent", None), t0 + STALL / 2);
+        assert_eq!(e.stall_deadline(), Some(t0 + STALL), "clock never moved");
+        assert_eq!(
+            e.on_stall_elapsed(t0 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
+    }
+
+    #[test]
     fn an_answered_elicitation_resets_the_stall_clock() {
         // Genuine continuation (the same rule as the denied-note clear).
         let t0 = Instant::now();
@@ -1608,6 +1641,16 @@ mod tests {
             "the stalled badge drops the moment real activity returns"
         );
         assert_eq!(e.stall_deadline(), Some(t2 + STALL), "re-armed");
+
+        // A second quiet stretch stalls again — full cycle, not a one-shot.
+        assert_eq!(
+            e.on_stall_elapsed(t2 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
     }
 
     #[test]

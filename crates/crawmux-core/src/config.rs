@@ -644,6 +644,17 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(no_stall.working_stall(), None, "0 disables the backstop");
+        // The boundary: 1 second is enabled (the disable sentinel is exactly 0).
+        let one = Config {
+            working_stall_secs: 1,
+            starting_timeout_claude_secs: 1,
+            ..Config::default()
+        };
+        assert_eq!(one.working_stall(), Some(std::time::Duration::from_secs(1)));
+        assert_eq!(
+            one.starting_timeout_claude(),
+            Some(std::time::Duration::from_secs(1))
+        );
         assert_eq!(c.working_stall_secs, 120);
         assert_eq!(c.pending_idle_settle_ms, 1500);
         assert_eq!(c.reserve_id_ttl_secs, 30);
