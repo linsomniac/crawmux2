@@ -32,6 +32,7 @@ use crawmux_vt::VtBackend;
 use crate::input_encoder::{encode, wrap_paste, EncodeOptions};
 use crate::output_ring::OutputRing;
 use crate::pty::set_winsize;
+use crate::viewer_hub::HubCommand;
 
 /// Read chunk size for draining the PTY master.
 const READ_BUF: usize = 8192;
@@ -58,11 +59,12 @@ pub struct PtyOutcome<B> {
     pub output: OutputRing,
 }
 
-/// One byte-bearing producer command for the PTY loop (the producer's adapter
-/// routes the hub's [`HubCommand`] `Key`/`Paste` here and `Resize` to the
-/// out-of-band resize watch — see [`PtyIo::run`]); `Write` is the raw
-/// already-encoded path (device-query responses are internal, so in production
-/// nothing outside this module writes raw bytes — tests do).
+/// One byte-bearing producer command for the PTY loop. The hub's [`HubCommand`]
+/// (`Key`/`Paste`) maps 1:1 via `From`, so the hub's receiver passes straight
+/// through the `Into` bound on [`PtyIo::run`]; resizes travel the separate
+/// out-of-band [`ResizeWatch`], hub-written end to end (§6.4). `Write` is the
+/// raw already-encoded path (device-query responses are internal, so in
+/// production nothing outside this module writes raw bytes — tests do).
 ///
 /// Encoding happens HERE, not in the hub, because the §7.5 encoder needs the
 /// **live** `backend.mode_flags()` and the backend lives inside the running
@@ -86,6 +88,15 @@ pub enum PtyCommand {
 /// effect promptly even when a non-reading child has the input path
 /// backpressured.
 pub type ResizeWatch = tokio::sync::watch::Receiver<Option<(u16, u16)>>;
+
+impl From<HubCommand> for PtyCommand {
+    fn from(c: HubCommand) -> Self {
+        match c {
+            HubCommand::Key { event } => Self::Key(event),
+            HubCommand::Paste { text } => Self::Paste(text),
+        }
+    }
+}
 
 /// Why the run loop is handing the backend to the `after` observer: the grid
 /// (may have) changed. The M7 producer publishes a fresh snapshot to the
@@ -149,10 +160,11 @@ impl<B: VtBackend> PtyIo<B> {
     // (backpressures the bounded mpsc sender), a child that never drains hits the
     // OUTBOUND_HARD_CAP ceiling (run errors → Supervisor teardown, no host OOM), and
     // the select! is deliberately NOT `biased` so continuous program output cannot
-    // starve viewer input (a user must be able to ^C through a runaway output burst).
-    pub async fn run(
+    // starve viewer input (a user must be able to ^C through a runaway output
+    // burst) — the same fairness keeps the out-of-band resize arm serviced too.
+    pub async fn run<C: Into<PtyCommand>>(
         mut self,
-        mut commands: mpsc::Receiver<PtyCommand>,
+        mut commands: mpsc::Receiver<C>,
         mut resizes: ResizeWatch,
         opts: EncodeOptions,
         mut after: impl FnMut(&mut B, PtyMoment),
@@ -227,7 +239,7 @@ impl<B: VtBackend> PtyIo<B> {
                 // Queue a byte-bearing producer command (bounded → backpressures
                 // the sender via the `want_input` gate).
                 msg = commands.recv(), if want_input => {
-                    match msg {
+                    match msg.map(Into::into) {
                         Some(PtyCommand::Write(bytes)) => {
                             if outbound.len() + bytes.len() > OUTBOUND_HARD_CAP {
                                 return Err(outbound_overflow());

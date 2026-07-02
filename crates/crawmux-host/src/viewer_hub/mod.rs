@@ -92,9 +92,6 @@ pub type ScreenWatch = watch::Receiver<Arc<ScreenState>>;
 /// already-`max_paste_bytes`-capped payload (the hub caps + warns; the producer wraps).
 #[derive(Clone, PartialEq, Eq)]
 pub enum HubCommand {
-    /// Resize the PTY + VtEngine to this (cap-clamped) size; the producer then republishes
-    /// a fresh snapshot, which fans out as a dimension-change `Snapshot` (§6.4/§7.4).
-    Resize { cols: u16, rows: u16 },
     /// A single controller key event (press/repeat; the encoder drops `Release`). The
     /// producer runs `input_encoder::encode(&event, backend.mode_flags(), opts)` → master.
     Key { event: InputEvent },
@@ -109,7 +106,6 @@ pub enum HubCommand {
 impl std::fmt::Debug for HubCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Resize { cols, rows } => write!(f, "Resize{{{cols}x{rows}}}"),
             Self::Key { event } => write!(f, "Key{{{}}}", event.redact()),
             Self::Paste { text } => write!(f, "Paste{{{} bytes}}", text.len()),
         }
@@ -117,7 +113,18 @@ impl std::fmt::Debug for HubCommand {
 }
 
 /// The hub→producer control sender (bounded; the producer is the sole consumer).
-pub type HubControl = mpsc::Sender<HubCommand>;
+pub struct HubControl {
+    /// Byte-bearing controller input (`Key`/`Paste`) — bounded; a full channel
+    /// drops the message with a log (the controller can retype; never block the
+    /// per-viewer task on a wedged producer).
+    pub input: mpsc::Sender<HubCommand>,
+    /// The out-of-band §6.4 resize path: latest-wins and LOSSLESS (unlike the
+    /// bounded input channel there is nothing to drop — a newer resize simply
+    /// replaces an unapplied older one), and never queued behind byte input, so
+    /// a newly-granted controller's mandatory resize cannot sit behind a
+    /// non-reading child's input backlog.
+    pub resize: tokio::sync::watch::Sender<Option<(u16, u16)>>,
+}
 
 /// Backoff after an accept error so a persistent failure (e.g. fd exhaustion / EMFILE)
 /// cannot busy-spin the loop or flood the log — mirrors the Coordinator accept loop.
@@ -512,12 +519,12 @@ async fn run_attached(
                         let exited = screen_rx.borrow().exited;
                         if controller_active(role, exited) {
                             let clamped = shared.config.clamp_to_caps(Size { cols, rows });
-                            if let Err(e) = shared.control.try_send(HubCommand::Resize {
-                                cols: clamped.cols,
-                                rows: clamped.rows,
-                            }) {
-                                tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a resize");
-                            }
+                            // Lossless latest-wins; an Err means the producer is
+                            // gone (the session is ending) — nothing to do.
+                            let _ = shared
+                                .control
+                                .resize
+                                .send(Some((clamped.cols, clamped.rows)));
                         } else {
                             tracing::trace!(viewer_id = id, "ViewerHub: ignoring Resize from a non-controller / exited session");
                         }
@@ -563,7 +570,7 @@ async fn run_attached(
                                         } else {
                                             // Forward the (capped) paste FIRST so the input is
                                             // never lost, then warn the viewer if we cut it.
-                                            if let Err(e) = shared.control.try_send(HubCommand::Paste { text }) {
+                                            if let Err(e) = shared.control.input.try_send(HubCommand::Paste { text }) {
                                                 tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a paste");
                                             }
                                             if truncated {
@@ -584,7 +591,7 @@ async fn run_attached(
                                 // A key event: forward as-is; the producer's encoder applies
                                 // the mode flags and drops `Release` (v1).
                                 key @ InputEvent::Key { .. } => {
-                                    if let Err(e) = shared.control.try_send(HubCommand::Key { event: key }) {
+                                    if let Err(e) = shared.control.input.try_send(HubCommand::Key { event: key }) {
                                         tracing::debug!(viewer_id = id, error = %e, "ViewerHub could not forward a key");
                                     }
                                 }

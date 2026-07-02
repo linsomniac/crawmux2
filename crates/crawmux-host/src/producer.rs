@@ -40,8 +40,8 @@ use tokio::sync::{mpsc, watch};
 use crawmux_vt::VtBackend;
 
 use crate::input_encoder::EncodeOptions;
-use crate::pty_io::{PtyCommand, PtyIo, PtyOutcome};
-use crate::viewer_hub::{Exit, HubCommand, ScreenState};
+use crate::pty_io::{PtyIo, PtyOutcome, ResizeWatch};
+use crate::viewer_hub::{Exit, HubCommand, HubControl, ScreenState};
 
 /// Build the producer's side of the screen watch: the initial state is a
 /// snapshot of the (freshly-constructed, correctly-sized) backend so the hub
@@ -60,33 +60,46 @@ pub fn screen_channel<B: VtBackend>(
     watch::channel(initial)
 }
 
-/// The byte-bearing command buffer between the hub adapter and the pump. Small
-/// on purpose: the real backpressure lives in the pump's `want_input` gate, and
-/// the hub's own send-side awaits propagate it to the controller.
-const CMD_BUFFER: usize = 8;
+/// Build the hub→producer control pair: the [`HubControl`] the daemon hands to
+/// `ViewerHub::new`, and the two producer-side inputs [`produce_screen`] takes.
+/// `buffer` bounds the byte-bearing input channel (the pump's `want_input` gate
+/// is the real backpressure; the hub `try_send`s and drops on full).
+#[must_use]
+pub fn control_channel(buffer: usize) -> (HubControl, mpsc::Receiver<HubCommand>, ResizeWatch) {
+    let (input_tx, input_rx) = mpsc::channel(buffer);
+    let (resize_tx, resize_rx) = watch::channel(None);
+    (
+        HubControl {
+            input: input_tx,
+            resize: resize_tx,
+        },
+        input_rx,
+        resize_rx,
+    )
+}
 
 /// Run the PTY loop, publishing a fresh [`ScreenState`] after every
 /// grid-changing step, until master EOF. See the module docs for the exit
 /// contract ([`publish_final`] is the daemon's job, post-reap).
 ///
-/// Internally splits the hub's single [`HubCommand`] channel (the reviewed M5
-/// seam) into the pump's two inputs: byte-bearing `Key`/`Paste` onto the
-/// bounded command channel (backpressured), and `Resize` onto the out-of-band
-/// latest-wins [`ResizeWatch`](crate::pty_io::ResizeWatch) — so a resize is
-/// never stuck behind a non-reading child's input backlog (§6.4). The adapter
-/// and the pump are polled **concurrently** in one `select!`: an adapter
-/// forward that backpressures never stops the pump from draining (no
-/// self-deadlock), and the pump finishing (EOF) ends everything.
+/// Both inputs come straight from [`control_channel`]: the hub's `Key`/`Paste`
+/// receiver passes through the `Into` bound on `PtyIo::run`, and the resize
+/// watch is out-of-band END TO END — the hub writes it directly (§6.4), so a
+/// resize can never sit behind a non-reading child's input backlog at any
+/// point in the chain.
+///
+/// AIDEV-NOTE(M7 15a-3): on the `Err` path (outbound overflow / write error)
+/// the backend is lost with the pump — `publish_final` cannot run; the daemon
+/// synthesizes the terminal `ScreenState` from the watch's last value instead
+/// (grid-as-last-seen + the reap's exit code).
 pub async fn produce_screen<B: VtBackend>(
     io: PtyIo<B>,
-    mut commands: mpsc::Receiver<HubCommand>,
+    commands: mpsc::Receiver<HubCommand>,
+    resizes: ResizeWatch,
     screen: watch::Sender<Arc<ScreenState>>,
     opts: EncodeOptions,
 ) -> io::Result<PtyOutcome<B>> {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<PtyCommand>(CMD_BUFFER);
-    let (resize_tx, resize_rx) = watch::channel(None);
-
-    let run = io.run(cmd_rx, resize_rx, opts, |backend, _moment| {
+    io.run(commands, resizes, opts, |backend, _moment| {
         // The bell counter is carried forward (see the module AIDEV-TODO).
         let bell = screen.borrow().bell;
         screen.send_replace(Arc::new(ScreenState {
@@ -94,39 +107,8 @@ pub async fn produce_screen<B: VtBackend>(
             bell,
             exited: None,
         }));
-    });
-
-    // The hub->pump adapter. Once the hub channel closes (or the pump is gone)
-    // it parks forever — the select below ends when the RUN future ends.
-    let adapter = async move {
-        loop {
-            match commands.recv().await {
-                Some(HubCommand::Resize { cols, rows }) => {
-                    // latest-wins; a send error means the pump ended (EOF).
-                    if resize_tx.send(Some((cols, rows))).is_err() {
-                        break;
-                    }
-                }
-                Some(HubCommand::Key { event }) => {
-                    if cmd_tx.send(PtyCommand::Key(event)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(HubCommand::Paste { text }) => {
-                    if cmd_tx.send(PtyCommand::Paste(text)).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        std::future::pending::<()>().await
-    };
-
-    tokio::select! {
-        outcome = run => outcome,
-        () = adapter => unreachable!("the adapter parks forever"),
-    }
+    })
+    .await
 }
 
 /// Publish the terminal `ScreenState`: the final grid and the reap's exit code
@@ -224,7 +206,7 @@ mod tests {
     }
 
     struct Rig {
-        commands: mpsc::Sender<HubCommand>,
+        control: HubControl,
         screen: watch::Receiver<Arc<ScreenState>>,
         child: UnixStream,
         task: tokio::task::JoinHandle<io::Result<PtyOutcome<CountingBackend>>>,
@@ -235,15 +217,16 @@ mod tests {
         let mut backend = CountingBackend::new(80, 24, flags);
         let (screen_tx, screen_rx) = screen_channel(&mut backend);
         let io = PtyIo::new(master, backend).unwrap();
-        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (control, input_rx, resize_rx) = control_channel(8);
         let task = tokio::spawn(produce_screen(
             io,
-            cmd_rx,
+            input_rx,
+            resize_rx,
             screen_tx,
             EncodeOptions::default(),
         ));
         Rig {
-            commands: cmd_tx,
+            control,
             screen: screen_rx,
             child,
             task,
@@ -264,7 +247,7 @@ mod tests {
         let s = rig.screen.borrow().clone();
         assert_eq!((s.snapshot.cols, s.snapshot.rows), (80, 24));
         assert!(s.exited.is_none());
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }
@@ -276,7 +259,7 @@ mod tests {
         let s = next_state(&mut rig).await;
         assert_eq!(s.snapshot.seq, 5, "the fed-bytes counter reached the watch");
         assert!(s.exited.is_none());
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }
@@ -284,16 +267,10 @@ mod tests {
     #[tokio::test]
     async fn a_resize_command_publishes_the_new_dimensions() {
         let mut rig = rig(ModeFlags::default());
-        rig.commands
-            .send(HubCommand::Resize {
-                cols: 100,
-                rows: 40,
-            })
-            .await
-            .unwrap();
+        rig.control.resize.send(Some((100, 40))).unwrap();
         let s = next_state(&mut rig).await;
         assert_eq!((s.snapshot.cols, s.snapshot.rows), (100, 40));
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }
@@ -304,7 +281,8 @@ mod tests {
             bracketed_paste: true,
             ..ModeFlags::default()
         });
-        rig.commands
+        rig.control
+            .input
             .send(HubCommand::Key {
                 event: InputEvent::Key {
                     code: KeyCode::Char("a".into()),
@@ -314,7 +292,8 @@ mod tests {
             })
             .await
             .unwrap();
-        rig.commands
+        rig.control
+            .input
             .send(HubCommand::Paste { text: "hi".into() })
             .await
             .unwrap();
@@ -330,7 +309,7 @@ mod tests {
             got.extend_from_slice(&buf[..n]);
         }
         assert_eq!(got, b"a\x1b[200~hi\x1b[201~", "live bracketed-paste wrap");
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }
@@ -346,10 +325,11 @@ mod tests {
         let (screen_tx, mut screen_rx) = screen_channel(&mut backend);
         let final_tx = screen_tx.clone();
         let io = PtyIo::new(master, backend).unwrap();
-        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (control, input_rx, resize_rx) = control_channel(8);
         let task = tokio::spawn(produce_screen(
             io,
-            cmd_rx,
+            input_rx,
+            resize_rx,
             screen_tx,
             EncodeOptions::default(),
         ));
@@ -360,7 +340,7 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(child);
-        drop(cmd_tx);
+        drop(control);
         let mut outcome = task.await.unwrap().unwrap();
 
         // Mutate the backend BEFORE the final publish: only a genuinely fresh
@@ -381,7 +361,8 @@ mod tests {
             cursor_keys_application: true,
             ..ModeFlags::default()
         });
-        rig.commands
+        rig.control
+            .input
             .send(HubCommand::Key {
                 event: InputEvent::Key {
                     code: KeyCode::Up,
@@ -397,7 +378,7 @@ mod tests {
             .expect("bytes within the deadline")
             .unwrap();
         assert_eq!(&buf[..n], b"\x1bOA", "application-mode SS3 encoding");
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }
@@ -406,7 +387,8 @@ mod tests {
     #[tokio::test]
     async fn an_unbracketed_paste_is_sent_bare() {
         let mut rig = rig(ModeFlags::default());
-        rig.commands
+        rig.control
+            .input
             .send(HubCommand::Paste { text: "hi".into() })
             .await
             .unwrap();
@@ -416,7 +398,7 @@ mod tests {
             .expect("bytes within the deadline")
             .unwrap();
         assert_eq!(&buf[..n], b"hi");
-        drop(rig.commands);
+        drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();
     }

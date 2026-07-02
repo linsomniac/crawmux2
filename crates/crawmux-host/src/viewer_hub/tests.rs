@@ -29,7 +29,7 @@ use crawmux_proto::hello::{Hello, HelloAck, PeerRole};
 use crawmux_proto::{ChannelId, CodecId};
 use crawmux_vt::neutral::apply_delta;
 
-use super::{Exit, HubCommand, ScreenState, ViewerHub};
+use super::{Exit, HubCommand, HubControl, ScreenState, ViewerHub};
 
 const SIZE: Size = Size { cols: 80, rows: 24 };
 
@@ -138,8 +138,10 @@ struct Harness {
     /// The grid producer: publish a fresh `ScreenState` to fan it out to every viewer.
     /// `None` once [`Harness::close_producer`] drops it (the program exited).
     screen_tx: Option<watch::Sender<Arc<ScreenState>>>,
-    /// The hub→producer control channel receiver: assert forwarded controller resizes.
+    /// The hub→producer byte-input receiver (Key/Paste).
     control_rx: mpsc::Receiver<HubCommand>,
+    /// The hub→producer out-of-band resize watch (§6.4, latest-wins).
+    resize_rx: tokio::sync::watch::Receiver<Option<(u16, u16)>>,
     shutdown: Option<oneshot::Sender<()>>,
     join: tokio::task::JoinHandle<()>,
 }
@@ -162,10 +164,14 @@ impl Harness {
             exited: None,
         }));
         let (control_tx, control_rx) = mpsc::channel(64);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(None);
         let hub = Arc::new(ViewerHub::new(
             config,
             screen_rx,
-            control_tx,
+            HubControl {
+                input: control_tx,
+                resize: resize_tx,
+            },
             std::process::id(),
         ));
         let hub_for_task = Arc::clone(&hub);
@@ -183,6 +189,7 @@ impl Harness {
             hub,
             screen_tx: Some(screen_tx),
             control_rx,
+            resize_rx,
             shutdown: Some(tx),
             join,
         }
@@ -243,6 +250,14 @@ impl Harness {
             .await
             .ok()
             .flatten()
+    }
+
+    /// The next out-of-band resize within `QUIET`, if any (latest-wins watch).
+    async fn next_resize(&mut self) -> Option<(u16, u16)> {
+        match tokio::time::timeout(QUIET, self.resize_rx.changed()).await {
+            Ok(Ok(())) => *self.resize_rx.borrow_and_update(),
+            _ => None,
+        }
     }
 
     async fn stop(mut self) {
@@ -1276,13 +1291,7 @@ async fn a_controller_resize_is_clamped_and_forwarded_to_the_producer() {
         rows: 40,
     })
     .await;
-    assert_eq!(
-        h.next_command().await,
-        Some(HubCommand::Resize {
-            cols: 100,
-            rows: 40
-        })
-    );
+    assert_eq!(h.next_resize().await, Some((100, 40)));
 
     // An over-cap resize is clamped (default caps 400x160, max_cells 64000) — no error.
     v.send(&ViewerToHost::Resize {
@@ -1294,13 +1303,7 @@ async fn a_controller_resize_is_clamped_and_forwarded_to_the_producer() {
         cols: 9999,
         rows: 9999,
     });
-    assert_eq!(
-        h.next_command().await,
-        Some(HubCommand::Resize {
-            cols: clamped.cols,
-            rows: clamped.rows
-        })
-    );
+    assert_eq!(h.next_resize().await, Some((clamped.cols, clamped.rows)));
     drop(v);
     h.stop().await;
 }
@@ -1534,11 +1537,6 @@ fn hub_command_debug_redacts_secret_input() {
         }
     );
     assert!(!k.contains('Q'), "key char leaked via Debug: {k}");
-    // A non-secret Resize is shown in full.
-    assert_eq!(
-        format!("{:?}", HubCommand::Resize { cols: 80, rows: 24 }),
-        "Resize{80x24}"
-    );
 }
 
 #[tokio::test]
@@ -1871,11 +1869,8 @@ async fn a_paste_interrupted_by_control_loss_is_not_flushed() {
     })
     .await;
     assert_eq!(
-        h.next_command().await,
-        Some(HubCommand::Resize {
-            cols: 100,
-            rows: 40
-        }),
+        h.next_resize().await,
+        Some((100, 40)),
         "the barrier proves A buffered the paste while still the controller"
     );
 

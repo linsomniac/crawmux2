@@ -27,7 +27,7 @@ use crawmux_core::config::Config;
 use crawmux_core::grid::{Cell, Cursor, CursorShape, Rgb};
 use crawmux_core::screen::ScreenSnapshot;
 use crawmux_core::wire::Role;
-use crawmux_host::viewer_hub::{HubCommand, ScreenState, ViewerHub};
+use crawmux_host::viewer_hub::{HubCommand, HubControl, ScreenState, ViewerHub};
 use crawmux_proto::CodecId;
 use crawmux_viewer::app::{run_attach_session, AttachReturn, TermControl};
 use crawmux_viewer::attach::{AttachClient, AttachRequest};
@@ -118,10 +118,14 @@ async fn real_hub_and_real_viewer_attach_render_delta_bell_then_detach() {
     let seed = snapshot(80, 24, 0, "S", Some("hi\x1b]0;evil\x07there"), 0);
     let (screen_tx, screen_rx) = watch::channel(state(seed, 0));
     let (control_tx, mut control_rx) = mpsc::channel::<HubCommand>(64);
+    let (resize_tx, mut resize_rx) = watch::channel(None::<(u16, u16)>);
     let hub = Arc::new(ViewerHub::new(
         cfg.clone(),
         screen_rx,
-        control_tx,
+        HubControl {
+            input: control_tx,
+            resize: resize_tx,
+        },
         std::process::id(),
     ));
 
@@ -171,18 +175,18 @@ async fn real_hub_and_real_viewer_attach_render_delta_bell_then_detach() {
         let hub = Arc::clone(&hub);
         async move {
             // 1. The §6.4 mandatory controller-grant Resize reaches the host and is
-            //    clamped + forwarded to the producer at the grid draw area (80×23 — one
-            //    status row reserved out of the 80×24 terminal).
-            let cmd = tokio::time::timeout(Duration::from_secs(2), control_rx.recv())
+            //    clamped + forwarded to the producer OUT-OF-BAND (the resize watch)
+            //    at the grid draw area (80×23 — one status row reserved out of the
+            //    80×24 terminal).
+            tokio::time::timeout(Duration::from_secs(2), resize_rx.changed())
                 .await
                 .expect("the grant-Resize must arrive")
-                .expect("the control channel stays open");
-            match cmd {
-                HubCommand::Resize { cols, rows } => {
-                    assert_eq!((cols, rows), (80, 23), "Resize to the grid draw area");
-                }
-                other => panic!("expected the mandatory grant-Resize first, got {other:?}"),
-            }
+                .expect("the resize watch stays open");
+            assert_eq!(
+                *resize_rx.borrow_and_update(),
+                Some((80, 23)),
+                "Resize to the grid draw area, out-of-band"
+            );
             assert_eq!(hub.viewer_count(), 1, "exactly one controller is attached");
 
             // 2. A controller keystroke ('x', not the detach prefix) reaches the host as

@@ -76,10 +76,17 @@ pub async fn drive_status(
 ) {
     tokio::pin!(shutdown);
 
-    // The initial STARTING/UNKNOWN (or degraded-posture) emission.
+    // The initial STARTING/UNKNOWN (or degraded-posture) emission —
+    // shutdown-prompt like every later send (symmetry; a fresh channel always
+    // has capacity, so this is hygiene rather than a live hazard).
     if let Some(e) = engine.pending_emission() {
-        if emissions.send(e).await.is_err() {
-            return;
+        tokio::select! {
+            () = &mut shutdown => return,
+            sent = emissions.send(e) => {
+                if sent.is_err() {
+                    return;
+                }
+            }
         }
     }
     // A session that was already reaped before the driver started (a fast-exit
