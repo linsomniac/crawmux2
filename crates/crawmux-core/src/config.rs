@@ -129,6 +129,7 @@ pub struct Config {
     /// `0` disables the flip (§8.1 "long/disabled"): the session stays STARTING until
     /// a hook or the reap moves it.
     pub starting_timeout_claude_secs: u64,
+    /// WORKING-stall backstop interval (§8.2). `0` disables the stall diagnostic.
     pub working_stall_secs: u64,
     /// PENDING_IDLE settle window (§8.2).
     pub pending_idle_settle_ms: u64,
@@ -545,9 +546,12 @@ impl Config {
     pub fn reserve_id_ttl(&self) -> Duration {
         Duration::from_secs(self.reserve_id_ttl_secs)
     }
+    /// The WORKING-stall interval, if enabled (`0` disables the §8.2 stall
+    /// backstop — the one authoritative interpretation of the key; the
+    /// StatusEngine takes the `Option` and never sees the sentinel).
     #[must_use]
-    pub fn working_stall(&self) -> Duration {
-        Duration::from_secs(self.working_stall_secs)
+    pub fn working_stall(&self) -> Option<Duration> {
+        (self.working_stall_secs > 0).then(|| Duration::from_secs(self.working_stall_secs))
     }
     #[must_use]
     pub fn restart_grace(&self) -> Duration {
@@ -634,6 +638,12 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(disabled.starting_timeout_claude(), None, "0 disables");
+        assert_eq!(c.working_stall(), Some(std::time::Duration::from_secs(120)));
+        let no_stall = Config {
+            working_stall_secs: 0,
+            ..Config::default()
+        };
+        assert_eq!(no_stall.working_stall(), None, "0 disables the backstop");
         assert_eq!(c.working_stall_secs, 120);
         assert_eq!(c.pending_idle_settle_ms, 1500);
         assert_eq!(c.reserve_id_ttl_secs, 30);

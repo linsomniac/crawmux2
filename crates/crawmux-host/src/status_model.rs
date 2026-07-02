@@ -151,7 +151,10 @@ pub struct StatusModel {
     pending_permission: bool,
     /// Refreshed exactly where the §8.2 table says "refresh `last_activity_at`":
     /// genuine activity, `ElicitationResult`, and `Notification(idle_prompt)`.
-    /// Consumed by the line-111 WORKING-stall backstop.
+    /// Diagnostics/inspection only — the line-111 WORKING-stall backstop keeps
+    /// its OWN clock (reset only by WORKING-refreshing transitions), because
+    /// this one also refreshes on an `idle_prompt`, which must never reset the
+    /// stall.
     last_activity_at: Option<Instant>,
 }
 
@@ -240,12 +243,13 @@ impl StatusModel {
     /// The most recent "refresh `last_activity_at`" point (§8.2 table). `None`
     /// until the first refreshing event.
     ///
-    /// The line-111 WORKING-stall timer reads this — gated on
-    /// `state() == ModelState::Working` (host-internal), **never** on the wire
-    /// projection: [`ModelState::PendingIdle`] projects `WORKING` too, but a
-    /// settling session is not "WORKING with no hook activity" (turn-end signals
-    /// deliberately do not refresh this clock, so during a window it predates the
-    /// `Stop` and would read as spuriously stalled).
+    /// Diagnostics/inspection only. The line-111 WORKING-stall backstop
+    /// deliberately does NOT read this clock: it refreshes on an `idle_prompt`
+    /// too (the §8.2 row), which must never reset a stall — the engine keeps
+    /// its own clock, reset only by WORKING-refreshing transitions and gated
+    /// on `state() == ModelState::Working` (host-internal, never the wire
+    /// projection: a settling `PENDING_IDLE` is not "WORKING with no hook
+    /// activity").
     #[must_use]
     pub fn last_activity_at(&self) -> Option<Instant> {
         self.last_activity_at

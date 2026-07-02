@@ -69,10 +69,15 @@
 //! [`settle_deadline`](InstanceStatusEngine::settle_deadline) /
 //! [`starting_deadline`](InstanceStatusEngine::starting_deadline) and calls the
 //! corresponding `on_*` poll on wake; a stale wake is safely a no-op. The
-//! line-111 WORKING-stall backstop plugs in the same way (it reads
-//! [`last_activity_at`](InstanceStatusEngine::last_activity_at), gated on the
-//! host-internal WORKING state, and will add the `Stalled` hint + `stalled`
-//! summary here).
+//! **WORKING-stall backstop** (line 111) works the same way: a session in the
+//! host-internal `WORKING` state (never the wire projection — `PENDING_IDLE`
+//! is settling, not stalled) whose stall clock goes quiet for the §14
+//! `working_stall` interval gets the `stalled` summary + hint via
+//! [`on_stall_elapsed`](InstanceStatusEngine::on_stall_elapsed) /
+//! [`stall_deadline`](InstanceStatusEngine::stall_deadline). The stall clock
+//! resets **only** on WORKING-refreshing transitions (a `Working` event or an
+//! answered elicitation) — deliberately not on an `idle_prompt`, which
+//! refreshes the model's activity clock but is evidence of idleness.
 //!
 //! **§13.** The engine reads exactly one instance-derived text field —
 //! `tool_name`, which §8.4 treats as possibly secret-bearing — and only ever
@@ -135,6 +140,9 @@ pub struct EngineParams {
     pub starting_timeout: Option<Duration>,
     /// When the child was spawned — the STARTING deadline base.
     pub spawned_at: Instant,
+    /// The §14 `working_stall` interval (line 111); `None` = the backstop is
+    /// disabled (`Config::working_stall()` — already `None` when the key is 0).
+    pub working_stall: Option<Duration>,
 }
 
 impl fmt::Debug for EngineParams {
@@ -151,6 +159,7 @@ impl fmt::Debug for EngineParams {
             .field("settle", &self.settle)
             .field("starting_timeout", &self.starting_timeout)
             .field("spawned_at", &self.spawned_at)
+            .field("working_stall", &self.working_stall)
             .finish()
     }
 }
@@ -167,8 +176,8 @@ pub struct StatusEmission {
     pub summary: StatusSummary,
     /// The current stall-hint **level** (the Coordinator stores it last-write):
     /// `Degraded` while hooks-degraded/silent, `Error` with an errored settled
-    /// `IDLE`, `Denied` on an auto-denied still-`WORKING` session; `Stalled` is
-    /// the line-111 backstop.
+    /// `IDLE`, `Denied` on an auto-denied still-`WORKING` session, `Stalled`
+    /// when the §8.2 WORKING-stall backstop fired.
     pub stall_hint: Option<StallHint>,
 }
 
@@ -201,6 +210,19 @@ pub struct InstanceStatusEngine {
     /// retained while `pending_permission` so an overshadow re-raise re-emits
     /// it; dropped when the prompt resolves.
     permission_tool: Option<SummaryTail>,
+    /// The §14 `working_stall` interval; `None` = the backstop is disabled.
+    working_stall: Option<Duration>,
+    /// The §8.2 WORKING-stall clock: the last WORKING-refreshing transition
+    /// (a `Working` event or an answered elicitation) while the model is in
+    /// the host-internal `WORKING` state; `None` outside it. Deliberately NOT
+    /// the model's `last_activity_at` — that clock also refreshes on an
+    /// `idle_prompt`, which must never reset this backstop (see
+    /// [`on_stall_elapsed`](Self::on_stall_elapsed)).
+    stall_clock: Option<Instant>,
+    /// The backstop fired: this WORKING stretch has been quiet past the
+    /// interval. Cleared by a WORKING-refreshing transition or leaving the
+    /// WORKING state.
+    stalled: bool,
     /// The last triple handed out — the emission diff key.
     last_emitted: Option<(Status, StatusSummary, Option<StallHint>)>,
 }
@@ -254,6 +276,9 @@ impl InstanceStatusEngine {
             soft_denied: false,
             idle_errored: false,
             permission_tool: None,
+            working_stall: params.working_stall,
+            stall_clock: None,
+            stalled: false,
             last_emitted: None,
         }
     }
@@ -337,6 +362,25 @@ impl InstanceStatusEngine {
                 if !self.model.pending_permission() {
                     self.permission_tool = None;
                 }
+                // The §8.2 WORKING-stall clock (line 111). WORKING is entered
+                // ONLY via these two transitions, so this arm both arms the
+                // clock on entry and re-arms it on every genuine
+                // refresh/continuation; anything else while WORKING (an
+                // idle_prompt, a denial, a subagent stop, an unknown event)
+                // leaves the clock ticking — the backstop exists precisely
+                // for a "WORKING" session that only ever nudges.
+                if self.model.state() == ModelState::Working {
+                    if matches!(
+                        transition,
+                        HookTransition::Working | HookTransition::ElicitationAnswered
+                    ) {
+                        self.stall_clock = Some(now);
+                        self.stalled = false;
+                    }
+                } else {
+                    self.stall_clock = None;
+                    self.stalled = false;
+                }
             }
             // First token-valid event broke the verbatim-echo assumption
             // (FEAS-2): sticky hooks-degraded, visibly — never a silent
@@ -350,6 +394,14 @@ impl InstanceStatusEngine {
             // `admit` is the sole drop/degrade log site.
             Admission::WrongToken | Admission::SessionMismatch | Admission::Degraded => {}
         }
+        // Invariant: the stall clock exists only in the host-internal WORKING
+        // state (every leaving path clears it), so the state gates in
+        // `on_stall_elapsed`/`stall_deadline` are redundant defense in depth —
+        // this assert is what actually pins the invariant.
+        debug_assert!(
+            self.stall_clock.is_none() || self.model.state() == ModelState::Working,
+            "stall_clock must imply the host-internal WORKING state"
+        );
         self.pending_emission()
     }
 
@@ -400,6 +452,36 @@ impl InstanceStatusEngine {
         self.model.on_process_exited();
         self.idle_errored = false;
         self.permission_tool = None;
+        self.stall_clock = None;
+        self.stalled = false;
+        self.pending_emission()
+    }
+
+    /// WORKING-stall poll (arm a sleep from [`stall_deadline`]): the §8.2
+    /// **primary missed-attention backstop**. A session in the host-internal
+    /// `WORKING` state with no WORKING-refreshing hook for the configured
+    /// interval gets the `stalled` summary + `Stalled` hint (the Coordinator
+    /// derives `attention_reason = stalled`). Fires at most once per quiet
+    /// stretch — a later refresh re-arms the clock and visibly recovers the
+    /// session to plain `working`. A stale/early wake is a no-op, and the
+    /// backstop never fires while settling (`PENDING_IDLE` projects `WORKING`
+    /// on the wire but is not "WORKING with no activity" — the settle window
+    /// has its own deadline).
+    ///
+    /// [`stall_deadline`]: Self::stall_deadline
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
+    pub fn on_stall_elapsed(&mut self, now: Instant) -> Option<StatusEmission> {
+        if !self.stalled && self.model.state() == ModelState::Working {
+            if let (Some(window), Some(clock)) = (self.working_stall, self.stall_clock) {
+                if now.saturating_duration_since(clock) >= window {
+                    self.stalled = true;
+                    tracing::info!(
+                        instance = %self.instance,
+                        "no WORKING-refreshing hook for the working-stall interval;                          emitting stalled (§8.2 backstop)"
+                    );
+                }
+            }
+        }
         self.pending_emission()
     }
 
@@ -447,7 +529,12 @@ impl InstanceStatusEngine {
                 StatusSummary::AwaitingElicitation { server: None }
             }
             ModelState::Working | ModelState::PendingIdle { .. } => {
-                if self.soft_denied {
+                // §8.4 ranking: WORKING(stalled) > WORKING(denied). `stalled`
+                // is only ever true in the host-internal WORKING state (it
+                // clears on leaving), so the PendingIdle leg renders it never.
+                if self.stalled {
+                    StatusSummary::Stalled
+                } else if self.soft_denied {
                     StatusSummary::Denied
                 } else {
                     StatusSummary::Working
@@ -476,6 +563,9 @@ impl InstanceStatusEngine {
             Status::Working | Status::Starting | Status::Unknown => {
                 if self.degraded || self.hooks_silent {
                     Some(StallHint::Degraded)
+                } else if self.stalled {
+                    // Only reachable with wire WORKING (host-internal gate).
+                    Some(StallHint::Stalled)
                 } else if self.soft_denied && self.model.wire_status() == Status::Working {
                     Some(StallHint::Denied)
                 } else {
@@ -504,6 +594,21 @@ impl InstanceStatusEngine {
             .filter(|_| self.model.state() == ModelState::Starting)
     }
 
+    /// The pending WORKING-stall deadline, for arming the driver's sleep.
+    /// State-derived like the other two deadline accessors: `None` when the
+    /// backstop is disabled, outside the host-internal `WORKING` state, or
+    /// after it fired (a WORKING refresh re-arms it) — and `None` for an
+    /// interval that overflows `Instant` arithmetic (un-armable = never
+    /// stalls, no panic).
+    #[must_use]
+    pub fn stall_deadline(&self) -> Option<Instant> {
+        if self.stalled || self.model.state() != ModelState::Working {
+            return None;
+        }
+        self.working_stall
+            .and_then(|window| self.stall_clock.and_then(|clock| clock.checked_add(window)))
+    }
+
     /// Whether this instance is in the sticky hooks-degraded posture (§8.6).
     /// (The reversible §8.1 hooks-silent diagnostic is not "degraded" here —
     /// it clears on the first admitted event.)
@@ -526,7 +631,11 @@ impl InstanceStatusEngine {
         self.model.state() == ModelState::Working
     }
 
-    /// The line-109 activity clock, for the line-111 WORKING-stall timer.
+    /// The line-109 activity clock (diagnostics; refreshed by EVERY §8.2
+    /// "refresh `last_activity_at`" row, including an `idle_prompt`). The
+    /// WORKING-stall backstop deliberately does NOT read this — it keeps its
+    /// own clock reset only by WORKING-refreshing transitions, so an idle
+    /// nudge cannot mask a stall.
     #[must_use]
     pub fn last_activity_at(&self) -> Option<Instant> {
         self.model.last_activity_at()
@@ -539,6 +648,7 @@ mod tests {
 
     const SETTLE: Duration = Duration::from_millis(1500);
     const STARTING_TIMEOUT: Duration = Duration::from_secs(60);
+    const STALL: Duration = Duration::from_secs(120);
     const TOKEN: &str = "the-live-spawn-token";
     const UUID: &str = "11111111-2222-3333-4444-555555555555";
     const NESTED_UUID: &str = "99999999-8888-7777-6666-555555555555";
@@ -556,6 +666,7 @@ mod tests {
             settle: SETTLE,
             starting_timeout: Some(STARTING_TIMEOUT),
             spawned_at: t0,
+            working_stall: Some(STALL),
         })
     }
 
@@ -600,6 +711,7 @@ mod tests {
             settle: SETTLE,
             starting_timeout: Some(STARTING_TIMEOUT),
             spawned_at: t0,
+            working_stall: Some(STALL),
         });
         assert_eq!(
             e.pending_emission(),
@@ -630,6 +742,7 @@ mod tests {
             settle: SETTLE,
             starting_timeout: Some(STARTING_TIMEOUT),
             spawned_at: t0,
+            working_stall: Some(STALL),
         });
         assert!(e.is_degraded());
         assert_eq!(
@@ -1013,6 +1126,7 @@ mod tests {
             settle: SETTLE,
             starting_timeout: None,
             spawned_at: t0,
+            working_stall: Some(STALL),
         });
         let _ = e.pending_emission();
         assert_eq!(e.starting_deadline(), None);
@@ -1092,6 +1206,7 @@ mod tests {
             settle: SETTLE,
             starting_timeout: Some(STARTING_TIMEOUT),
             spawned_at: Instant::now(),
+            working_stall: Some(STALL),
         };
         let dbg = format!("{params:?}");
         assert!(!dbg.contains("SECRETtokenSENTINEL"), "{dbg}");
@@ -1346,6 +1461,7 @@ mod tests {
                 settle: SETTLE,
                 starting_timeout: Some(STARTING_TIMEOUT),
                 spawned_at: t0,
+                working_stall: Some(STALL),
             });
             let _ = skip.pending_emission();
             let _ = skip.on_event(&secret_event("Stop"), t0);
@@ -1358,6 +1474,7 @@ mod tests {
                 settle: SETTLE,
                 starting_timeout: Some(STARTING_TIMEOUT),
                 spawned_at: t0,
+                working_stall: Some(STALL),
             });
             let _ = none.pending_emission();
             let _ = none.on_event(&secret_event("Stop"), t0);
@@ -1371,6 +1488,7 @@ mod tests {
                 settle: SETTLE,
                 starting_timeout: Some(STARTING_TIMEOUT),
                 spawned_at: t0,
+                working_stall: Some(STALL),
             });
             let _ = normal.pending_emission();
             let _ = normal.on_starting_elapsed(t0 + STARTING_TIMEOUT);
@@ -1387,5 +1505,236 @@ mod tests {
             out.contains("SomeFutureEvent"),
             "the §8.2 unknown-event log names the event: {out}"
         );
+    }
+
+    // --- the WORKING-stall backstop (line 111, SS8.2) -------------------------
+
+    /// A fresh engine already WORKING at t0 (prompt submitted), initial
+    /// emissions consumed.
+    fn working_engine(t0: Instant) -> InstanceStatusEngine {
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("SessionStart", None), t0);
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        assert!(e.is_working());
+        e
+    }
+
+    #[test]
+    fn the_stall_fires_exactly_at_the_deadline_and_at_most_once() {
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        assert_eq!(e.stall_deadline(), Some(t0 + STALL));
+
+        assert_eq!(
+            e.on_stall_elapsed(t0 + STALL - Duration::from_millis(1)),
+            None,
+            "early/stale wake is a no-op"
+        );
+        assert_eq!(
+            e.on_stall_elapsed(t0 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
+        // At most once per quiet stretch; the deadline is gone until a refresh.
+        assert_eq!(e.on_stall_elapsed(t0 + STALL * 2), None);
+        assert_eq!(e.stall_deadline(), None, "fired - nothing to arm");
+    }
+
+    #[test]
+    fn a_working_refresh_re_arms_the_stall_clock() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        let mut e = working_engine(t0);
+        assert_eq!(e.on_event(&event("PreToolUse", None), t1), None);
+
+        assert_eq!(e.stall_deadline(), Some(t1 + STALL), "clock moved");
+        assert_eq!(e.on_stall_elapsed(t0 + STALL), None, "old deadline is dead");
+        assert_eq!(
+            e.on_stall_elapsed(t1 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
+    }
+
+    #[test]
+    fn an_idle_prompt_does_not_reset_the_stall_clock() {
+        // THE missed-attention case the backstop exists for: a "WORKING"
+        // session that only ever nudges must still stall on schedule.
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        assert_eq!(
+            e.on_event(&event("Notification", Some("idle_prompt")), t0 + STALL / 2),
+            None
+        );
+        assert_eq!(e.stall_deadline(), Some(t0 + STALL), "clock NOT moved");
+        assert_eq!(
+            e.on_stall_elapsed(t0 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
+    }
+
+    #[test]
+    fn an_answered_elicitation_resets_the_stall_clock() {
+        // Genuine continuation (the same rule as the denied-note clear).
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        let mut e = working_engine(t0);
+        assert_eq!(e.on_event(&event("ElicitationResult", None), t1), None);
+        assert_eq!(e.stall_deadline(), Some(t1 + STALL));
+        assert_eq!(e.on_stall_elapsed(t0 + STALL), None);
+    }
+
+    #[test]
+    fn a_stalled_session_recovers_visibly_on_the_next_refresh() {
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        let _ = e.on_stall_elapsed(t0 + STALL);
+
+        let t2 = t0 + STALL + Duration::from_secs(1);
+        assert_eq!(
+            e.on_event(&event("PostToolUse", None), t2),
+            Some(emit(Status::Working, StatusSummary::Working, None)),
+            "the stalled badge drops the moment real activity returns"
+        );
+        assert_eq!(e.stall_deadline(), Some(t2 + STALL), "re-armed");
+    }
+
+    #[test]
+    fn a_stalled_session_clears_through_a_turn_end_and_settles_clean() {
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        let _ = e.on_stall_elapsed(t0 + STALL);
+
+        let t2 = t0 + STALL + Duration::from_secs(1);
+        assert_eq!(
+            e.on_event(&event("Stop", None), t2),
+            Some(emit(Status::Working, StatusSummary::Working, None)),
+            "settling is not stalled - the badge drops with the state change"
+        );
+        assert_eq!(
+            e.stall_deadline(),
+            None,
+            "not WORKING (host-internal) anymore"
+        );
+        assert_eq!(
+            e.on_settle_elapsed(t2 + SETTLE),
+            Some(emit(Status::Idle, StatusSummary::Idle, None))
+        );
+    }
+
+    #[test]
+    fn a_stalled_session_yields_to_a_prompt() {
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        let _ = e.on_stall_elapsed(t0 + STALL);
+        assert_eq!(
+            e.on_event(&permission_event(Some("Bash")), t0 + STALL),
+            Some(emit(
+                Status::WaitingInput,
+                StatusSummary::AwaitingPermission {
+                    tool: SummaryTail::new("Bash")
+                },
+                None
+            ))
+        );
+        assert_eq!(e.stall_deadline(), None);
+    }
+
+    #[test]
+    fn stalled_outranks_the_denied_note() {
+        // SS8.4 ranking: WORKING(stalled) > WORKING(denied).
+        let t0 = Instant::now();
+        let mut e = working_engine(t0);
+        let _ = e.on_event(&event("PermissionDenied", None), t0);
+        assert_eq!(
+            e.on_stall_elapsed(t0 + STALL),
+            Some(emit(
+                Status::Working,
+                StatusSummary::Stalled,
+                Some(StallHint::Stalled)
+            ))
+        );
+        // The refresh clears both notes at once.
+        assert_eq!(
+            e.on_event(&event("PreToolUse", None), t0 + STALL),
+            Some(emit(Status::Working, StatusSummary::Working, None))
+        );
+    }
+
+    #[test]
+    fn the_stall_deadline_is_state_derived() {
+        let t0 = Instant::now();
+        // Not armed while STARTING / after the initial posture flips.
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        assert_eq!(e.stall_deadline(), None, "STARTING is not WORKING");
+        let _ = e.on_event(&event("SessionStart", None), t0);
+        assert_eq!(e.stall_deadline(), None, "IDLE is not WORKING");
+
+        // Not armed while settling (PendingIdle projects Working on the wire).
+        let mut e = working_engine(t0);
+        let _ = e.on_event(&event("Stop", None), t0);
+        assert_eq!(e.stall_deadline(), None, "settling, not stalled");
+        assert_eq!(e.on_stall_elapsed(t0 + STALL * 10), None, "poll no-ops too");
+
+        // Gone after exit.
+        let mut e = working_engine(t0);
+        let _ = e.on_process_exited();
+        assert_eq!(e.stall_deadline(), None);
+        assert_eq!(e.on_stall_elapsed(t0 + STALL * 10), None);
+        assert_eq!(e.wire_status(), Status::Exited);
+    }
+
+    #[test]
+    fn a_disabled_stall_backstop_never_fires() {
+        let t0 = Instant::now();
+        let mut e = InstanceStatusEngine::new(EngineParams {
+            instance: id(),
+            status_token: Some(StatusToken::new(TOKEN)),
+            expected_session_id: Some(UUID.to_string()),
+            settle: SETTLE,
+            starting_timeout: Some(STARTING_TIMEOUT),
+            spawned_at: t0,
+            working_stall: None,
+        });
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        assert!(e.is_working());
+        assert_eq!(e.stall_deadline(), None);
+        assert_eq!(e.on_stall_elapsed(t0 + STALL * 100), None);
+        assert_eq!(e.wire_status(), Status::Working);
+    }
+
+    #[test]
+    fn an_absurd_stall_interval_is_unarmable_but_never_panics() {
+        let t0 = Instant::now();
+        let mut e = InstanceStatusEngine::new(EngineParams {
+            instance: id(),
+            status_token: Some(StatusToken::new(TOKEN)),
+            expected_session_id: Some(UUID.to_string()),
+            settle: SETTLE,
+            starting_timeout: Some(STARTING_TIMEOUT),
+            spawned_at: t0,
+            working_stall: Some(Duration::MAX),
+        });
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        assert_eq!(
+            e.stall_deadline(),
+            None,
+            "overflowing deadline is un-armable"
+        );
+        assert_eq!(e.on_stall_elapsed(t0 + STALL * 100), None, "never fires");
     }
 }
