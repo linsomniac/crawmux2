@@ -20,9 +20,13 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
 use tokio::sync::mpsc;
 
+use crawmux_core::input::InputEvent;
 use crawmux_vt::VtBackend;
 
+use crate::input_encoder::{encode, wrap_paste, EncodeOptions};
 use crate::output_ring::OutputRing;
+use crate::pty::set_winsize;
+use crate::viewer_hub::HubCommand;
 
 /// Read chunk size for draining the PTY master.
 const READ_BUF: usize = 8192;
@@ -49,6 +53,52 @@ pub struct PtyOutcome<B> {
     pub output: OutputRing,
 }
 
+/// One producer-side command for the PTY loop. The hub's [`HubCommand`] maps
+/// 1:1 onto the `Key`/`Paste`/`Resize` subset (the daemon passes the hub's
+/// receiver straight through via the `Into` bound on [`PtyIo::run`]); `Write`
+/// is the raw already-encoded path (device-query responses are internal, so in
+/// production nothing outside this module writes raw bytes — tests do).
+///
+/// Encoding happens HERE, not in the hub, because the §7.5 encoder needs the
+/// **live** `backend.mode_flags()` and the backend lives inside the running
+/// loop (the M5 `HubCommand` AIDEV-NOTE names this contract).
+#[derive(Clone, PartialEq, Eq)]
+pub enum PtyCommand {
+    /// Already-encoded bytes for the master.
+    Write(Vec<u8>),
+    /// A controller key event — encoded against the live mode flags.
+    Key(InputEvent),
+    /// An assembled, already-capped paste — wrapped per the live bracketed-paste
+    /// mode.
+    Paste(String),
+    /// Cap-clamped resize (the hub clamps): `TIOCSWINSZ` on the master (a
+    /// failure is a logged degradation, not a teardown — the grid still
+    /// resizes, the child merely misses `SIGWINCH`), then `backend.resize`,
+    /// then the [`PtyMoment::Resized`] observation.
+    Resize { cols: u16, rows: u16 },
+}
+
+impl From<HubCommand> for PtyCommand {
+    fn from(c: HubCommand) -> Self {
+        match c {
+            HubCommand::Resize { cols, rows } => Self::Resize { cols, rows },
+            HubCommand::Key { event } => Self::Key(event),
+            HubCommand::Paste { text } => Self::Paste(text),
+        }
+    }
+}
+
+/// Why the run loop is handing the backend to the `after` observer: the grid
+/// (may have) changed. The M7 producer publishes a fresh snapshot to the
+/// `ScreenWatch` on each (the watch coalesces, §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyMoment {
+    /// A batch of program output was fed to the engine.
+    Output,
+    /// A resize was applied (winsize + engine).
+    Resized,
+}
+
 /// The PTY read/write loop over the master fd + the VT engine.
 pub struct PtyIo<B: VtBackend> {
     master: AsyncFd<OwnedFd>,
@@ -71,8 +121,12 @@ impl<B: VtBackend> PtyIo<B> {
     }
 
     /// Run until the master reaches EOF (the child exited), returning the backend
-    /// (with its final grid). `input` delivers already-encoded bytes to write to the
-    /// master; when it closes, the loop keeps serving the master until EOF.
+    /// (with its final grid). `commands` delivers producer commands (the hub's
+    /// `HubCommand` receiver passes straight through via the `Into` bound); when
+    /// it closes, the loop keeps serving the master until EOF. `after` observes
+    /// the backend right after every grid-changing step (output batch / resize)
+    /// — the M7 producer publishes snapshots from it; pass `|_, _| {}` when no
+    /// observation is needed.
     ///
     // AIDEV-NOTE: deadlock-free pump (§7.2). The read side must NEVER block on a
     // write: if the child stops reading its stdin and a write (a viewer paste, or a
@@ -85,7 +139,12 @@ impl<B: VtBackend> PtyIo<B> {
     // OUTBOUND_HARD_CAP ceiling (run errors → Supervisor teardown, no host OOM), and
     // the select! is deliberately NOT `biased` so continuous program output cannot
     // starve viewer input (a user must be able to ^C through a runaway output burst).
-    pub async fn run(mut self, mut input: mpsc::Receiver<Vec<u8>>) -> io::Result<PtyOutcome<B>> {
+    pub async fn run<C: Into<PtyCommand>>(
+        mut self,
+        mut commands: mpsc::Receiver<C>,
+        opts: EncodeOptions,
+        mut after: impl FnMut(&mut B, PtyMoment),
+    ) -> io::Result<PtyOutcome<B>> {
         use std::collections::VecDeque;
         let mut buf = vec![0u8; READ_BUF];
         let mut outbound: VecDeque<u8> = VecDeque::new();
@@ -145,17 +204,46 @@ impl<B: VtBackend> PtyIo<B> {
                         return Err(outbound_overflow());
                     }
                     outbound.extend(response);
+                    after(&mut self.backend, PtyMoment::Output);
                 }
-                // Queue viewer input (bounded → backpressures the sender).
-                msg = input.recv(), if want_input => {
-                    match msg {
-                        Some(bytes) => {
+                // Queue a producer command (bounded → backpressures the sender).
+                msg = commands.recv(), if want_input => {
+                    match msg.map(Into::into) {
+                        Some(PtyCommand::Write(bytes)) => {
                             if outbound.len() + bytes.len() > OUTBOUND_HARD_CAP {
                                 return Err(outbound_overflow());
                             }
                             outbound.extend(bytes);
                         }
-                        None => input_open = false, // input channel closed; stop polling it
+                        // Encoded HERE against the LIVE mode flags (§7.5).
+                        Some(PtyCommand::Key(event)) => {
+                            let bytes = encode(&event, self.backend.mode_flags(), opts);
+                            if outbound.len() + bytes.len() > OUTBOUND_HARD_CAP {
+                                return Err(outbound_overflow());
+                            }
+                            outbound.extend(bytes);
+                        }
+                        Some(PtyCommand::Paste(text)) => {
+                            let bytes =
+                                wrap_paste(&text, self.backend.mode_flags().bracketed_paste);
+                            if outbound.len() + bytes.len() > OUTBOUND_HARD_CAP {
+                                return Err(outbound_overflow());
+                            }
+                            outbound.extend(bytes);
+                        }
+                        Some(PtyCommand::Resize { cols, rows }) => {
+                            // Non-fatal by design: the grid still resizes and the
+                            // fan-out stays coherent; the child merely misses its
+                            // SIGWINCH (and a non-PTY test fd has no winsize).
+                            if let Err(e) =
+                                set_winsize(self.master.get_ref().as_raw_fd(), cols, rows)
+                            {
+                                tracing::warn!(error = %e, "TIOCSWINSZ failed; resizing engine only");
+                            }
+                            self.backend.resize(cols, rows);
+                            after(&mut self.backend, PtyMoment::Resized);
+                        }
+                        None => input_open = false, // command channel closed; stop polling it
                     }
                 }
             }
@@ -280,9 +368,9 @@ mod tests {
     #[tokio::test]
     async fn device_query_response_is_written_back_to_the_master() {
         let (master, mut child) = pty_like_pair();
-        let (_tx, rx) = mpsc::channel(8);
+        let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
-        let handle = tokio::spawn(io.run(rx));
+        let handle = tokio::spawn(io.run(rx, EncodeOptions::default(), |_, _| {}));
 
         // The "program" emits a query → PtyIo feeds it → writes the response back.
         child.write_all(b"QUERY").await.unwrap();
@@ -299,9 +387,11 @@ mod tests {
         let (master, mut child) = pty_like_pair();
         let (tx, rx) = mpsc::channel(8);
         let io = PtyIo::new(master, EchoQueryBackend { fed: Vec::new() }).unwrap();
-        let handle = tokio::spawn(io.run(rx));
+        let handle = tokio::spawn(io.run(rx, EncodeOptions::default(), |_, _| {}));
 
-        tx.send(b"hello-from-viewer".to_vec()).await.unwrap();
+        tx.send(PtyCommand::Write(b"hello-from-viewer".to_vec()))
+            .await
+            .unwrap();
         let mut buf = [0u8; 32];
         let n = child.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello-from-viewer");
@@ -323,10 +413,12 @@ mod tests {
         let handle = tokio::spawn(
             PtyIo::new(master, Vt100Backend::new(80, 24, 64))
                 .unwrap()
-                .run(rx),
+                .run(rx, EncodeOptions::default(), |_, _| {}),
         );
 
-        tx.send(vec![b'z'; 2_000_000]).await.unwrap(); // child will never read this
+        tx.send(PtyCommand::Write(vec![b'z'; 2_000_000])) // child will never read this
+            .await
+            .unwrap();
 
         let big = vec![b'o'; 1_000_000];
         tokio::time::timeout(std::time::Duration::from_secs(10), child.write_all(&big))
@@ -344,8 +436,12 @@ mod tests {
         // A child that emits output (→ flooded responses) but never reads its input
         // must not grow `outbound` unboundedly: past the hard cap, run errors out.
         let (master, mut child) = pty_like_pair();
-        let (_tx, rx) = mpsc::channel(8);
-        let handle = tokio::spawn(PtyIo::new(master, FloodBackend).unwrap().run(rx));
+        let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
+        let handle = tokio::spawn(PtyIo::new(master, FloodBackend).unwrap().run(
+            rx,
+            EncodeOptions::default(),
+            |_, _| {},
+        ));
         child.write_all(b"x").await.unwrap(); // one feed → response > hard cap
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
             .await
@@ -367,9 +463,12 @@ mod tests {
             let mut slave = std::fs::File::from(pty.slave);
             slave.write_all(b"hi").unwrap();
         }
-        let (_tx, rx) = mpsc::channel(8);
+        let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         let io = PtyIo::new(pty.master, Vt100Backend::new(80, 24, 64)).unwrap();
-        let mut outcome = io.run(rx).await.expect("EIO/EOF must be a clean exit");
+        let mut outcome = io
+            .run(rx, EncodeOptions::default(), |_, _| {})
+            .await
+            .expect("EIO/EOF must be a clean exit");
         let snap = outcome.backend.snapshot();
         assert_eq!(snap.cells[0].glyph, "h", "buffered output reached the grid");
         assert_eq!(snap.cells[1].glyph, "i");
@@ -378,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn program_output_updates_the_backend_grid() {
         let (master, child) = pty_like_pair();
-        let (_tx, rx) = mpsc::channel(8);
+        let (_tx, rx) = mpsc::channel::<PtyCommand>(8);
         // Write the program output then close the child end (buffered for the master).
         let mut child_std = child.into_std().unwrap();
         {
@@ -388,7 +487,10 @@ mod tests {
         drop(child_std); // close → master will EOF after draining "Hello"
 
         let io = PtyIo::new(master, Vt100Backend::new(80, 24, 64)).unwrap();
-        let mut outcome = io.run(rx).await.unwrap();
+        let mut outcome = io
+            .run(rx, EncodeOptions::default(), |_, _| {})
+            .await
+            .unwrap();
 
         let snap = outcome.backend.snapshot();
         let row0: String = (0..5)

@@ -152,6 +152,14 @@ pub(crate) mod testutil {
     }
 }
 
+// The screen producer (M7 line 115): the PTY->VtEngine->ScreenWatch loop the M5
+// ViewerHub was built against — consumes the hub's HubCommand channel straight
+// through PtyIo::run (live-mode-flag encoding, resize), publishes a fresh
+// ScreenState per grid-changing step; the terminal exited state is published by
+// the daemon glue post-reap (publish_final) so grid+code stay atomic.
+#[cfg(unix)]
+pub mod producer;
+
 // The async status driver (M7 line 115): the per-instance run-loop over the M6
 // seam — drains the line-106 listener channel into the line-110 engine, arms one
 // sleep per state-derived deadline (settle/STARTING/stall), learns of the reap
