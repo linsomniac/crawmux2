@@ -133,6 +133,13 @@ pub struct RunningSession {
     /// the program is generic. The StatusEngine (M6 L108) enforces hook events'
     /// `session_id` against this; `None` degrades that instance to `UNKNOWN`.
     pub expected_session_id: Option<String>,
+    /// The per-spawn `CRAWMUX_STATUS_TOKEN` exported to this Claude child (§8.6 /
+    /// §13), retained so the StatusEngine (M6 L108,
+    /// [`crate::status_attribution::Attribution`]) can validate each hook event's
+    /// token against the live spawn token. `None` for a generic (no-status) program.
+    /// Together with [`Self::expected_session_id`] these are the two §8.6 validation
+    /// inputs the engine is constructed from.
+    pub status_token: Option<StatusToken>,
 }
 
 /// Why a launch failed.
@@ -376,6 +383,10 @@ pub async fn launch<C: CoordinatorClient>(
     // Success: disarm the cleanup and reclaim the child.
     let child = cleanup.commit().expect("child was tracked before register");
     let status_path = status_listener.as_ref().map(|_| status_path);
+    // Retain the per-spawn token (§8.6) so the StatusEngine (L108) can validate hook
+    // events' tokens against it. Only borrowed by `child_env` above, so it is still
+    // owned here; `None` for a generic program (which binds no status socket).
+    let status_token = status_env.as_ref().map(|e| e.token.clone());
     Ok(RunningSession {
         instance_id,
         master,
@@ -387,6 +398,7 @@ pub async fn launch<C: CoordinatorClient>(
         attach_path: instance_path,
         status_path,
         expected_session_id,
+        status_token,
     })
 }
 
@@ -531,6 +543,8 @@ mod tests {
         // The instance socket exists (0600); NO status socket (generic program).
         assert!(session.attach_path.exists());
         assert!(session.status_listener.is_none());
+        // No status socket ⇒ no per-spawn token retained (§8.6 inputs are Claude-only).
+        assert!(session.status_token.is_none());
         assert!(!dir
             .path()
             .join(format!("{}.status.sock", session.instance_id))
@@ -601,6 +615,11 @@ mod tests {
             .expected_session_id
             .clone()
             .expect("a session id was injected");
+        // A recognized Claude retains its per-spawn token for §8.6 validation (L108).
+        assert!(
+            session.status_token.is_some(),
+            "claude retains its status token for the StatusEngine"
+        );
 
         // The stub recorded the argv it RECEIVED — it must carry the injection (this
         // catches a regression where the supervisor spawns `spec.args`, not `spawn_args`).
@@ -653,6 +672,12 @@ mod tests {
         assert_eq!(
             session.expected_session_id, None,
             "a skipped injection must leave no expected session id (→ §8.6 degraded)"
+        );
+        // But the token IS still retained: this is exactly the token-only §8.6 input
+        // pairing (Some token + None session_id) that constructs a degraded Attribution.
+        assert!(
+            session.status_token.is_some(),
+            "a skipped injection still binds a status socket + retains its token"
         );
 
         let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");

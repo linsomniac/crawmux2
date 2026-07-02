@@ -113,3 +113,12 @@ pub mod status_listener;
 // the PENDING_IDLE settle window, summary projection and the stall backstop on top.
 #[cfg(unix)]
 pub mod hook_adapter;
+
+// The §8.6 status attribution/validation state machine (M6 line 108): the per-instance
+// gate deciding whether a received `HookEvent` may be trusted — the two enforced drops
+// (per-spawn token, injected `session_id`) + the verbatim-echo fail-safe + the
+// hooks-degraded/token-only posture (UNKNOWN + host-reaped EXITED, HIGH-r8). The
+// line-109 StatusEngine owns the receiver, applies the accepted transition, and
+// projects a degraded instance.
+#[cfg(unix)]
+pub mod status_attribution;

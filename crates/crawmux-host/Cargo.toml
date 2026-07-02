@@ -53,6 +53,11 @@ libc.workspace = true
 # (coord never depends on host, so there is no cycle).
 [target.'cfg(unix)'.dev-dependencies]
 crawmux-coord.workspace = true
+# The §8.6 StatusEngine attribution tests (M6 line 108) install a capturing subscriber to
+# prove the §13 CRITICAL invariant directly — that a token-mismatch / session_id-mismatch
+# diagnostic never logs the raw token or `session_id` value (only a non-reversible
+# fingerprint). Unix-gated because `status_attribution` is `#![cfg(unix)]`.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
