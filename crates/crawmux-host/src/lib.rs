@@ -132,6 +132,26 @@ pub mod status_attribution;
 #[cfg(unix)]
 pub mod status_model;
 
+// Test-only: serializes tests that install a SCOPED tracing subscriber.
+// tracing's max-level hint is process-GLOBAL while `with_default` is
+// thread-local, so two parallel capture tests can race the hint when one
+// drops its subscriber — the other thread's next event short-circuits on the
+// lowered hint before consulting its live thread-local subscriber (an
+// observed real flake: a log site "randomly" not firing under the full
+// suite while passing alone). Every `with_default` capture test takes this.
+#[cfg(all(test, unix))]
+pub(crate) mod testutil {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static CAPTURE: Mutex<()> = Mutex::new(());
+
+    /// Hold for the whole scoped-subscriber section (poison-tolerant: a
+    /// failing capture test must not cascade into the others).
+    pub(crate) fn capture_lock() -> MutexGuard<'static, ()> {
+        CAPTURE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 // The per-instance StatusEngine composition (M6 line 110): §8.4 summary +
 // stall-hint projection over the lines-106..109 seam, the STARTING→UNKNOWN
 // policy (claude timeout / non-claude immediate), and the hooks-degraded

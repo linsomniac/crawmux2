@@ -500,6 +500,9 @@ mod tests {
         const SECRET_SID: &str = "NESTEDsidSENTINEL04"; // a mismatching (nested/echo) session
         const SECRET_DETAIL: &str = "SECRETdetailSENTINEL05"; // host-local detail
 
+        // Serialize with every other scoped-subscriber test (see
+        // crate::testutil::capture_lock — the global max-level-hint race).
+        let _capture_guard = crate::testutil::capture_lock();
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())

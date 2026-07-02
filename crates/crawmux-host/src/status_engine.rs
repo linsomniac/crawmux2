@@ -1438,6 +1438,9 @@ mod tests {
         const SECRET_DETAIL: &str = "SECRETdetailSENTINEL03";
         const SECRET_TOOL: &str = "SECRETtoolSENTINEL04";
 
+        // Serialize with every other scoped-subscriber test (see
+        // crate::testutil::capture_lock — the global max-level-hint race).
+        let _capture_guard = crate::testutil::capture_lock();
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -1614,6 +1617,35 @@ mod tests {
                 StatusSummary::Stalled,
                 Some(StallHint::Stalled)
             ))
+        );
+    }
+
+    #[test]
+    fn re_entering_working_arms_the_stall_clock_at_the_re_entry_instant() {
+        // Working -> WaitingInput -> (post-approval activity) -> Working, and
+        // Working -> PendingIdle -> (window-canceling activity) -> Working:
+        // both re-entries arm a FRESH clock at the re-entry instant (the prior
+        // clock was torn down on leaving WORKING).
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(30);
+        let mut e = working_engine(t0);
+        let _ = e.on_event(&permission_event(Some("Bash")), t0);
+        assert_eq!(e.stall_deadline(), None, "not WORKING while waiting");
+        let _ = e.on_event(&event("PreToolUse", None), t1);
+        assert_eq!(
+            e.stall_deadline(),
+            Some(t1 + STALL),
+            "fresh clock at re-entry"
+        );
+
+        let mut e = working_engine(t0);
+        let _ = e.on_event(&event("Stop", None), t0);
+        assert_eq!(e.stall_deadline(), None, "not WORKING while settling");
+        let _ = e.on_event(&event("PostToolUse", None), t1);
+        assert_eq!(
+            e.stall_deadline(),
+            Some(t1 + STALL),
+            "fresh clock after cancel"
         );
     }
 
