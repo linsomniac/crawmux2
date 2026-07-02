@@ -488,11 +488,16 @@ mod tests {
             }
         }
 
-        // Sentinels that must never reach a log line.
-        const SECRET_TOKEN: &str = "SUPERSECRETtoken1234";
-        const EXPECTED_SECRET_TOKEN: &str = "EXPECTEDsecretTOKEN";
-        const SECRET_SID: &str = "SECRETsession-abcd-ef01";
-        const SECRET_DETAIL: &str = "SECRETdetail-rm-rf-slash";
+        // EVERY value that flows through `admit` in this test is a distinct sentinel, so
+        // the absence assertions below prove no site leaks ANY of them — including the
+        // *valid* token and the *expected* UUID on the token-valid legs (not just the
+        // wrong/mismatching ones). None can be a substring of an 8-hex fingerprint, the
+        // "ABCDEFGH" instance id, or the tracing metadata.
+        const WRONG_TOKEN: &str = "WRONGtokenSENTINEL01"; // received-but-invalid (leg a)
+        const VALID_TOKEN: &str = "VALIDtokenSENTINEL02"; // the live spawn token (all legs)
+        const EXPECTED_UUID: &str = "EXPECTEDuuidSENTINEL03"; // the injected --session-id
+        const SECRET_SID: &str = "NESTEDsidSENTINEL04"; // a mismatching (nested/echo) session
+        const SECRET_DETAIL: &str = "SECRETdetailSENTINEL05"; // host-local detail
 
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
@@ -502,70 +507,80 @@ mod tests {
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
-            // An event carrying ALL THREE secrets (token/session_id/detail), so every
-            // diagnostic path is checked against each.
+            // An event carrying ALL THREE secret-bearing fields (token/session_id/detail),
+            // so every diagnostic path is checked against each.
             let secret_event = |token: &str, sid: Option<&str>| HookEvent {
                 detail: Some(SECRET_DETAIL.to_string()),
                 ..event(token, sid)
             };
+            // A gate whose expected token + injected UUID are BOTH sentinels.
+            let sentinel_gate =
+                || Attribution::new(StatusToken::new(VALID_TOKEN), Some(EXPECTED_UUID.into()));
 
-            // (a) token mismatch → WrongToken warn (site 1). The EXPECTED token is a
-            //     secret too, so the diagnostic must reveal neither (only fingerprints).
-            let mut b =
-                Attribution::new(StatusToken::new(EXPECTED_SECRET_TOKEN), Some(UUID.into()));
+            // (a) token mismatch → WrongToken warn (site 1). Both the received token AND
+            //     the expected token are sentinels — the diagnostic must reveal neither
+            //     (only their fingerprints).
+            let mut a = sentinel_gate();
             assert_eq!(
-                b.admit(&secret_event(SECRET_TOKEN, Some(SECRET_SID))),
+                a.admit(&secret_event(WRONG_TOKEN, Some(SECRET_SID))),
                 Admission::WrongToken
             );
 
-            // (b) verbatim-echo break → EchoMismatchDegraded warn (site 3).
-            let mut a = gate();
+            // (b) verbatim-echo break → EchoMismatchDegraded warn (site 3). Token valid.
+            let mut b = sentinel_gate();
             assert_eq!(
-                a.admit(&secret_event(TOKEN, Some(SECRET_SID))),
+                b.admit(&secret_event(VALID_TOKEN, Some(SECRET_SID))),
                 Admission::EchoMismatchDegraded
             );
 
-            // (c) nested-session drop → SessionMismatch debug (site 4): establish, then a
-            //     secret-session nested event.
-            let mut c = gate();
-            assert_eq!(c.admit(&event(TOKEN, Some(UUID))), Admission::Accept);
+            // (c) nested-session drop → SessionMismatch debug (site 4): establish with the
+            //     matching (sentinel) UUID — the establishing Accept is silent — then a
+            //     token-valid, secret-session nested event.
+            let mut c = sentinel_gate();
             assert_eq!(
-                c.admit(&secret_event(TOKEN, Some(SECRET_SID))),
+                c.admit(&secret_event(VALID_TOKEN, Some(EXPECTED_UUID))),
+                Admission::Accept
+            );
+            assert_eq!(
+                c.admit(&secret_event(VALID_TOKEN, Some(SECRET_SID))),
                 Admission::SessionMismatch
             );
 
             // (d) token-only degraded steady-state → Degraded trace (site 2): the
             //     highest-frequency line (fires on EVERY token-valid event in degraded
             //     mode over a secret-bearing event — the whole HIGH-r8 posture).
-            let mut d = Attribution::new(StatusToken::new(TOKEN), None);
+            let mut d = Attribution::new(StatusToken::new(VALID_TOKEN), None);
             assert_eq!(
-                d.admit(&secret_event(TOKEN, Some(SECRET_SID))),
+                d.admit(&secret_event(VALID_TOKEN, Some(SECRET_SID))),
                 Admission::Degraded
             );
         });
 
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            !out.contains(SECRET_TOKEN) && !out.contains(EXPECTED_SECRET_TOKEN),
-            "a raw token must never be logged: {out}"
-        );
-        assert!(
-            !out.contains(SECRET_SID),
-            "a raw session_id value must never be logged: {out}"
-        );
-        assert!(
-            !out.contains(SECRET_DETAIL),
-            "a raw detail must never be logged: {out}"
-        );
-        // The safe diagnostics ARE present: the non-secret instance id and a
-        // non-reversible token fingerprint on the token-mismatch line.
+        // No raw token (valid OR invalid), no session_id (expected OR mismatching), no
+        // detail — across all four sites.
+        for secret in [
+            WRONG_TOKEN,
+            VALID_TOKEN,
+            EXPECTED_UUID,
+            SECRET_SID,
+            SECRET_DETAIL,
+        ] {
+            assert!(
+                !out.contains(secret),
+                "a raw secret leaked ({secret}): {out}"
+            );
+        }
+        // The safe diagnostics ARE present: the non-secret instance id and non-reversible
+        // token fingerprints (both the received and the expected token) on the mismatch line.
         assert!(
             out.contains("ABCDEFGH"),
             "the non-secret instance id is logged"
         );
         assert!(
-            out.contains(&StatusToken::new(SECRET_TOKEN).fingerprint()),
-            "the received token's fingerprint identifies it without revealing it"
+            out.contains(&StatusToken::new(WRONG_TOKEN).fingerprint())
+                && out.contains(&StatusToken::new(VALID_TOKEN).fingerprint()),
+            "both tokens are identified by fingerprint, not by value: {out}"
         );
     }
 }
