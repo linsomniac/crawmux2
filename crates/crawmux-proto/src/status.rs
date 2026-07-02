@@ -125,6 +125,14 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_version_is_pinned_at_v2() {
+        // v2 = HookEvent.tool_name appended. A revert would re-classify an
+        // old v1 reporter's frame as a malformed Body error instead of the
+        // logged VersionSkew the SS9.4 diagnostics distinguish.
+        assert_eq!(STATUS_FRAME_VERSION, 2);
+    }
+
+    #[test]
     fn status_frame_round_trips() {
         let event = sample();
         let frame = encode_status_frame(&event).unwrap();

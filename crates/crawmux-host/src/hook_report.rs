@@ -522,6 +522,26 @@ mod tests {
     }
 
     #[test]
+    fn build_event_carries_the_separate_tool_name_through() {
+        // The frame-v2 pass-through: Extracted.tool_name must land on
+        // HookEvent.tool_name (the SS8.4 tail source) - not be dropped.
+        let env = Env {
+            sock: "/run/x/ABCDEFGH.status.sock".into(),
+            instance_id: "ABCDEFGH".into(),
+            token: "tok".into(),
+        };
+        let ex = Extracted {
+            session_id: Some("sid".into()),
+            event_name: Some("Notification".into()),
+            subtype: Some("permission_prompt".into()),
+            detail: Some("Bash: Allow?".into()),
+            tool_name: Some("Bash".into()),
+        };
+        let ev = build_event(&env, ex, 7).expect("event");
+        assert_eq!(ev.tool_name.as_deref(), Some("Bash"));
+    }
+
+    #[test]
     fn extract_sanitizes_and_caps_the_separate_tool_name() {
         // Escape bytes are stripped and the transport cap applies; an
         // empty-after-sanitizing tool_name becomes None (like detail).

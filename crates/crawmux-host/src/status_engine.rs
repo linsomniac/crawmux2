@@ -93,10 +93,12 @@
 
 #![cfg(unix)]
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use crawmux_core::hook::{HookEvent, StatusToken};
 use crawmux_core::ids::InstanceId;
+use crawmux_core::sanitize::sanitize_to_printable;
 use crawmux_core::status::{Status, StatusSummary, SummaryTail};
 use crawmux_core::wire::StallHint;
 
@@ -104,11 +106,18 @@ use crate::hook_adapter::HookTransition;
 use crate::status_attribution::{Admission, Attribution};
 use crate::status_model::{ModelState, StatusModel, WaitKind};
 
+/// Cap for hook-JSON-derived labels in the §8.2 unknown-event log line
+/// (mirrors the `Redact` impl's label cap).
+const LOG_LABEL_CAP: usize = 64;
+
 /// Everything a per-instance engine is constructed from. The token/UUID pair
 /// comes from the supervisor's `RunningSession` (`status_token`,
 /// `expected_session_id`); the windows from `Config` (`pending_idle_settle()`,
 /// `starting_timeout_claude()` — already `None` when disabled).
-#[derive(Debug)]
+///
+/// `Debug` is hand-written and §13-safe (see below): the token self-redacts,
+/// and the injected UUID renders presence-only — a stray
+/// `tracing::debug!(?params)` in the M7 driver must not leak either.
 pub struct EngineParams {
     /// The instance this engine models (log context; public metadata).
     pub instance: InstanceId,
@@ -126,6 +135,24 @@ pub struct EngineParams {
     pub starting_timeout: Option<Duration>,
     /// When the child was spawned — the STARTING deadline base.
     pub spawned_at: Instant,
+}
+
+impl fmt::Debug for EngineParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // §13 (mirrors RunningSession): the token's own Debug redacts; the
+        // injected --session-id UUID value must never render — presence only.
+        f.debug_struct("EngineParams")
+            .field("instance", &self.instance)
+            .field("status_token", &self.status_token)
+            .field(
+                "expected_session_id",
+                &self.expected_session_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field("settle", &self.settle)
+            .field("starting_timeout", &self.starting_timeout)
+            .field("spawned_at", &self.spawned_at)
+            .finish()
+    }
 }
 
 /// One wire-bound status change: the payload of a `HostToCoord::StatusUpdate`
@@ -234,6 +261,7 @@ impl InstanceStatusEngine {
     /// One received, decoded `HookEvent` (from the line-106 listener). Gates it
     /// through the §8.6 [`Attribution`], applies an admitted transition under
     /// the line-109 precedence, and updates the projection state.
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
     pub fn on_event(&mut self, ev: &HookEvent, now: Instant) -> Option<StatusEmission> {
         let Some(attribution) = &mut self.attribution else {
             // No hook status was set up for this spawn, so nothing may report
@@ -252,6 +280,21 @@ impl InstanceStatusEngine {
                 // cleanly (§8.1).
                 self.hooks_silent = false;
                 let transition = HookTransition::from_event(ev);
+                if transition == HookTransition::Unknown {
+                    // §8.2: "any unknown/future event → logged; no state
+                    // change" — the log obligation both upstream layers
+                    // deferred here. Routing metadata only (§13), sanitized
+                    // like the Redact impl since it comes from the hook JSON.
+                    tracing::info!(
+                        instance = %self.instance,
+                        event = %sanitize_to_printable(&ev.event_name, LOG_LABEL_CAP),
+                        subtype = %ev.subtype.as_deref().map_or_else(
+                            || "absent".to_string(),
+                            |s| sanitize_to_printable(s, LOG_LABEL_CAP),
+                        ),
+                        "unrecognized hook event; no state change (§8.2 forward-compat)"
+                    );
+                }
                 if transition == HookTransition::AwaitingPermission {
                     // The §8.4 tail: the ONLY instance-derived text the engine
                     // touches, and only through the sanitizer. Updated on every
@@ -261,14 +304,35 @@ impl InstanceStatusEngine {
                 let before = self.model.state();
                 self.model.apply(transition, now);
                 let changed = self.model.state() != before;
+                // AIDEV-NOTE(M6 L110): the soft `denied` note (D28) clears on
+                // genuine continuation — a Working event, an answered
+                // elicitation (both refresh the model's activity clock), or any
+                // state change. It deliberately SURVIVES an idle_prompt
+                // (ActivityRefreshOnly): an idle nudge is evidence OF idleness,
+                // not of the denial being overcome, and hiding the badge there
+                // would hide *why* the session sits quiet (needs-attention
+                // preference, §8.2/§8.4).
                 match transition {
                     HookTransition::Denied => self.soft_denied = true,
-                    HookTransition::Working => self.soft_denied = false,
+                    HookTransition::Working | HookTransition::ElicitationAnswered => {
+                        self.soft_denied = false;
+                    }
                     _ if changed => self.soft_denied = false,
                     _ => {}
                 }
                 if before == ModelState::Idle && changed {
                     self.idle_errored = false;
+                }
+                // A late StopFailure landing on an already-settled IDLE: the
+                // model deliberately stays Idle (no wire flap, line 109), but
+                // the error annotation must not be lost — annotate in place
+                // and let the triple diff emit (Idle, error, Error) (§8.4;
+                // sticky like the in-window memory, needs-attention).
+                if transition == HookTransition::TurnEndedError
+                    && before == ModelState::Idle
+                    && self.model.state() == ModelState::Idle
+                {
+                    self.idle_errored = true;
                 }
                 if !self.model.pending_permission() {
                     self.permission_tool = None;
@@ -294,6 +358,7 @@ impl InstanceStatusEngine {
     /// `StopFailure` (§8.4).
     ///
     /// [`settle_deadline`]: Self::settle_deadline
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
     pub fn on_settle_elapsed(&mut self, now: Instant) -> Option<StatusEmission> {
         if let Some(settled) = self.model.settle_if_elapsed(now) {
             self.idle_errored = settled.errored;
@@ -306,6 +371,7 @@ impl InstanceStatusEngine {
     /// nothing was ever admitted. A stale/early wake is a no-op.
     ///
     /// [`starting_deadline`]: Self::starting_deadline
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
     pub fn on_starting_elapsed(&mut self, now: Instant) -> Option<StatusEmission> {
         if self.model.state() == ModelState::Starting {
             if let Some(deadline) = self.starting_deadline {
@@ -329,6 +395,7 @@ impl InstanceStatusEngine {
     /// The host reaped the child (§4.5): the one authoritative `EXITED`, in
     /// every posture (HIGH-r8). The driver attaches the reap's
     /// `exit_code`/`exit_reason` to the resulting `StatusUpdate`.
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
     pub fn on_process_exited(&mut self) -> Option<StatusEmission> {
         self.model.on_process_exited();
         self.idle_errored = false;
@@ -340,6 +407,7 @@ impl InstanceStatusEngine {
     /// The first call after construction returns the initial
     /// `STARTING`/`UNKNOWN` emission. Every `on_*` method already returns this;
     /// calling it again right after is `None`.
+    #[must_use = "a dropped StatusEmission is permanently lost - the change diff has already advanced"]
     pub fn pending_emission(&mut self) -> Option<StatusEmission> {
         let triple = (
             self.model.wire_status(),
@@ -425,10 +493,15 @@ impl InstanceStatusEngine {
     }
 
     /// The pending STARTING→UNKNOWN deadline, for arming the driver's sleep.
-    /// `None` when disabled, already fired, or on an immediate-flip posture.
+    /// State-derived like [`settle_deadline`](Self::settle_deadline): `None`
+    /// when disabled, already fired, on an immediate-flip posture, **or once
+    /// the state has left `STARTING`** (a hook arrived / the child exited) —
+    /// so a driver loop that re-arms from this accessor never spins on a
+    /// stale past deadline.
     #[must_use]
     pub fn starting_deadline(&self) -> Option<Instant> {
         self.starting_deadline
+            .filter(|_| self.model.state() == ModelState::Starting)
     }
 
     /// Whether this instance is in the sticky hooks-degraded posture (§8.6).
@@ -987,5 +1060,332 @@ mod tests {
         let _ = e.on_event(&event("Stop", None), t0);
         assert_eq!(e.settle_deadline(), Some(t0 + SETTLE));
         assert!(!e.is_working(), "settling, not stalled (L111 gate)");
+    }
+
+    #[test]
+    fn starting_deadline_disarms_once_the_state_leaves_starting() {
+        // State-derived like settle_deadline: a driver loop that re-arms its
+        // sleep from the accessor must never spin on a stale past deadline.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        assert_eq!(e.starting_deadline(), Some(t0 + STARTING_TIMEOUT));
+
+        let _ = e.on_event(&event("SessionStart", None), t0);
+        assert_eq!(e.starting_deadline(), None, "left STARTING via a hook");
+
+        // And via the reap, straight out of STARTING.
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_process_exited();
+        assert_eq!(e.starting_deadline(), None, "left STARTING via the reap");
+    }
+
+    #[test]
+    fn engine_params_debug_never_renders_the_uuid_or_token() {
+        // §13 (the RunningSession precedent): a stray tracing::debug!(?params)
+        // in the M7 driver must not leak the injected UUID or the token.
+        let params = EngineParams {
+            instance: id(),
+            status_token: Some(StatusToken::new("SECRETtokenSENTINEL")),
+            expected_session_id: Some("SECRETuuidSENTINEL".to_string()),
+            settle: SETTLE,
+            starting_timeout: Some(STARTING_TIMEOUT),
+            spawned_at: Instant::now(),
+        };
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("SECRETtokenSENTINEL"), "{dbg}");
+        assert!(!dbg.contains("SECRETuuidSENTINEL"), "{dbg}");
+        assert!(dbg.contains("redacted"), "{dbg}");
+        assert!(dbg.contains("ABCDEFGH"), "instance id is public: {dbg}");
+    }
+
+    #[test]
+    fn clearing_the_hooks_silent_diagnostic_is_itself_wire_visible() {
+        // The §8.1 diagnostic is REVERSIBLE: the first admitted event clears
+        // it, and the clearing must reach the wire even when the model state
+        // does not change (summary HooksDegraded -> Unknown, hint dropped).
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_starting_elapsed(t0 + STARTING_TIMEOUT);
+
+        assert_eq!(
+            e.on_event(&event("SubagentStop", None), t0 + STARTING_TIMEOUT),
+            Some(emit(Status::Unknown, StatusSummary::Unknown, None)),
+            "hooks fire after all - the degraded badge drops immediately"
+        );
+    }
+
+    #[test]
+    fn the_denied_note_clears_on_a_state_change() {
+        // Denied -> a permission prompt (state change) -> Stop resolving it:
+        // the provisional WORKING must NOT resurrect the stale denied note.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        let _ = e.on_event(&event("PermissionDenied", None), t0);
+        let _ = e.on_event(&permission_event(Some("Bash")), t0);
+        assert_eq!(
+            e.on_event(&event("Stop", None), t0),
+            Some(emit(Status::Working, StatusSummary::Working, None)),
+            "not (Working, Denied, Denied): the note died with the state change"
+        );
+    }
+
+    #[test]
+    fn the_denied_note_clears_on_an_answered_elicitation() {
+        // An answered elicitation is genuine continuation (it refreshes the
+        // activity clock), so the denial stretch is over - even though the
+        // model state (Working) does not change.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        let _ = e.on_event(&event("PermissionDenied", None), t0);
+        assert_eq!(
+            e.on_event(&event("ElicitationResult", None), t0),
+            Some(emit(Status::Working, StatusSummary::Working, None))
+        );
+    }
+
+    #[test]
+    fn the_denied_note_survives_an_idle_prompt() {
+        // Deliberate (see the AIDEV-NOTE): an idle nudge is evidence OF
+        // idleness, not of the denial being overcome - the badge stays so the
+        // operator can see WHY the session sits quiet.
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(10);
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        let _ = e.on_event(&event("PermissionDenied", None), t0);
+
+        assert_eq!(
+            e.on_event(&event("Notification", Some("idle_prompt")), t1),
+            None,
+            "refresh only - the (Working, Denied, Denied) triple is unchanged"
+        );
+        assert_eq!(e.last_activity_at(), Some(t1), "the refresh leg still ran");
+        assert_eq!(
+            e.pending_emission(),
+            None,
+            "and the triple really is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_denial_outside_working_carries_no_hint() {
+        // D28 scopes `denied` to a still-WORKING session: a denial arriving
+        // during STARTING must not surface attention_reason=denied.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        assert_eq!(e.on_event(&event("PermissionDenied", None), t0), None);
+        assert_eq!(e.wire_status(), Status::Starting);
+    }
+
+    #[test]
+    fn dropped_events_do_not_suppress_the_hooks_silent_diagnostic() {
+        // §8.1 counts ADMITTED events only: wrong-token noise or a nested
+        // Claude's rejected reports must not mask "hooks not firing".
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+
+        let wrong = HookEvent {
+            token: StatusToken::new("not-the-live-token"),
+            ..event("SessionStart", None)
+        };
+        assert_eq!(e.on_event(&wrong, t0), None);
+        let nested = HookEvent {
+            session_id: Some(NESTED_UUID.to_string()),
+            ..event("UserPromptSubmit", None)
+        };
+        // NB: the first token-valid mismatch is the echo fail-safe - use a
+        // wrong-token second event instead to keep the gate in AwaitingFirst.
+        let wrong2 = HookEvent {
+            token: StatusToken::new("still-not-the-live-token"),
+            ..nested
+        };
+        assert_eq!(e.on_event(&wrong2, t0), None);
+
+        assert_eq!(
+            e.on_starting_elapsed(t0 + STARTING_TIMEOUT),
+            Some(emit(
+                Status::Unknown,
+                StatusSummary::HooksDegraded,
+                Some(StallHint::Degraded)
+            ))
+        );
+    }
+
+    #[test]
+    fn a_tail_less_prompt_directly_after_a_tooled_prompt_clears_the_tail() {
+        // No interposed Stop: the raise itself must overwrite the stale tool.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&permission_event(Some("Bash")), t0);
+        assert_eq!(
+            e.on_event(&permission_event(None), t0),
+            Some(emit(
+                Status::WaitingInput,
+                StatusSummary::AwaitingPermission { tool: None },
+                None
+            ))
+        );
+    }
+
+    #[test]
+    fn a_late_stop_failure_on_a_settled_idle_annotates_the_error_in_place() {
+        // The model deliberately stays Idle (no wire flap), but the error must
+        // not be lost: the engine annotates in place and the diff emits it.
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&event("UserPromptSubmit", None), t0);
+        let _ = e.on_event(&event("Stop", None), t0);
+        assert_eq!(
+            e.on_settle_elapsed(t0 + SETTLE),
+            Some(emit(Status::Idle, StatusSummary::Idle, None))
+        );
+
+        assert_eq!(
+            e.on_event(&event("StopFailure", None), t0 + SETTLE),
+            Some(emit(
+                Status::Idle,
+                StatusSummary::Error,
+                Some(StallHint::Error)
+            ))
+        );
+        // Sticky (needs-attention): a later duplicate clean Stop at IDLE does
+        // not un-annotate.
+        assert_eq!(e.on_event(&event("Stop", None), t0 + SETTLE), None);
+    }
+
+    #[test]
+    fn an_unknown_event_is_admitted_but_changes_nothing() {
+        // §8.2 forward-compat: logged (see the capture test), no state change,
+        // no emission, no tail/flag disturbance - but it DOES count as
+        // admitted (it clears/precludes the hooks-silent diagnostic).
+        let t0 = Instant::now();
+        let mut e = engine(t0);
+        let _ = e.pending_emission();
+        let _ = e.on_event(&permission_event(Some("Bash")), t0);
+
+        assert_eq!(e.on_event(&event("SomeFutureEvent", None), t0), None);
+        assert_eq!(e.wire_status(), Status::WaitingInput);
+        assert_eq!(
+            e.pending_emission(),
+            None,
+            "tail and flags undisturbed by the unknown event"
+        );
+    }
+
+    #[test]
+    fn diagnostics_never_log_secrets() {
+        // §13 capture guard over the engine's log sites (the L108 pattern):
+        // the skip-path construction warn, the no-hook-status drop warn (with
+        // the full secret-bearing event in scope), the hooks-silent warn, and
+        // the §8.2 unknown-event info. Every secret-bearing value in play is a
+        // distinct sentinel; none may reach the captured output.
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = Writer;
+            fn make_writer(&'a self) -> Writer {
+                Writer(self.0.clone())
+            }
+        }
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Writer {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const VALID_TOKEN: &str = "VALIDtokenSENTINEL01";
+        const EXPECTED_UUID: &str = "EXPECTEDuuidSENTINEL02";
+        const SECRET_DETAIL: &str = "SECRETdetailSENTINEL03";
+        const SECRET_TOOL: &str = "SECRETtoolSENTINEL04";
+
+        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let secret_event = |name: &str| HookEvent {
+                instance_id: id(),
+                token: StatusToken::new(VALID_TOKEN),
+                session_id: Some(EXPECTED_UUID.to_string()),
+                event_name: name.to_string(),
+                subtype: None,
+                detail: Some(SECRET_DETAIL.to_string()),
+                ts: 0,
+                tool_name: Some(SECRET_TOOL.to_string()),
+            };
+            let t0 = Instant::now();
+
+            // Site 1: the §4.4 skip-path construction warn.
+            let mut skip = InstanceStatusEngine::new(EngineParams {
+                instance: id(),
+                status_token: Some(StatusToken::new(VALID_TOKEN)),
+                expected_session_id: None,
+                settle: SETTLE,
+                starting_timeout: Some(STARTING_TIMEOUT),
+                spawned_at: t0,
+            });
+            let _ = skip.pending_emission();
+            let _ = skip.on_event(&secret_event("Stop"), t0);
+
+            // Site 2: the no-hook-status drop warn (full secret event in scope).
+            let mut none = InstanceStatusEngine::new(EngineParams {
+                instance: id(),
+                status_token: None,
+                expected_session_id: None,
+                settle: SETTLE,
+                starting_timeout: Some(STARTING_TIMEOUT),
+                spawned_at: t0,
+            });
+            let _ = none.pending_emission();
+            let _ = none.on_event(&secret_event("Stop"), t0);
+
+            // Sites 3+4: the hooks-silent warn, then the unknown-event info on
+            // an engine whose expected UUID is the sentinel.
+            let mut normal = InstanceStatusEngine::new(EngineParams {
+                instance: id(),
+                status_token: Some(StatusToken::new(VALID_TOKEN)),
+                expected_session_id: Some(EXPECTED_UUID.to_string()),
+                settle: SETTLE,
+                starting_timeout: Some(STARTING_TIMEOUT),
+                spawned_at: t0,
+            });
+            let _ = normal.pending_emission();
+            let _ = normal.on_starting_elapsed(t0 + STARTING_TIMEOUT);
+            let _ = normal.on_event(&secret_event("SomeFutureEvent"), t0);
+        });
+
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.is_empty(), "the log sites must actually have fired");
+        for sentinel in [VALID_TOKEN, EXPECTED_UUID, SECRET_DETAIL, SECRET_TOOL] {
+            assert!(!out.contains(sentinel), "leaked {sentinel}:\n{out}");
+        }
+        assert!(out.contains("ABCDEFGH"), "instance id is the log context");
+        assert!(
+            out.contains("SomeFutureEvent"),
+            "the §8.2 unknown-event log names the event: {out}"
+        );
     }
 }

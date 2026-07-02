@@ -118,6 +118,8 @@ fn injected_reports_a_decodable_frame_and_exits_zero() {
     assert_eq!(ev.instance_id.as_str(), "ABCDEFGH");
     assert_eq!(ev.token.as_str(), "tok-123");
     assert_eq!(ev.detail.as_deref(), Some("Bash: Allow running rm?"));
+    // The frame-v2 field: the tool name rides separately (the §8.4 tail source).
+    assert_eq!(ev.tool_name.as_deref(), Some("Bash"));
 }
 
 #[test]
