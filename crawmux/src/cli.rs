@@ -17,6 +17,7 @@ use std::ffi::OsString;
 
 use crawmux_core::config::Config;
 use crawmux_core::sanitize::sanitize_to_printable;
+use crawmux_core::status::Status;
 use crawmux_core::wire::viewer_coord::{CoordToViewer, InstanceInfo, ViewerToCoord};
 use crawmux_core::wire::ReqId;
 use crawmux_proto::CodecId;
@@ -63,6 +64,11 @@ fn resolve<'a>(
 ) -> Result<&'a InstanceInfo, ResolveError> {
     // Optional reserved `host_id:name|id` — the left side filters by host (id or
     // label) in single-host v1; everything after the first ':' is the selector.
+    // AIDEV-NOTE(§11.3): this `split_once(':')` means a NAME containing ':' would
+    // mis-split (the part before ':' treated as a host filter). Not a concern for
+    // the `<program>-<id>` default (basenames carry no colon), and `--name` is a
+    // later flag (line 118); the id path always remains a colon-free fallback. If
+    // `--name` ever allows ':', only split when the left side matches a known host.
     let (host_filter, sel) = match selector.split_once(':') {
         Some((h, s)) => (Some(h), s),
         None => (None, selector),
@@ -294,17 +300,25 @@ pub fn cmd_kill(rest: &[OsString]) -> i32 {
                 return 1;
             }
         };
-        let (host_id, instance_id, name) = match resolve(&instances, &selector) {
-            Ok(info) => (
-                info.host_id,
-                info.instance_id.clone(),
-                sanitize_to_printable(&info.name, NAME_CAP),
-            ),
+        let info = match resolve(&instances, &selector) {
+            Ok(info) => info,
             Err(e) => {
                 report_resolve_error(&selector, &e);
                 return 1;
             }
         };
+        let name = sanitize_to_printable(&info.name, NAME_CAP);
+        // Killing an already-EXITED (lingering) instance is a Coordinator no-op
+        // (§11.4) — say so plainly rather than the misleading "terminating".
+        if info.status == Status::Exited {
+            let code = info
+                .exit_code
+                .map(|c| format!(" (code {c})"))
+                .unwrap_or_default();
+            println!("kill: {name} already exited{code}; nothing to terminate (dismiss it from the dashboard)");
+            return 0;
+        }
+        let (host_id, instance_id) = (info.host_id, info.instance_id.clone());
         // ...then act on a FRESH connection (Query closed the previous one).
         let mut client = match connect(&config).await {
             Ok(c) => c,
@@ -340,7 +354,9 @@ pub fn cmd_kill(rest: &[OsString]) -> i32 {
                     }
                     eprintln!(
                         "crawmux kill: the Coordinator rejected the request: {}",
-                        message.unwrap_or_else(|| "no reason given".into())
+                        message
+                            .map(|m| sanitize_to_printable(&m, NAME_CAP))
+                            .unwrap_or_else(|| "no reason given".into())
                     );
                     return 1;
                 }
@@ -621,6 +637,19 @@ mod tests {
             Err(ResolveError::NotFound)
         ));
         assert!(matches!(resolve(&rows, ""), Err(ResolveError::NotFound)));
+    }
+
+    #[test]
+    fn a_unique_id_prefix_beats_an_exact_name_on_another_row() {
+        // Row A's id STARTS WITH "ABC"; row B is literally NAMED "ABC". §11.3 orders
+        // the id/prefix match BEFORE the exact name, so "ABC" must resolve to A (the
+        // id row), not B. Pins the precedence a silent id⇄name reorder would break.
+        let rows = [row(ID1, "alpha"), row(ID3, "ABC")]; // ID1="ABC12345", ID3="XYZ99999"
+        assert_eq!(
+            ok(resolve(&rows, "ABC")).instance_id.as_str(),
+            ID1,
+            "the unique id-prefix match wins over an exact name match on another row"
+        );
     }
 
     #[test]

@@ -263,6 +263,15 @@ fn ls_and_kill_resolve_a_running_instance() {
     assert_eq!(mine["name"], serde_json::json!(expect_name));
     assert_eq!(mine["program"], serde_json::json!("sleep"));
 
+    // `ls --history <id>` resolves + fetches history over its own fresh connection
+    // (the two-connection Query pattern — same as kill). Just require it succeeds.
+    let hist = bin(&rt.path, &state, &["ls", "--history", &id]);
+    assert!(
+        hist.status.success(),
+        "ls --history: {}",
+        String::from_utf8_lossy(&hist.stderr)
+    );
+
     // A bogus selector fails to resolve (exit 1, actionable).
     let miss = bin(&rt.path, &state, &["kill", "no-such-thing"]);
     assert_eq!(miss.status.code(), Some(1));
