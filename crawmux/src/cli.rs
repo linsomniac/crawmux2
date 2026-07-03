@@ -203,13 +203,28 @@ async fn query_dashboard(config: &Config) -> Result<Vec<InstanceInfo>, String> {
         .send(&ViewerToCoord::Query)
         .await
         .map_err(|e| format!("query send failed: {e}"))?;
-    loop {
-        match client.recv().await {
-            Ok(Some(CoordToViewer::Dashboard { instances })) => return Ok(instances),
-            Ok(Some(_)) => continue, // tolerate an interleaved delta before the snapshot
-            Ok(None) => return Err("the Coordinator closed the connection before answering".into()),
-            Err(e) => return Err(format!("query read failed: {e}")),
+    // Bound the wait: a Coordinator that accepted the connection but never answers is
+    // WEDGED — report an actionable error rather than hanging the CLI forever (§11.3).
+    let read = async {
+        loop {
+            match client.recv().await {
+                Ok(Some(CoordToViewer::Dashboard { instances })) => return Ok(instances),
+                Ok(Some(_)) => continue, // tolerate an interleaved delta before the snapshot
+                Ok(None) => {
+                    return Err("the Coordinator closed the connection before answering".to_string())
+                }
+                Err(e) => return Err(format!("query read failed: {e}")),
+            }
         }
+    };
+    match tokio::time::timeout(config.query_timeout(), read).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "the Coordinator at {} accepted the connection but did not answer within {:?}; \
+             it may be wedged (take over with `crawmux serve --replace --force`)",
+            config.resolve_runtime_dir().join("coord.sock").display(),
+            config.query_timeout()
+        )),
     }
 }
 

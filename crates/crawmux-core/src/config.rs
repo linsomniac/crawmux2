@@ -138,6 +138,10 @@ pub struct Config {
     // --- coordination ---
     pub reserve_id_ttl_secs: u64,
     pub hello_deadline_secs: u64,
+    /// One-shot Coordinator query deadline (`ls`/`attach`/`kill`/`diag` resolution):
+    /// if the Coordinator accepts the connection but does not answer within this, the
+    /// CLI reports an actionable "wedged Coordinator" error instead of hanging (§11.3).
+    pub query_timeout_secs: u64,
     pub election_attempt_cap: u32,
     pub election_poll_backoff_ms: u64,
 
@@ -200,6 +204,7 @@ impl Default for Config {
 
             reserve_id_ttl_secs: 30,
             hello_deadline_secs: 5,
+            query_timeout_secs: 10,
             election_attempt_cap: 10,
             election_poll_backoff_ms: 500,
 
@@ -541,6 +546,12 @@ impl Config {
     #[must_use]
     pub fn hello_deadline(&self) -> Duration {
         Duration::from_secs(self.hello_deadline_secs)
+    }
+
+    /// The one-shot Coordinator query deadline (§11.3 wedged-Coordinator guard).
+    #[must_use]
+    pub fn query_timeout(&self) -> Duration {
+        Duration::from_secs(self.query_timeout_secs)
     }
     #[must_use]
     pub fn reserve_id_ttl(&self) -> Duration {

@@ -1,4 +1,4 @@
-//! Real-binary `crawmux` CLI integration tests (M7 lines 115/117/118/119/120):
+//! Real-binary `crawmux` CLI integration tests (M7 lines 115/117/118/119/120/122):
 //! the whole subcommand surface end to end against an isolated runtime/state
 //! root — `run` (fork → ReserveId → bind/spawn/register a REAL child → readiness),
 //! `ls`/`kill` (§11.3 resolution), the `run` flag set, `serve`/`init`/`diag`, and
@@ -961,4 +961,188 @@ fn diag_dumps_the_coordinator_state_as_json() {
         libc::kill(coord_pid, libc::SIGTERM);
     }
     wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+}
+
+#[test]
+fn kill_grace_terminates_a_running_instance_via_the_cli() {
+    // The `kill --grace <s>` CLI path (§11.3/§11.4 → the KillGraced wire variant):
+    // resolve → Terminate(grace) → the host tears the child down.
+    let rt = rt_or_skip!("killg");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "600"]);
+    assert!(
+        out.status.success(),
+        "run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    let host_pid = desc.host_pid as i32;
+    let child_pid = desc.child_pid.expect("child") as i32;
+    let mut guard = ProcGuard::default();
+    guard.track(host_pid);
+    guard.track(child_pid);
+    let coord_pid = read_coord_pid(&rt.path).expect("coord pid");
+    guard.track(coord_pid);
+
+    // `kill --grace 1 <id>` → exit 0; the child (sleep, SIGTERM-fatal) is reaped.
+    let k = bin(&rt.path, &state, &["kill", "--grace", "1", &id]);
+    assert!(
+        k.status.success(),
+        "kill --grace exit {:?}: {}",
+        k.status.code(),
+        String::from_utf8_lossy(&k.stderr)
+    );
+    wait_until(
+        || !pid_alive(child_pid),
+        "the child is terminated by kill --grace",
+    );
+
+    unsafe {
+        libc::kill(host_pid, libc::SIGTERM);
+        libc::kill(coord_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+}
+
+#[test]
+fn a_wedged_coordinator_yields_an_actionable_error_not_a_hang() {
+    // A Coordinator socket that ACCEPTS the connection but never completes the Hello
+    // handshake (no HelloAck) is WEDGED — the CLI must return an actionable error
+    // within the bounded deadline, NEVER hang. (The post-handshake query stall is the
+    // §11.3 `query_timeout` production guard; here we exercise the handshake bound.)
+    let rt = rt_or_skip!("wedged");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sock = rt.path.join("coord.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    // Accept-and-hold: never write a HelloAck, so the client's Hello read times out.
+    let accepter = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            match listener.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_secs(8));
+        drop(held);
+    });
+
+    // `ls` connects to the wedged socket (it does NOT auto-start over an existing
+    // socket). A 1 s hello deadline bounds the wait.
+    let out = Command::new(BIN)
+        .args(["ls"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CRAWMUX_RUNTIME_DIR", &rt.path)
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", &state)
+        .env("CRAWMUX_HELLO_DEADLINE_SECS", "1")
+        .env("CRAWMUX_QUERY_TIMEOUT_SECS", "1")
+        .output()
+        .expect("spawn crawmux ls");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a wedged Coordinator is a runtime error (exit 1), not a hang or success"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.to_lowercase().contains("coordinator"),
+        "the error names the Coordinator: {err}"
+    );
+
+    drop(accepter); // detached; the held streams close when it finishes its sleep
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn diag_never_leaks_argv_even_with_persist_argv_on() {
+    // §13 / line 122: `crawmux diag` must never carry argv VALUES — even when
+    // persist_argv is ON (which stores the full argv in the descriptor). The diag JSON
+    // is built from the redaction-safe registry rows, so the argv never reaches it.
+    let rt = rt_or_skip!("diagpa");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Launch with persist_argv=true + a distinctive marker argument. The child is
+    // long-lived (`sh` execs `sleep 600`) but the marker rides in the spawned argv.
+    const MARKER: &str = "SUPERSECRETMARKER";
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--no-attach",
+            "--",
+            "sh",
+            "-c",
+            "exec sleep 600",
+            MARKER,
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CRAWMUX_RUNTIME_DIR", &rt.path)
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", &state)
+        .env("CRAWMUX_PERSIST_ARGV", "true")
+        .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "1")
+        .output()
+        .expect("spawn crawmux run");
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        out.status.success() && !id.is_empty(),
+        "run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut guard = ProcGuard::default();
+    if let Ok(desc) = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))) {
+        guard.track(desc.host_pid as i32);
+        if let Some(c) = desc.child_pid {
+            guard.track(c as i32);
+        }
+    }
+    let coord_pid = read_coord_pid(&rt.path);
+    if let Some(p) = coord_pid {
+        guard.track(p);
+    }
+
+    // The descriptor DID persist the full argv (persist_argv on) — the marker is there.
+    let desc_raw = std::fs::read_to_string(rt.path.join(format!("{id}.json"))).unwrap_or_default();
+    assert!(
+        desc_raw.contains(MARKER),
+        "persist_argv=true stores the full argv in the descriptor (control)"
+    );
+
+    // But `diag` must NOT carry it (nor any argv/token field).
+    let diag = bin(&rt.path, &state, &["diag"]);
+    assert!(
+        diag.status.success(),
+        "diag: {}",
+        String::from_utf8_lossy(&diag.stderr)
+    );
+    let raw = String::from_utf8_lossy(&diag.stdout);
+    assert!(
+        !raw.contains(MARKER),
+        "diag JSON leaked the argv marker under persist_argv=true:\n{raw}"
+    );
+    for forbidden in ["argv", "token", "session_id", "session-id", "detail"] {
+        assert!(
+            !raw.contains(forbidden),
+            "diag JSON leaked {forbidden:?} under persist_argv=true"
+        );
+    }
+
+    if let Some(p) = coord_pid {
+        unsafe {
+            libc::kill(p, libc::SIGTERM);
+        }
+        wait_until(|| !pid_alive(p), "the Coordinator exits on SIGTERM");
+    }
 }
