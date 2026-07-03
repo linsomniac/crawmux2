@@ -1,12 +1,13 @@
-//! M7 line-115 (slice 15a-4) CLI smoke test: the REAL `crawmux run --no-attach`
-//! binary end to end — ensure-Coordinator (auto-start election, a real detached
-//! daemon), fork the host daemon, ReserveId/bind/spawn/register a REAL child,
-//! readiness → the instance id on stdout — against an isolated runtime/state
-//! root, then a clean SIGTERM teardown.
+//! Real-binary `crawmux` CLI integration tests (M7 lines 115/117/118/119/120):
+//! the whole subcommand surface end to end against an isolated runtime/state
+//! root — `run` (fork → ReserveId → bind/spawn/register a REAL child → readiness),
+//! `ls`/`kill` (§11.3 resolution), the `run` flag set, `serve`/`init`/`diag`, and
+//! the **§17 / line-120(i) scalability gate** (`scale_stub_ptys_...`, #[ignore]'d,
+//! ≥50 stub PTYs → bounded crawmux overhead + a responsive dashboard).
 //!
 //! Anchors under a validated `$XDG_RUNTIME_DIR` (the §13 walk refuses 1777
-//! roots); SKIPs when absent/insecure. The auto-started Coordinator is given a
-//! 1-second idle shutdown so nothing outlives the test.
+//! roots); SKIPs when absent/insecure. Auto-started Coordinators get a 1-second
+//! idle shutdown so nothing outlives a test.
 
 #![cfg(unix)]
 
@@ -56,6 +57,20 @@ macro_rules! rt_or_skip {
 
 fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// A process's resident set size (kB) from `/proc/<pid>/status`.
+fn proc_rss_kb(pid: i32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    s.lines().find_map(|l| {
+        l.strip_prefix("VmRSS:")
+            .and_then(|r| r.trim().trim_end_matches("kB").trim().parse().ok())
+    })
+}
+
+/// A process's open-FD count from `/proc/<pid>/fd`.
+fn proc_fd_count(pid: i32) -> Option<usize> {
+    Some(std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count())
 }
 
 /// A panic backstop: SIGKILLs the real detached processes (host daemon, child,
@@ -489,6 +504,116 @@ fn init_installs_checks_and_uninstalls_the_hook_bundle() {
     // `--check` + `--uninstall` are mutually exclusive (clap conflict → exit 2).
     let bad = init(&["--check", "--uninstall"]);
     assert_eq!(bad.status.code(), Some(2));
+}
+
+// The §17 / checklist-line-120(i) scalability gate: ≥50 *stub* PTY sessions,
+// asserting the crawmux OVERHEAD (RSS/FD, EXCLUDING the managed children) is
+// bounded and the dashboard stays responsive. Labeled overhead-only — NOT the
+// real-Claude proof (that is line 120(ii)). #[ignore]'d: heavy (N host daemons +
+// N children + the Coordinator), run deliberately with `--ignored`; the count is
+// $CRAWMUX_SCALE_N (default 50).
+//
+// The ceilings are DEBUG-build figures (a release daemon is smaller; the §17
+// ~30 MB budget is the release target): FDs are a small constant (PTY master +
+// instance socket + coord conn + log + stdio + the two tokio runtimes' epoll/
+// eventfd), so a low ceiling catches an fd leak build-independently; RSS is a
+// generous regression backstop.
+// Measured at N=50 (debug): FD max 17, RSS max ~19 MB. Ceilings sit ~1.4×/~2×
+// above to absorb env/tokio variance while still catching an FD leak or an RSS
+// regression (the §17 release target is ~30 MB; debug already beats it).
+const SCALE_FD_CEILING: usize = 24;
+const SCALE_RSS_CEILING_KB: u64 = 40_000; // 40 MB (debug backstop; ~30 MB release, §17)
+
+#[test]
+#[ignore = "heavy scale gate (§17 / line 120(i)); run with `--ignored` (CRAWMUX_SCALE_N=50)"]
+fn scale_stub_ptys_within_crawmux_overhead_budget() {
+    let rt = rt_or_skip!("scale");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let n: usize = std::env::var("CRAWMUX_SCALE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+
+    let mut guard = ProcGuard::default();
+    let mut host_pids = Vec::with_capacity(n);
+    for i in 0..n {
+        let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "600"]);
+        assert!(
+            out.status.success(),
+            "run #{i} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json")))
+            .unwrap_or_else(|e| panic!("descriptor #{i} ({id}): {e}"));
+        let host_pid = desc.host_pid as i32;
+        guard.track(host_pid);
+        guard.track(desc.child_pid.expect("child") as i32);
+        host_pids.push(host_pid);
+    }
+    let coord_pid = {
+        let m: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(rt.path.join("coord.lock")).expect("lock marker"),
+        )
+        .expect("marker json");
+        m["pid"].as_u64().expect("coord pid") as i32
+    };
+    guard.track(coord_pid);
+
+    // Dashboard responsive: `ls --json` lists all N (retry briefly while the last
+    // registrations settle).
+    let mut listed = 0usize;
+    for _ in 0..40 {
+        let ls = bin(&rt.path, &state, &["ls", "--json"]);
+        if ls.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ls.stdout) {
+                listed = v.as_array().map_or(0, Vec::len);
+                if listed >= n {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(listed, n, "the dashboard lists all {n} instances");
+
+    // Per-host-daemon crawmux overhead (EXCLUDING the sleep children).
+    let (mut total_rss, mut max_rss, mut max_fd) = (0u64, 0u64, 0usize);
+    for &pid in &host_pids {
+        let fds = proc_fd_count(pid).unwrap_or(usize::MAX);
+        assert!(
+            fds <= SCALE_FD_CEILING,
+            "host daemon {pid}: {fds} FDs exceeds the {SCALE_FD_CEILING} constant-FD budget"
+        );
+        let rss = proc_rss_kb(pid).unwrap_or(u64::MAX);
+        assert!(
+            rss <= SCALE_RSS_CEILING_KB,
+            "host daemon {pid}: RSS {rss} kB exceeds the {SCALE_RSS_CEILING_KB} kB budget"
+        );
+        total_rss += rss;
+        max_rss = max_rss.max(rss);
+        max_fd = max_fd.max(fds);
+    }
+    eprintln!(
+        "SCALE GATE (overhead-only, §17 line 120(i)): {n} stub PTYs; per-instance crawmux \
+         RSS avg {} kB / max {max_rss} kB; FD max {max_fd} (ceiling {SCALE_FD_CEILING})",
+        total_rss / n as u64
+    );
+
+    // Teardown: SIGTERM the host daemons + Coordinator; the guard SIGKILLs any
+    // stragglers (incl. the sleep children).
+    for &pid in &host_pids {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    unsafe {
+        libc::kill(coord_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
 }
 
 #[test]
