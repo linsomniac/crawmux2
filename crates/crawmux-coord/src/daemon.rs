@@ -324,6 +324,11 @@ fn spawn_reconciler(ctx: Arc<CoordContext>, runtime_dir: std::path::PathBuf) {
         loop {
             ticker.tick().await; // fires immediately on the first tick → the startup pass
             crate::reconcile::reconcile_pass(&ctx, &runtime_dir, grace).await;
+            // The EXITED linger-timer sweep (§11.4, line 121) rides the same cadence:
+            // finalize any EXITED instance past its configured linger. Runs AFTER the
+            // reconcile pass so a just-reconciled dead-host instance starts its linger
+            // from this tick, not before it exists.
+            crate::handlers::finalize_expired_lingers(&ctx);
         }
     });
 }

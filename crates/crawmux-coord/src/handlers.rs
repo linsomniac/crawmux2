@@ -30,8 +30,8 @@ use crawmux_proto::CodecId;
 
 use crate::context::CoordContext;
 use crate::registry::{
-    ConnId, DismissOutcome, InstanceKey, LostAction, RegisterFields, RegisterOutcome, Registry,
-    ReserveOutcome, StatusFields, StatusOutcome, UNOWNED_CONN,
+    ConnId, DismissOutcome, InstanceKey, InstanceRecord, LostAction, RegisterFields,
+    RegisterOutcome, Registry, ReserveOutcome, StatusFields, StatusOutcome, UNOWNED_CONN,
 };
 use crate::store_task::StoreCmd;
 use crate::{rowmap, viewmap};
@@ -1178,8 +1178,8 @@ fn apply_dismiss(
     instance_id: crawmux_core::ids::InstanceId,
     req_id: ReqId,
 ) -> CoordToViewer {
-    let key = (host_id, instance_id.clone());
-    let finalized_at = i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX);
+    let key = (host_id, instance_id);
+    let now = ctx.now_ms();
     let removed = {
         let Ok(mut reg) = ctx.registry().lock() else {
             return ack_fail(req_id, "coordinator registry unavailable");
@@ -1191,28 +1191,87 @@ fn apply_dismiss(
             }
             DismissOutcome::Dismissed(record) => record,
         };
-        // Finalize in the durable Store under the lock so the finalize enqueues in mutation
-        // order, after any in-flight upsert for this key (best-effort; the in-memory removal is
-        // canonical). `finalize_exited` also reaps the operator note atomically.
-        if let Some(store) = ctx.store() {
-            store.send(StoreCmd::Finalize {
-                host_id: record.host_id.to_string(),
-                instance_id: record.instance_id.as_str().to_string(),
-                finalized_at,
-            });
-        }
+        store_finalize(ctx, &record, now); // under the lock: enqueue in mutation order
         record
     };
-    // Notify the still-live host (a host-reported linger keeps its connection); a host-gone
-    // linger is already disowned (`UNOWNED_CONN`) so there is nothing to notify. Best-effort
-    // — the in-memory removal + Store finalize are the authoritative dismiss.
-    if removed.owner_conn() != UNOWNED_CONN {
+    notify_host_finalize(ctx, &removed);
+    ack_ok(req_id)
+}
+
+/// Enqueue the durable-Store finalize for a just-removed EXITED record (the §12
+/// id-no-reuse tombstone; also reaps the operator note atomically). Call **under the
+/// held registry lock** so it enqueues in mutation order, after any in-flight upsert
+/// for this key (best-effort; the in-memory removal is canonical). Shared by the
+/// manual `Dismiss` and the linger sweep.
+fn store_finalize(ctx: &CoordContext, record: &InstanceRecord, now: u64) {
+    if let Some(store) = ctx.store() {
+        store.send(StoreCmd::Finalize {
+            host_id: record.host_id.to_string(),
+            instance_id: record.instance_id.as_str().to_string(),
+            finalized_at: i64::try_from(now).unwrap_or(i64::MAX),
+        });
+    }
+}
+
+/// Notify a just-finalized instance's still-live host (a host-reported linger keeps
+/// its connection) so it unlinks its sockets + exits (→ `InstanceRemoved`, host
+/// reaction M4 line 80). A host-gone linger is already disowned (`UNOWNED_CONN`), so
+/// there is nothing to notify. Best-effort — the in-memory removal + Store finalize
+/// are authoritative. Call **after** releasing the registry lock.
+fn notify_host_finalize(ctx: &CoordContext, record: &InstanceRecord) {
+    if record.owner_conn() != UNOWNED_CONN {
         let _ = ctx.push_to_host(
-            removed.owner_conn(),
-            CoordToHost::FinalizeExited { instance_id },
+            record.owner_conn(),
+            CoordToHost::FinalizeExited {
+                instance_id: record.instance_id.clone(),
+            },
         );
     }
-    ack_ok(req_id)
+}
+
+/// The EXITED **linger-timer sweep** (§11.4, checklist line 121): by Coordinator
+/// authority, finalize every EXITED-lingering instance whose configured
+/// `exited_linger` has elapsed since it became EXITED (`last_status_change_at`),
+/// exactly as a manual `Dismiss` would — remove it from the Registry, finalize it in
+/// the durable Store, and notify the still-live host so it unlinks + exits (→
+/// `InstanceRemoved`). A `None` linger (the default, keep-until-dismissed) disarms
+/// the timer entirely. Driven by the reconciler tick ([`crate::daemon`]); the
+/// granularity is the reconciler cadence, which is ample for a linger timeout.
+pub fn finalize_expired_lingers(ctx: &CoordContext) {
+    let Some(linger) = ctx.config().exited_linger() else {
+        return; // keep-until-dismissed: the timer is disarmed
+    };
+    let now = ctx.now_ms();
+    let linger_ms = u64::try_from(linger.as_millis()).unwrap_or(u64::MAX);
+    let removed: Vec<Box<InstanceRecord>> = {
+        let Ok(mut reg) = ctx.registry().lock() else {
+            return;
+        };
+        // Collect the expired EXITED keys first (this ends the immutable `records()`
+        // borrow), then dismiss + Store-finalize each under the same lock.
+        let expired: Vec<InstanceKey> = reg
+            .records()
+            .filter(|r| r.status == Status::Exited)
+            .filter(|r| now.saturating_sub(r.last_status_change_at) >= linger_ms)
+            .map(|r| (r.host_id, r.instance_id.clone()))
+            .collect();
+        let mut removed = Vec::with_capacity(expired.len());
+        for key in &expired {
+            if let DismissOutcome::Dismissed(record) = reg.dismiss(key) {
+                store_finalize(ctx, &record, now);
+                removed.push(record);
+            }
+        }
+        removed
+    };
+    for record in &removed {
+        notify_host_finalize(ctx, record);
+        tracing::info!(
+            instance = %record.instance_id,
+            coord_pid = ctx.pid(),
+            "EXITED linger timer expired: finalized the instance"
+        );
+    }
 }
 
 /// Read an instance's status history from the Store (chronological), mapping each persisted
@@ -2457,6 +2516,112 @@ mod tests {
         );
         drop(v);
         vhandle.await.unwrap();
+    }
+
+    /// The EXITED-status fields a host reports on a clean exit.
+    fn exited_status() -> StatusFields {
+        StatusFields {
+            status: Status::Exited,
+            status_summary: None,
+            stall_hint: None,
+            exit_code: Some(0),
+            exit_reason: Some(ExitReason::NonzeroExit),
+        }
+    }
+
+    #[tokio::test]
+    async fn linger_timer_finalizes_an_expired_exited_instance() {
+        // A 1 s linger; the instance became EXITED near the epoch, so vs the real
+        // wall clock its linger is long expired.
+        let ctx = Arc::new(CoordContext::new(Config {
+            exited_linger_secs: Some(1),
+            ..Config::default()
+        }));
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let key: InstanceKey = (host, iid());
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            let conn = reg.owner_conn(&key).unwrap();
+            reg.apply_status(&key, conn, exited_status(), 1500);
+        }
+        finalize_expired_lingers(&ctx);
+        // The still-live host is told to finalize (unlink + exit), exactly as a Dismiss.
+        match recv(&mut host_c).await {
+            CoordToHost::FinalizeExited { instance_id } => assert_eq!(instance_id, iid()),
+            other => panic!("expected FinalizeExited, got {other:?}"),
+        }
+        assert!(
+            !ctx.registry().lock().unwrap().is_registered(&key),
+            "an expired EXITED instance is finalized by the linger timer"
+        );
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linger_timer_leaves_an_exited_instance_within_its_window() {
+        // A 1 h linger; the instance just exited → far from expiry.
+        let ctx = Arc::new(CoordContext::new(Config {
+            exited_linger_secs: Some(3600),
+            ..Config::default()
+        }));
+        let (host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let key: InstanceKey = (host, iid());
+        let now = ctx.now_ms();
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            let conn = reg.owner_conn(&key).unwrap();
+            reg.apply_status(&key, conn, exited_status(), now);
+        }
+        finalize_expired_lingers(&ctx);
+        assert!(
+            ctx.registry().lock().unwrap().is_registered(&key),
+            "an EXITED instance within its linger window keeps lingering"
+        );
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linger_timer_disarmed_keeps_exited_until_dismissed() {
+        // The default config has no linger → keep-until-dismissed; even a long-exited
+        // instance is never auto-finalized.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let (host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let key: InstanceKey = (host, iid());
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            let conn = reg.owner_conn(&key).unwrap();
+            reg.apply_status(&key, conn, exited_status(), 1500);
+        }
+        finalize_expired_lingers(&ctx);
+        assert!(
+            ctx.registry().lock().unwrap().is_registered(&key),
+            "with no linger configured, an EXITED instance is kept until dismissed"
+        );
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linger_timer_never_finalizes_a_running_instance() {
+        // Even with a tiny linger, the sweep only touches EXITED — a running instance
+        // is untouched regardless of age.
+        let ctx = Arc::new(CoordContext::new(Config {
+            exited_linger_secs: Some(1),
+            ..Config::default()
+        }));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        ctx.registry()
+            .lock()
+            .unwrap()
+            .register(&key, 1, reg_fields("running"), 1500);
+        finalize_expired_lingers(&ctx);
+        assert!(
+            ctx.registry().lock().unwrap().is_registered(&key),
+            "the linger sweep never finalizes a RUNNING instance"
+        );
     }
 
     #[tokio::test]
