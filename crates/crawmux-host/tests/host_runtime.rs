@@ -172,7 +172,7 @@ async fn a_generic_child_flows_unknown_status_and_finalizes() {
     let handle = tokio::spawn(run_instance(
         conn,
         session,
-        backend(),
+        || Ok(backend()),
         fast_config(),
         EncodeOptions::default(),
         Instant::now(),
@@ -262,7 +262,7 @@ async fn a_real_hook_frame_drives_status_through_the_entire_seam() {
     let handle = tokio::spawn(run_instance(
         conn,
         session,
-        backend(),
+        || Ok(backend()),
         fast_config(),
         EncodeOptions::default(),
         Instant::now(),
@@ -408,7 +408,7 @@ async fn shutdown_ends_the_runtime_cleanly() {
     let handle = tokio::spawn(run_instance(
         conn,
         session,
-        backend(),
+        || Ok(backend()),
         fast_config(),
         EncodeOptions::default(),
         Instant::now(),

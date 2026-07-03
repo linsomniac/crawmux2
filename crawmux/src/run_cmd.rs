@@ -385,10 +385,15 @@ fn daemon_main(
     std::process::exit(code);
 }
 
-/// Construct the §14-selected VT backend at the session size and run the
-/// instance. GhosttyVt is the runtime default (D29) but its Cargo feature may
-/// be off in this build — fall back to Alacritty (the documented degraded
-/// fallback) with a warning rather than failing the launch.
+/// Run the instance with the §14-selected VT backend. Each arm hands
+/// [`run_instance`] a **factory** (not a constructed backend): the backend is
+/// built on `run_instance`'s dedicated backend thread, so the `!Send`
+/// `libghostty-vt` backend never crosses a thread boundary (see
+/// `host_runtime`). GhosttyVt is the runtime default (D29); when this build
+/// lacks the `ghostty-vt` Cargo feature it falls back to Alacritty (the
+/// documented degraded-preview backend) with a warning. A feature-ON ghostty
+/// **init** failure is a hard launch error (surfaced, not silently degraded —
+/// the operator opted into the real backend).
 async fn run_with_backend(
     conn: CoordinatorConn,
     session: crawmux_host::supervisor::RunningSession,
@@ -400,32 +405,70 @@ async fn run_with_backend(
     let size = resolve_size(None, config);
     let glyphs = config.max_glyph_bytes;
     let opts = EncodeOptions::default();
+    let cfg = config.clone();
 
     match config.vt_backend {
         #[cfg(feature = "ghostty-vt")]
-        Kind::GhosttyVt => match crawmux_vt::GhosttyBackend::new(size.cols, size.rows, glyphs) {
-            Ok(b) => {
-                run_instance(conn, session, b, config.clone(), opts, spawned_at, shutdown).await
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "ghostty-vt init failed; falling back to alacritty");
-                let b = crawmux_vt::AlacrittyBackend::new(size.cols, size.rows, glyphs);
-                run_instance(conn, session, b, config.clone(), opts, spawned_at, shutdown).await
-            }
-        },
+        Kind::GhosttyVt => {
+            run_instance(
+                conn,
+                session,
+                move || {
+                    crawmux_vt::GhosttyBackend::new(size.cols, size.rows, glyphs)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                },
+                cfg,
+                opts,
+                spawned_at,
+                shutdown,
+            )
+            .await
+        }
         #[cfg(not(feature = "ghostty-vt"))]
         Kind::GhosttyVt => {
             tracing::warn!("built without the ghostty-vt feature; using alacritty (degraded, D29)");
-            let b = crawmux_vt::AlacrittyBackend::new(size.cols, size.rows, glyphs);
-            run_instance(conn, session, b, config.clone(), opts, spawned_at, shutdown).await
+            run_instance(
+                conn,
+                session,
+                move || {
+                    Ok(crawmux_vt::AlacrittyBackend::new(
+                        size.cols, size.rows, glyphs,
+                    ))
+                },
+                cfg,
+                opts,
+                spawned_at,
+                shutdown,
+            )
+            .await
         }
         Kind::Alacritty => {
-            let b = crawmux_vt::AlacrittyBackend::new(size.cols, size.rows, glyphs);
-            run_instance(conn, session, b, config.clone(), opts, spawned_at, shutdown).await
+            run_instance(
+                conn,
+                session,
+                move || {
+                    Ok(crawmux_vt::AlacrittyBackend::new(
+                        size.cols, size.rows, glyphs,
+                    ))
+                },
+                cfg,
+                opts,
+                spawned_at,
+                shutdown,
+            )
+            .await
         }
         Kind::Vt100 => {
-            let b = crawmux_vt::Vt100Backend::new(size.cols, size.rows, glyphs);
-            run_instance(conn, session, b, config.clone(), opts, spawned_at, shutdown).await
+            run_instance(
+                conn,
+                session,
+                move || Ok(crawmux_vt::Vt100Backend::new(size.cols, size.rows, glyphs)),
+                cfg,
+                opts,
+                spawned_at,
+                shutdown,
+            )
+            .await
         }
     }
 }

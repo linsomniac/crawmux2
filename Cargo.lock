@@ -352,7 +352,11 @@ dependencies = [
  "crawmux-proto",
  "crawmux-viewer",
  "crawmux-vt",
+ "libc",
+ "serde_json",
  "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
