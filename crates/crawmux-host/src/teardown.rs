@@ -189,6 +189,7 @@ mod tests {
             args: args.iter().map(OsString::from).collect(),
             cwd: "/tmp".into(),
             name: "session".into(),
+            name_is_default: false,
             description: String::new(),
             size: Size { cols: 80, rows: 24 },
             persist_argv: false,

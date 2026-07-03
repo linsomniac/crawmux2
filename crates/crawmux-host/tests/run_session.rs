@@ -154,6 +154,7 @@ fn spec(rt: &Path, host_id: HostId, program: &str, args: &[&str]) -> LaunchSpec 
         args: args.iter().map(OsString::from).collect(),
         cwd: "/tmp".into(),
         name: "build".into(),
+        name_is_default: false,
         description: "the session".into(),
         size: Size { cols: 80, rows: 24 },
         persist_argv: false,

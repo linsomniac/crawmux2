@@ -55,6 +55,12 @@ pub struct LaunchSpec {
     /// Operator-facing name + description.
     pub name: String,
     pub description: String,
+    /// When `true`, `name` is the DEFAULT (an unnamed launch): [`launch`] appends
+    /// `-<instance_id>` to it after the id is reserved, yielding the §11.3 default
+    /// `<program>-<id>`. When `false` (an explicit `--name`, or the M4 tests),
+    /// `name` is registered verbatim. (The id is only known post-`ReserveId`, so
+    /// this suffixing cannot happen in the caller.)
+    pub name_is_default: bool,
     /// The resolved PTY/grid size. MUST be a
     /// [`resolve_size`](crate::launch::resolve_size) output (clamped to the grid caps
     /// incl. `max_cells`), never a raw `--size`: the per-frame budget (§7.3) relies on
@@ -311,6 +317,14 @@ pub async fn launch<C: CoordinatorClient>(
     let status_path = spec.runtime_dir.join(format!("{instance_id}.status.sock"));
     let descriptor_path = spec.runtime_dir.join(format!("{instance_id}.json"));
 
+    // §11.3 default name: an unnamed launch registers `<program>-<id>` (the id is
+    // known only now, post-reserve); an explicit name is registered verbatim.
+    let registered_name = if spec.name_is_default {
+        format!("{}-{instance_id}", spec.name)
+    } else {
+        spec.name.clone()
+    };
+
     let full_argv = build_argv(&spec.program, &spec.args);
     let kind = ProgramKind::detect(&full_argv, &spec.claude_program);
 
@@ -421,7 +435,7 @@ pub async fn launch<C: CoordinatorClient>(
         host_id: spec.host_id,
         host_label: spec.host_label.clone(),
         instance_id: instance_id.clone(),
-        name: spec.name.clone(),
+        name: registered_name,
         description: spec.description.clone(),
         host_pid,
         program: program_basename(&full_argv),
@@ -572,6 +586,7 @@ mod tests {
             args: args.iter().map(OsString::from).collect(),
             cwd: "/tmp".into(),
             name: "session".into(),
+            name_is_default: false,
             description: String::new(),
             size: Size { cols: 80, rows: 24 },
             persist_argv: false,

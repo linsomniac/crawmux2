@@ -362,13 +362,15 @@ fn daemon_main(
         }
     };
     let size = resolve_size(None, &config);
-    // Default name for the line-115 minimal surface: the sanitized program
-    // basename (line 116 owns `<program>-<id>` + resolution).
+    // §11.3 default name: the sanitized program basename; `launch` appends
+    // `-<instance_id>` (via `name_is_default`) once the id is reserved, so cap the
+    // basename modestly to keep `<program>-<id>` tidy. (`--name` is line 117's
+    // full-flags step, which will pass an explicit name + `name_is_default: false`.)
     let basename = Path::new(&program)
         .file_name()
         .map(|b| b.to_string_lossy().to_string())
         .unwrap_or_else(|| "session".into());
-    let name = sanitize::sanitize_to_printable(&basename, 64);
+    let name = sanitize::sanitize_to_printable(&basename, 48);
 
     let spec = LaunchSpec {
         runtime_dir: config.resolve_runtime_dir(),
@@ -378,6 +380,8 @@ fn daemon_main(
         args: child_args,
         cwd,
         name,
+        // §11.3: unnamed launch → the default `<program>-<id>` (launch appends the id).
+        name_is_default: true,
         description: String::new(),
         size,
         persist_argv: config.persist_argv,
