@@ -1327,11 +1327,12 @@ mod tests {
         framed.send(Bytes::from(bytes)).await.unwrap();
     }
 
-    /// Read the next `CoordToHost` reply frame (the client side).
+    /// Read the next `CoordToHost` reply frame (the client side). Bounded so a
+    /// regression that never sends the expected frame FAILS fast instead of hanging CI.
     async fn recv(framed: &mut CoordFramed) -> CoordToHost {
-        let f = framed
-            .next()
+        let f = tokio::time::timeout(std::time::Duration::from_secs(15), framed.next())
             .await
+            .expect("a reply frame within 15s (a dropped frame would otherwise hang)")
             .expect("a reply frame")
             .expect("a readable frame");
         decode_body(&f, CodecId::Postcard).unwrap()
@@ -1999,9 +2000,9 @@ mod tests {
 
     /// Read the next `CoordToViewer` reply frame (the viewer side).
     async fn vrecv(framed: &mut CoordFramed) -> CoordToViewer {
-        let f = framed
-            .next()
+        let f = tokio::time::timeout(std::time::Duration::from_secs(15), framed.next())
             .await
+            .expect("a reply frame within 15s (a dropped frame would otherwise hang)")
             .expect("a reply frame")
             .expect("a readable frame");
         decode_body(&f, CodecId::Postcard).unwrap()

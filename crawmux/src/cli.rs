@@ -692,7 +692,8 @@ pub fn cmd_diag(rest: &[OsString]) -> i32 {
             Ok(code) => code,
             Err(_) => {
                 eprintln!(
-                    "crawmux diag: the Coordinator did not answer within {:?}; it may be wedged",
+                    "crawmux diag: the Coordinator did not answer within {:?}; it may be wedged \
+                     (take over with `crawmux serve --replace --force`)",
                     config.query_timeout()
                 );
                 1

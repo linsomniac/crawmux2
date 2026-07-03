@@ -964,15 +964,36 @@ fn diag_dumps_the_coordinator_state_as_json() {
 }
 
 #[test]
-fn kill_grace_terminates_a_running_instance_via_the_cli() {
-    // The `kill --grace <s>` CLI path (§11.3/§11.4 → the KillGraced wire variant):
-    // resolve → Terminate(grace) → the host tears the child down.
+fn kill_grace_uses_the_override_not_the_config_grace() {
+    // Prove `kill --grace <s>` sends the KillGraced OVERRIDE, not a plain Kill (which
+    // would use the config default): a child whose group IGNORES SIGTERM only dies on
+    // the post-grace SIGKILL, so the grace duration is OBSERVABLE. With the Coordinator
+    // config kill_grace = 30 s, `kill --grace 1` must reap the child in ~1 s — a plain
+    // Kill would have waited ~30 s.
     let rt = rt_or_skip!("killg");
     let state = rt.path.join("state");
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "600"]);
+    // The child's group ignores SIGTERM (the killed inner `sleep` just restarts), so it
+    // survives to the post-grace SIGKILL. The Coordinator gets a 30 s config grace.
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--no-attach",
+            "--",
+            "sh",
+            "-c",
+            "trap '' TERM; while :; do sleep 1; done",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CRAWMUX_RUNTIME_DIR", &rt.path)
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", &state)
+        .env("CRAWMUX_KILL_GRACE_SECS", "30")
+        .output()
+        .expect("spawn crawmux run");
     assert!(
         out.status.success(),
         "run: {}",
@@ -988,7 +1009,7 @@ fn kill_grace_terminates_a_running_instance_via_the_cli() {
     let coord_pid = read_coord_pid(&rt.path).expect("coord pid");
     guard.track(coord_pid);
 
-    // `kill --grace 1 <id>` → exit 0; the child (sleep, SIGTERM-fatal) is reaped.
+    // `kill --grace 1 <id>` → exit 0; the child is reaped on the 1 s OVERRIDE grace.
     let k = bin(&rt.path, &state, &["kill", "--grace", "1", &id]);
     assert!(
         k.status.success(),
@@ -996,9 +1017,16 @@ fn kill_grace_terminates_a_running_instance_via_the_cli() {
         k.status.code(),
         String::from_utf8_lossy(&k.stderr)
     );
+    let start = Instant::now();
     wait_until(
         || !pid_alive(child_pid),
-        "the child is terminated by kill --grace",
+        "the child is reaped after the 1 s override grace",
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "kill --grace 1 escalated on the 1 s override (reaped in {elapsed:?}); a plain \
+         Kill would have waited the 30 s config grace — so the CLI sent KillGraced"
     );
 
     unsafe {
@@ -1009,33 +1037,60 @@ fn kill_grace_terminates_a_running_instance_via_the_cli() {
 }
 
 #[test]
-fn a_wedged_coordinator_yields_an_actionable_error_not_a_hang() {
-    // A Coordinator socket that ACCEPTS the connection but never completes the Hello
-    // handshake (no HelloAck) is WEDGED — the CLI must return an actionable error
-    // within the bounded deadline, NEVER hang. (The post-handshake query stall is the
-    // §11.3 `query_timeout` production guard; here we exercise the handshake bound.)
+fn a_wedged_coordinator_query_yields_an_actionable_error_not_a_hang() {
+    // A Coordinator that COMPLETES the Hello handshake but then never answers the
+    // one-shot Query is WEDGED — the §11.3 `query_timeout` guard must return an
+    // actionable error within the bound, NEVER hang. (The unreachable + handshake-stall
+    // cases are already bounded by connect()'s hello_deadline.)
     let rt = rt_or_skip!("wedged");
     let state = rt.path.join("state");
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-
     let sock = rt.path.join("coord.sock");
+
+    // A stub Coordinator: accept ONE connection, complete the Hello handshake (read the
+    // 11-byte prelude, write a framed accept HelloAck), then go SILENT — reading to EOF
+    // so it exits promptly when the client drops after its query_timeout fires.
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-    // Accept-and-hold: never write a HelloAck, so the client's Hello read times out.
-    let accepter = std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for _ in 0..4 {
-            match listener.accept() {
-                Ok((stream, _)) => held.push(stream),
-                Err(_) => break,
+    let stub = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        let mut prelude = [0u8; crawmux_proto::hello::PRELUDE_LEN];
+        if s.read_exact(&mut prelude).is_err() {
+            return;
+        }
+        let hello = crawmux_proto::hello::Hello::decode(&prelude).expect("hello prelude");
+        let ack = crawmux_proto::hello::respond_to_hello(
+            &hello,
+            crawmux_proto::hello::PeerRole::Coordinator,
+            std::process::id(),
+            Some(0),
+            &[crawmux_proto::ChannelId::ViewerCoord],
+            &[crawmux_proto::CodecId::Postcard],
+        );
+        let body = ack.encode().expect("encode HelloAck");
+        let len = (body.len() as u32).to_be_bytes();
+        // Length-delimited frame: 4-byte big-endian length + the postcard body.
+        if s.write_all(&len)
+            .and_then(|()| s.write_all(&body))
+            .and_then(|()| s.flush())
+            .is_err()
+        {
+            return;
+        }
+        // Never answer the Query. Read to EOF so we return once the client drops.
+        let mut buf = [0u8; 256];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
             }
         }
-        std::thread::sleep(Duration::from_secs(8));
-        drop(held);
     });
 
-    // `ls` connects to the wedged socket (it does NOT auto-start over an existing
-    // socket). A 1 s hello deadline bounds the wait.
+    // `ls` connects (handshake OK), sends Query, waits query_timeout=1 s → actionable.
     let out = Command::new(BIN)
         .args(["ls"])
         .env_clear()
@@ -1043,7 +1098,7 @@ fn a_wedged_coordinator_yields_an_actionable_error_not_a_hang() {
         .env("CRAWMUX_RUNTIME_DIR", &rt.path)
         .env("XDG_STATE_HOME", &state)
         .env("HOME", &state)
-        .env("CRAWMUX_HELLO_DEADLINE_SECS", "1")
+        .env("CRAWMUX_HELLO_DEADLINE_SECS", "5")
         .env("CRAWMUX_QUERY_TIMEOUT_SECS", "1")
         .output()
         .expect("spawn crawmux ls");
@@ -1051,15 +1106,16 @@ fn a_wedged_coordinator_yields_an_actionable_error_not_a_hang() {
     assert_eq!(
         out.status.code(),
         Some(1),
-        "a wedged Coordinator is a runtime error (exit 1), not a hang or success"
+        "a wedged query is a runtime error (exit 1), not a hang or success"
     );
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
     assert!(
-        err.to_lowercase().contains("coordinator"),
-        "the error names the Coordinator: {err}"
+        err.contains("wedged") || err.contains("did not answer"),
+        "the error names the wedged Coordinator: {err}"
     );
 
-    drop(accepter); // detached; the held streams close when it finishes its sleep
+    stub.join()
+        .expect("the stub thread joins (client dropped after query_timeout)");
     let _ = std::fs::remove_file(&sock);
 }
 
@@ -1145,4 +1201,109 @@ fn diag_never_leaks_argv_even_with_persist_argv_on() {
         }
         wait_until(|| !pid_alive(p), "the Coordinator exits on SIGTERM");
     }
+}
+
+#[test]
+fn serve_replace_force_takes_over_a_live_coordinator() {
+    // `serve --replace --force` (§5.4): forcibly take over a LIVE Coordinator —
+    // SIGTERM→grace→SIGKILL the old owner, then a fresh one binds. Proves the positive
+    // replace-mode path (the invalid `serve --force` alone is covered separately).
+    let rt = rt_or_skip!("srvr");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut guard = ProcGuard::default();
+
+    // Coordinator A.
+    let a = bin(&rt.path, &state, &["serve"]);
+    assert!(
+        a.status.success(),
+        "serve A: {}",
+        String::from_utf8_lossy(&a.stderr)
+    );
+    let a_pid = read_coord_pid(&rt.path).expect("A pid");
+    guard.track(a_pid);
+
+    // `serve --replace --force` forcibly takes over the live A.
+    let b = bin(&rt.path, &state, &["serve", "--replace", "--force"]);
+    assert!(
+        b.status.success(),
+        "serve --replace --force: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    wait_until(|| !pid_alive(a_pid), "A is killed by the force takeover");
+    let b_pid = read_coord_pid(&rt.path).expect("B pid");
+    guard.track(b_pid);
+    assert_ne!(b_pid, a_pid, "a fresh Coordinator (B) holds the lock");
+    assert!(pid_alive(b_pid), "B is serving");
+
+    unsafe {
+        libc::kill(b_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(b_pid), "B exits on SIGTERM");
+}
+
+#[test]
+fn attach_and_ui_subcommands_are_wired() {
+    // Real-binary smoke of the interactive subcommands' NON-TTY surface: resolution +
+    // argument handling (the full TUI render/input loop is covered by the M5 attach/
+    // dashboard tests). `attach` resolves via the Coordinator BEFORE any terminal work.
+    let rt = rt_or_skip!("aui");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A real session (so there is a Coordinator to resolve against).
+    let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "600"]);
+    assert!(
+        out.status.success(),
+        "run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    let host_pid = desc.host_pid as i32;
+    let mut guard = ProcGuard::default();
+    guard.track(host_pid);
+    guard.track(desc.child_pid.expect("child") as i32);
+    let coord_pid = read_coord_pid(&rt.path).expect("coord pid");
+    guard.track(coord_pid);
+
+    // `attach <unknown>` → resolved via the Coordinator, fails cleanly (exit 1) with an
+    // actionable message — no terminal is touched.
+    let bad = bin(&rt.path, &state, &["attach", "no-such-instance"]);
+    assert_eq!(
+        bad.status.code(),
+        Some(1),
+        "attach of an unknown selector is a runtime error: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("no instance matches"),
+        "actionable attach error: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // `--steal` is accepted (a flag, not the selector) — still the resolution error.
+    let steal = bin(&rt.path, &state, &["attach", "--steal", "no-such-instance"]);
+    assert_eq!(
+        steal.status.code(),
+        Some(1),
+        "attach --steal parses the flag"
+    );
+
+    // `ui` takes no positional args (usage error, exit 2) — no TTY needed to reject.
+    let ui_bad = bin(&rt.path, &state, &["ui", "extra"]);
+    assert_eq!(
+        ui_bad.status.code(),
+        Some(2),
+        "ui rejects extra args: {}",
+        String::from_utf8_lossy(&ui_bad.stderr)
+    );
+
+    unsafe {
+        libc::kill(host_pid, libc::SIGTERM);
+        libc::kill(coord_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
 }
