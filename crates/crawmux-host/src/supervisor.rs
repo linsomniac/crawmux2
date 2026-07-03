@@ -661,6 +661,43 @@ mod tests {
         }
     }
 
+    /// Redact the injected `--session-id` / `--settings` VALUES from an argv dump used
+    /// only in a failure message, so a CI log never carries them (they are decoupled
+    /// injection payloads, §13). The token following either flag is masked.
+    fn redact_argv_dump(lines: &[&str]) -> String {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut mask = false;
+        for &l in lines {
+            if mask {
+                out.push("<redacted>".to_string());
+                mask = false;
+            } else {
+                out.push(l.to_string());
+                mask = matches!(l, "--session-id" | "--settings");
+            }
+        }
+        format!("{out:?}")
+    }
+
+    /// Like [`wait_for_file`] but waits until `path` CONTAINS `needle` — a completion
+    /// sentinel. A stub that writes its argv (`>`) then appends a marker (`>>`) is two
+    /// writes; waiting on mere existence can read between them. The stubs write the
+    /// `INJECTED=[…]` line LAST, so waiting for it guarantees the whole output landed.
+    fn wait_for_content(path: &Path, needle: &str, deadline: Duration) -> Option<String> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                if s.contains(needle) {
+                    return Some(s);
+                }
+            }
+            if start.elapsed() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[tokio::test]
     async fn a_recognized_claude_gets_session_id_injected_into_its_argv() {
         use std::os::unix::fs::PermissionsExt;
@@ -718,20 +755,24 @@ mod tests {
         let lines: Vec<&str> = recorded.lines().collect();
         assert!(
             lines.contains(&"--session-id"),
-            "injected --session-id: {lines:?}"
+            "injected --session-id: {}",
+            redact_argv_dump(&lines)
         );
         assert!(
             lines.contains(&sid.as_str()),
-            "the injected uuid reached the child: {lines:?}"
+            "the injected uuid reached the child: {}",
+            redact_argv_dump(&lines)
         );
         assert!(
             lines.contains(&"redesign the thing"),
-            "the original prompt is preserved after the injection: {lines:?}"
+            "the original prompt is preserved after the injection: {}",
+            redact_argv_dump(&lines)
         );
         // No --settings yet (the per-invocation source is None until M6 L105).
         assert!(
             !lines.contains(&"--settings"),
-            "no --settings until L105: {lines:?}"
+            "no --settings until L105: {}",
+            redact_argv_dump(&lines)
         );
 
         teardown_session(&mut session);
@@ -775,7 +816,8 @@ mod tests {
         let lines: Vec<&str> = recorded.lines().collect();
         assert!(
             !lines.contains(&"--session-id"),
-            "no --session-id injected on the skip path: {lines:?}"
+            "no --session-id injected on the skip path: {}",
+            redact_argv_dump(&lines)
         );
         assert_eq!(lines, vec!["--print", "hi"], "argv passed through verbatim");
 
@@ -819,7 +861,10 @@ mod tests {
         let mut session = launch(&launch_spec, &mut client).await.expect("launch");
         assert!(session.expected_session_id.is_some());
 
-        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        // Wait for the LAST line (`INJECTED=[…]`) so the two-write stub isn't read
+        // between its argv write and the marker append.
+        let recorded = wait_for_content(&argv_out, "INJECTED=[", Duration::from_secs(3))
+            .expect("stub wrote argv + marker");
         let lines: Vec<&str> = recorded.lines().collect();
         // `--settings <generated JSON>` is present, in order, immediately adjacent.
         let idx = lines
@@ -829,14 +874,16 @@ mod tests {
         assert_eq!(
             lines.get(idx + 1),
             Some(&injected.as_str()),
-            "the generated hooks JSON is the --settings value: {lines:?}"
+            "the generated hooks JSON is the --settings value: {}",
+            redact_argv_dump(&lines)
         );
         // The original prompt survives after the injection.
         assert!(lines.contains(&"do a thing"));
         // The de-dup marker is set in the child env (settings_injected → D27).
         assert!(
             lines.contains(&"INJECTED=[1]"),
-            "CRAWMUX_INJECTED_HOOKS=1 set in the child env: {lines:?}"
+            "CRAWMUX_INJECTED_HOOKS=1 set in the child env: {}",
+            redact_argv_dump(&lines)
         );
 
         teardown_session(&mut session);
@@ -873,16 +920,21 @@ mod tests {
             "--session-id decoupled"
         );
 
-        let recorded = wait_for_file(&argv_out, Duration::from_secs(3)).expect("stub wrote argv");
+        // Wait for the LAST line (`INJECTED=[…]`) so the two-write stub isn't read
+        // between its argv write and the marker append.
+        let recorded = wait_for_content(&argv_out, "INJECTED=[", Duration::from_secs(3))
+            .expect("stub wrote argv + marker");
         let lines: Vec<&str> = recorded.lines().collect();
         assert!(lines.contains(&"--session-id"));
         assert!(
             !lines.contains(&"--settings"),
-            "degraded delivery injects no --settings: {lines:?}"
+            "degraded delivery injects no --settings: {}",
+            redact_argv_dump(&lines)
         );
         assert!(
             lines.contains(&"INJECTED=[unset]"),
-            "no de-dup marker without a per-invocation hook: {lines:?}"
+            "no de-dup marker without a per-invocation hook: {}",
+            redact_argv_dump(&lines)
         );
 
         teardown_session(&mut session);
