@@ -21,6 +21,7 @@ crawmux-viewer.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+clap.workspace = true
 
 # `tests/hook_report.rs` spawns the real `crawmux hook-report` binary against a
 # throwaway 0700 status socket (M6 line 102) and decodes the STATUS frame it sends.

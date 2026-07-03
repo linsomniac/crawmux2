@@ -191,16 +191,23 @@ fn run_no_attach_launches_a_real_session_end_to_end() {
 }
 
 #[test]
-fn an_unknown_flag_is_a_usage_error() {
+fn a_bad_flag_value_is_a_usage_error() {
     let rt = rt_or_skip!("flag");
     let state = rt.path.join("state");
     std::fs::create_dir(&state).unwrap();
 
-    let out = run_cmd(&rt.path, &state, &["--bogus"]);
+    // clap rejects a malformed --size value before anything is spawned (exit 2).
+    let out = run_cmd(
+        &rt.path,
+        &state,
+        &["--size", "not-a-size", "--", "sleep", "1"],
+    );
     assert_eq!(out.status.code(), Some(2), "usage errors exit 2");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unknown flag"),
-        "actionable message"
+        String::from_utf8_lossy(&out.stderr).contains("COLSxROWS")
+            || String::from_utf8_lossy(&out.stderr).contains("not-a-size"),
+        "actionable message: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -291,4 +298,74 @@ fn ls_and_kill_resolve_a_running_instance() {
     wait_until(|| !pid_alive(child_pid), "the child is reaped after kill");
 
     // The host daemon lingers (EXITED, §11.4); the guard SIGKILLs host + coord on drop.
+}
+
+#[test]
+fn run_name_flag_and_no_coordinator_autostart() {
+    let rt = rt_or_skip!("rflags");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // §15: --no-coordinator-autostart with NO Coordinator fails BEFORE spawning.
+    let cold = run_cmd(
+        &rt.path,
+        &state,
+        &[
+            "--no-coordinator-autostart",
+            "--no-attach",
+            "--",
+            "sleep",
+            "60",
+        ],
+    );
+    assert_eq!(cold.status.code(), Some(1), "cold start fails");
+    assert!(
+        String::from_utf8_lossy(&cold.stderr).contains("no Coordinator is reachable"),
+        "actionable: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert!(
+        !rt.path.join("coord.sock").exists(),
+        "nothing was autostarted"
+    );
+
+    // --name overrides the §11.3 default `<program>-<id>` (registered verbatim).
+    let out = run_cmd(
+        &rt.path,
+        &state,
+        &["--name", "mybuild", "--no-attach", "--", "sleep", "60"],
+    );
+    assert!(
+        out.status.success(),
+        "run --name: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    let mut guard = ProcGuard::default();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    guard.track(desc.host_pid as i32);
+    guard.track(desc.child_pid.expect("child") as i32);
+    if let Ok(txt) = std::fs::read_to_string(rt.path.join("coord.lock")) {
+        if let Ok(m) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(p) = m["pid"].as_u64() {
+                guard.track(p as i32);
+            }
+        }
+    }
+
+    let ls = bin(&rt.path, &state, &["ls", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&ls.stdout).expect("json");
+    let mine = v
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["instance_id"] == serde_json::json!(id))
+        .expect("row present");
+    assert_eq!(
+        mine["name"],
+        serde_json::json!("mybuild"),
+        "--name is the exact registered name (no -<id> suffix)"
+    );
 }

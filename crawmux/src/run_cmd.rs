@@ -1,12 +1,13 @@
-//! `crawmux run` (M7 line 115, slice 15a-4): the operator-facing launch flow —
+//! `crawmux run` (M7 lines 115 + 118): the operator-facing launch flow —
 //! **ensure-Coordinator → fork the host daemon → ReserveId/bind/spawn/register →
-//! controller attach (with the mandatory initial §6.4 `Resize`)**; `--no-attach`
-//! skips the attach and prints the instance id.
+//! controller attach (with the mandatory initial §6.4 `Resize`)**.
 //!
-//! Minimal surface on purpose: this slice wires the FLOW; the full §4.4 flag set
-//! (`--name`/`--cwd`/`--size`/`--no-coordinator-autostart`/…) is checklist line
-//! 117 and the full clap CLI is line 118. Arguments: `crawmux run [--no-attach]
-//! [--] <cmd…>`; with no `<cmd…>` the §14 default program (`claude`) runs.
+//! Grammar: `crawmux run [opts] [--] <cmd…>` (clap [`RunArgs`]) — the §4.4 flag
+//! set `--name`/`--description`/`--cwd`/`--size`/`--no-attach`/`--runtime-dir`/
+//! `--host-label`/`--no-coordinator-autostart` (line 118), then the program +
+//! args (after `--`, or bare with the docker-style `trailing_var_arg`); with no
+//! `<cmd…>` the §14 default program (`claude`) runs. The OTHER subcommands' full
+//! clap surface (`attach`/`ui`/`ls`/`kill`/`serve`/`init`/`diag`) is line 119.
 //!
 //! **Ordering is load-bearing (the daemonize safety contract):** everything up
 //! to and including the fork runs **single-threaded** — config load, the
@@ -19,12 +20,12 @@
 #![cfg(unix)]
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crawmux_coord::daemon::{detach_and_serve, DetachOutcome};
 use crawmux_coord::election::ReplaceMode;
-use crawmux_core::config::Config;
+use crawmux_core::config::{Config, Size};
 use crawmux_core::daemonize::{daemonize, DaemonHandle, Daemonized, Readiness};
 use crawmux_core::host_identity::HostIdentity;
 use crawmux_core::logging::init_file_logging;
@@ -50,45 +51,87 @@ const READINESS_TIMEOUT: Duration = Duration::from_secs(20);
 /// already extraordinary; not a §14 knob).
 const RESERVE_MAX_ATTEMPTS: u32 = 16;
 
-/// Parsed `run` arguments (the line-115 minimal set).
-struct RunArgs {
+/// `crawmux run [opts] [--] <cmd…>` — the §4.4 flag set (line 118). Parsed by
+/// clap (the full CLI surface + the other subcommands' flags are line 119).
+#[derive(clap::Parser, Debug)]
+#[command(name = "crawmux run", about = "Launch a session under a Coordinator")]
+pub struct RunArgs {
+    /// Don't attach a controller viewer after launch; print the instance id.
+    #[arg(long)]
     no_attach: bool,
-    /// `argv[0]` + args of the child; empty → the §14 default program.
+    /// Explicit session name (default: `<program>-<id>`, §11.3).
+    #[arg(long)]
+    name: Option<String>,
+    /// Operator description for the session.
+    #[arg(long)]
+    description: Option<String>,
+    /// The child's working directory (default: the current directory, §4.4).
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Grid size `COLSxROWS` (e.g. `120x40`); clamped to the §14 caps.
+    #[arg(long, value_parser = parse_size, value_name = "COLSxROWS")]
+    size: Option<Size>,
+    /// Runtime root override (§13-validated).
+    #[arg(long = "runtime-dir")]
+    runtime_dir: Option<PathBuf>,
+    /// Display-only host label override.
+    #[arg(long = "host-label")]
+    host_label: Option<String>,
+    /// Fail before spawning if no Coordinator is reachable — do NOT auto-start
+    /// one (§15).
+    #[arg(long = "no-coordinator-autostart")]
+    no_coordinator_autostart: bool,
+    /// The program + args to run (after `--`); default: the §14 program.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "cmd"
+    )]
     command: Vec<OsString>,
 }
 
-fn parse_args(rest: &[OsString]) -> Result<RunArgs, String> {
-    let mut no_attach = false;
-    let mut command = Vec::new();
-    let mut iter = rest.iter();
-    for a in iter.by_ref() {
-        if a == "--no-attach" {
-            no_attach = true;
-        } else if a == "--" {
-            command.extend(iter.cloned());
-            break;
-        } else if a.to_string_lossy().starts_with('-') {
-            return Err(format!(
-                "unknown flag {:?} (the full flag set is a later milestone step; \
-                 supported here: --no-attach, -- <cmd...>)",
-                a
-            ));
-        } else {
-            // First non-flag token starts the command.
-            command.push(a.clone());
-            command.extend(iter.cloned());
-            break;
-        }
+/// Parse a `COLSxROWS` grid size (a clap `value_parser`).
+fn parse_size(s: &str) -> Result<Size, String> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("expected COLSxROWS (e.g. 120x40), got {s:?}"))?;
+    let cols: u16 = w
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad column count {:?}", w.trim()))?;
+    let rows: u16 = h
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad row count {:?}", h.trim()))?;
+    if cols == 0 || rows == 0 {
+        return Err("columns and rows must both be > 0".into());
     }
-    Ok(RunArgs { no_attach, command })
+    Ok(Size { cols, rows })
+}
+
+/// Per-spawn options threaded (post-fork) into [`daemon_main`] — the §4.4 flags
+/// that shape the LaunchSpec / grid rather than the pre-fork Coordinator/dir setup.
+struct SpawnOptions {
+    name: Option<String>,
+    description: Option<String>,
+    cwd: Option<PathBuf>,
+    size: Option<Size>,
 }
 
 /// Make sure a Coordinator is reachable at `$RT/coord.sock`, auto-starting one
-/// (§5.4) when it is not. Single-threaded contract: called before any runtime.
-fn ensure_coordinator(config: &Config) -> Result<(), String> {
+/// (§5.4) when it is not — unless `no_autostart` (§15: then a cold start fails
+/// before spawning). Single-threaded contract: called before any runtime.
+fn ensure_coordinator(config: &Config, no_autostart: bool) -> Result<(), String> {
     let sock = config.resolve_runtime_dir().join("coord.sock");
     if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
         return Ok(());
+    }
+    if no_autostart {
+        return Err(format!(
+            "no Coordinator is reachable at {} and --no-coordinator-autostart is set \
+             (start one with `crawmux serve`, or drop the flag to auto-start, §15)",
+            sock.display()
+        ));
     }
     // SAFETY: still single-threaded (the contract of cmd_run's ordering).
     let outcome = unsafe {
@@ -111,7 +154,7 @@ fn ensure_coordinator(config: &Config) -> Result<(), String> {
     // `coord.sock` may be milliseconds from accepting (it binds only after the
     // flock + marker + rename), so a single re-check races it.
     //
-    // AIDEV-TODO(M7 lines 117/118): §5.4 further specifies treating a post-connect
+    // AIDEV-TODO(M7 line 119): §5.4 further specifies treating a post-connect
     // Hello/ReserveId timeout like connect-refused and RE-ENTERING the election,
     // plus the FEAS-6 `serve --replace --force` hint for a wedged-but-alive
     // Coordinator — deferred with the rest of the wedged-coordinator messaging.
@@ -189,21 +232,33 @@ fn hook_plan(config: &Config, program: &OsStr, args_empty: bool) -> Option<HookD
 
 /// `crawmux run` — see the module docs. Returns the process exit code.
 pub fn cmd_run(rest: &[OsString]) -> i32 {
-    let args = match parse_args(rest) {
+    use clap::Parser;
+    // clap wants an argv[0]; synthesize one so usage reads "crawmux run".
+    let argv = std::iter::once(OsString::from("crawmux run")).chain(rest.iter().cloned());
+    let args = match RunArgs::try_parse_from(argv) {
         Ok(a) => a,
+        // clap already rendered the usage/help/version message; honor its code
+        // (2 for a parse error, 0 for --help/--version).
         Err(e) => {
-            eprintln!("crawmux run: {e}");
-            return 2;
+            let _ = e.print();
+            return e.exit_code();
         }
     };
 
-    let config = match Config::load(None) {
+    let mut config = match Config::load(None) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("crawmux run: config: {e}");
             return 1;
         }
     };
+    // §4.4 overrides that belong to Config (before any dir/socket work reads them).
+    if let Some(rd) = &args.runtime_dir {
+        config.runtime_dir = Some(rd.clone());
+    }
+    if let Some(hl) = &args.host_label {
+        config.host_label = Some(hl.clone());
+    }
 
     // §13: the runtime + state dirs are created/validated before anything binds
     // or persists under them (single-threaded — `ensure_dir` touches the umask).
@@ -218,7 +273,7 @@ pub fn cmd_run(rest: &[OsString]) -> i32 {
         return 1;
     }
 
-    if let Err(e) = ensure_coordinator(&config) {
+    if let Err(e) = ensure_coordinator(&config, args.no_coordinator_autostart) {
         eprintln!("crawmux run: {e}");
         return 1;
     }
@@ -232,6 +287,13 @@ pub fn cmd_run(rest: &[OsString]) -> i32 {
     // The blocking hook-delivery decision (pre-fork on purpose; see module docs).
     let plan = hook_plan(&config, &program, child_args.is_empty());
 
+    let opts = SpawnOptions {
+        name: args.name,
+        description: args.description,
+        cwd: args.cwd,
+        size: args.size,
+    };
+
     // SAFETY: single-threaded up to here (config/dirs/autostart/probe are all
     // synchronous; no runtime, no threads). Only the daemon builds a runtime.
     match unsafe { daemonize(Some(READINESS_TIMEOUT)) } {
@@ -241,7 +303,7 @@ pub fn cmd_run(rest: &[OsString]) -> i32 {
         }
         Ok(Daemonized::Launcher(readiness)) => launcher_side(&config, args.no_attach, readiness),
         Ok(Daemonized::Daemon(handle)) => {
-            daemon_main(config, handle, program, child_args, plan) // -> !
+            daemon_main(config, handle, program, child_args, plan, opts) // -> !
         }
     }
 }
@@ -314,6 +376,7 @@ fn daemon_main(
     program: OsString,
     child_args: Vec<OsString>,
     plan: Option<HookDeliveryPlan>,
+    opts: SpawnOptions,
 ) -> ! {
     // `signal_ready`/`signal_error` consume the handle (they close the pipe),
     // so it lives in an Option and every exit path takes it at most once.
@@ -350,27 +413,40 @@ fn daemon_main(
     )
     .ok();
 
-    // §4.4: the child inherits the OPERATOR's cwd, captured here POST-fork. This
-    // relies on `daemonize` NOT chdir'ing (it does not — a `chdir("/")` there,
-    // the classic daemon(3) step, would silently break §4.4; see its docs). On a
-    // (rare) unreadable cwd we WARN and fall back to "/" rather than fail silently.
-    let cwd = match std::env::current_dir() {
-        Ok(d) => d.to_string_lossy().to_string(),
-        Err(e) => {
-            tracing::warn!(error = %e, "cannot read the launch cwd; the child will run in /");
-            "/".to_string()
+    // §4.4 cwd: `--cwd` if given, else the OPERATOR's cwd captured POST-fork. The
+    // latter relies on `daemonize` NOT chdir'ing (it does not — a `chdir("/")`
+    // there, the classic daemon(3) step, would silently break §4.4; see its docs).
+    // On a (rare) unreadable cwd we WARN and fall back to "/" rather than fail
+    // silently. (An invalid `--cwd` surfaces at spawn as a launch error.)
+    let cwd = match opts.cwd {
+        Some(c) => c.to_string_lossy().into_owned(),
+        None => match std::env::current_dir() {
+            Ok(d) => d.to_string_lossy().to_string(),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the launch cwd; the child will run in /");
+                "/".to_string()
+            }
+        },
+    };
+    // §4.4: `--size` (clamped to the §14 caps) else the default_size.
+    let size = resolve_size(opts.size, &config);
+    // §11.3 name: an explicit `--name` is registered verbatim (name_is_default =
+    // false); otherwise the sanitized program basename, to which `launch` appends
+    // `-<instance_id>` (name_is_default) once the id is reserved.
+    let (name, name_is_default) = match opts.name {
+        Some(n) => (sanitize::sanitize_to_printable(&n, 64), false),
+        None => {
+            let basename = Path::new(&program)
+                .file_name()
+                .map(|b| b.to_string_lossy().to_string())
+                .unwrap_or_else(|| "session".into());
+            (sanitize::sanitize_to_printable(&basename, 48), true)
         }
     };
-    let size = resolve_size(None, &config);
-    // §11.3 default name: the sanitized program basename; `launch` appends
-    // `-<instance_id>` (via `name_is_default`) once the id is reserved, so cap the
-    // basename modestly to keep `<program>-<id>` tidy. (`--name` is line 117's
-    // full-flags step, which will pass an explicit name + `name_is_default: false`.)
-    let basename = Path::new(&program)
-        .file_name()
-        .map(|b| b.to_string_lossy().to_string())
-        .unwrap_or_else(|| "session".into());
-    let name = sanitize::sanitize_to_printable(&basename, 48);
+    let description = opts
+        .description
+        .map(|d| sanitize::sanitize_to_printable(&d, 256))
+        .unwrap_or_default();
 
     let spec = LaunchSpec {
         runtime_dir: config.resolve_runtime_dir(),
@@ -380,9 +456,8 @@ fn daemon_main(
         args: child_args,
         cwd,
         name,
-        // §11.3: unnamed launch → the default `<program>-<id>` (launch appends the id).
-        name_is_default: true,
-        description: String::new(),
+        name_is_default,
+        description,
         size,
         persist_argv: config.persist_argv,
         claude_program: config.program.clone(),
@@ -452,7 +527,7 @@ fn daemon_main(
             }
         }
 
-        let outcome = run_with_backend(conn, session, &config, spawned_at, shutdown).await;
+        let outcome = run_with_backend(conn, session, &config, size, spawned_at, shutdown).await;
         match outcome {
             Ok(SessionOutcome::Finalized | SessionOutcome::Shutdown) => 0,
             Ok(SessionOutcome::Disconnected(e)) => {
@@ -481,11 +556,13 @@ async fn run_with_backend(
     conn: CoordinatorConn,
     session: crawmux_host::supervisor::RunningSession,
     config: &Config,
+    size: Size,
     spawned_at: Instant,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<SessionOutcome, crawmux_host::host_runtime::RuntimeError> {
     use crawmux_core::config::VtBackend as Kind;
-    let size = resolve_size(None, config);
+    // `size` is the SAME resolved (cap-clamped) grid the LaunchSpec used, so the
+    // backend and the PTY winsize agree (esp. under `--size`).
     let glyphs = config.max_glyph_bytes;
     let opts = EncodeOptions::default();
     let cfg = config.clone();
@@ -559,54 +636,105 @@ async fn run_with_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
-    fn argv(v: &[&str]) -> Vec<OsString> {
+    /// Parse `run` args the way `cmd_run` does (synthetic argv[0]).
+    fn parse(v: &[&str]) -> Result<RunArgs, clap::Error> {
+        let argv =
+            std::iter::once(OsString::from("crawmux run")).chain(v.iter().map(OsString::from));
+        RunArgs::try_parse_from(argv)
+    }
+
+    fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
     }
 
     #[test]
     fn empty_args_run_the_default_program() {
-        let a = parse_args(&argv(&[])).unwrap();
-        assert!(!a.no_attach);
-        assert!(
-            a.command.is_empty(),
-            "empty command → the §14 default program"
-        );
+        let a = parse(&[]).unwrap();
+        assert!(!a.no_attach && a.name.is_none() && a.command.is_empty());
     }
 
     #[test]
-    fn the_no_attach_flag_is_parsed() {
-        let a = parse_args(&argv(&["--no-attach"])).unwrap();
+    fn flags_and_trailing_command() {
+        let a = parse(&[
+            "--no-attach",
+            "--name",
+            "web",
+            "--",
+            "claude",
+            "--dangerously",
+        ])
+        .unwrap();
         assert!(a.no_attach);
-        assert!(a.command.is_empty());
-    }
-
-    #[test]
-    fn no_attach_then_double_dash_then_command() {
-        let a = parse_args(&argv(&["--no-attach", "--", "claude", "--dangerously"])).unwrap();
-        assert!(a.no_attach);
+        assert_eq!(a.name.as_deref(), Some("web"));
         // Everything after `--` is the child's, including a `--flag`.
-        assert_eq!(a.command, argv(&["claude", "--dangerously"]));
+        assert_eq!(a.command, os(&["claude", "--dangerously"]));
     }
 
     #[test]
-    fn a_bare_command_starts_at_the_first_non_flag() {
-        // The first non-flag token and everything after it is the command — a
-        // later `--verbose` belongs to the child, not to crawmux.
-        let a = parse_args(&argv(&["sleep", "60", "--verbose"])).unwrap();
-        assert!(!a.no_attach);
-        assert_eq!(a.command, argv(&["sleep", "60", "--verbose"]));
+    fn a_bare_command_with_child_flags_needs_no_separator() {
+        // trailing_var_arg + allow_hyphen_values: the first positional starts the
+        // command and its `-`-flags ride along, so `run claude --foo` works without
+        // an explicit `--` (the docker-style convention).
+        let a = parse(&["claude", "--dangerously-skip-permissions"]).unwrap();
+        assert_eq!(a.command, os(&["claude", "--dangerously-skip-permissions"]));
     }
 
     #[test]
-    fn double_dash_first_passes_flags_through_to_the_child() {
-        let a = parse_args(&argv(&["--", "--no-attach"])).unwrap();
-        assert!(!a.no_attach, "after `--`, --no-attach is the CHILD's arg");
-        assert_eq!(a.command, argv(&["--no-attach"]));
+    fn the_full_flag_set_parses() {
+        let a = parse(&[
+            "--description",
+            "a session",
+            "--cwd",
+            "/tmp/work",
+            "--size",
+            "120x40",
+            "--runtime-dir",
+            "/run/rt",
+            "--host-label",
+            "laptop",
+            "--no-coordinator-autostart",
+            "--",
+            "sleep",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(a.description.as_deref(), Some("a session"));
+        assert_eq!(a.cwd, Some(PathBuf::from("/tmp/work")));
+        assert_eq!(
+            a.size,
+            Some(Size {
+                cols: 120,
+                rows: 40
+            })
+        );
+        assert_eq!(a.runtime_dir, Some(PathBuf::from("/run/rt")));
+        assert_eq!(a.host_label.as_deref(), Some("laptop"));
+        assert!(a.no_coordinator_autostart);
+        assert_eq!(a.command, os(&["sleep", "1"]));
     }
 
     #[test]
-    fn an_unknown_leading_flag_is_a_usage_error() {
-        assert!(parse_args(&argv(&["--bogus"])).is_err());
+    fn a_bad_flag_value_is_a_usage_error() {
+        // A malformed flag VALUE is a clap usage error (exit 2). (A leading
+        // unknown `--flag` before any program is instead taken as the command,
+        // per trailing_var_arg — the docker-style behavior above.)
+        let e = parse(&["--size", "not-a-size"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_bad_size_is_rejected() {
+        assert!(parse(&["--size", "wide"]).is_err());
+        assert!(parse(&["--size", "0x40"]).is_err());
+        assert!(parse(&["--size", "80x0"]).is_err());
+        assert_eq!(
+            parse_size("100x30").unwrap(),
+            Size {
+                cols: 100,
+                rows: 30
+            }
+        );
     }
 }
