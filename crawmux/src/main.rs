@@ -9,6 +9,8 @@
 //! never loads config (env-only, §13).
 
 #[cfg(unix)]
+mod cli;
+#[cfg(unix)]
 mod run_cmd;
 
 #[cfg(unix)]
@@ -16,24 +18,25 @@ fn main() {
     let mut args = std::env::args_os();
     let _argv0 = args.next();
     let first = args.next();
-    if first
-        .as_deref()
-        .map(|s| s == "hook-report")
-        .unwrap_or(false)
-    {
-        let rest: Vec<std::ffi::OsString> = args.collect();
-        std::process::exit(dispatch_hook_report(&rest));
-    }
-    if first.as_deref().map(|s| s == "run").unwrap_or(false) {
-        // `crawmux run` (M7 line 115). NB: run_cmd forks (daemonize) — it must
-        // be reached on this single-threaded path, before any runtime exists.
-        let rest: Vec<std::ffi::OsString> = args.collect();
-        std::process::exit(run_cmd::cmd_run(&rest));
-    }
+    let sub = first.as_deref().map(|s| s.to_string_lossy().into_owned());
+    let rest: Vec<std::ffi::OsString> = args.collect();
 
-    // Everything else: the remaining CLI surface is built at M7 lines 116-118.
-    eprintln!("crawmux: not yet implemented (build phase in progress)");
-    std::process::exit(2);
+    match sub.as_deref() {
+        Some("hook-report") => std::process::exit(dispatch_hook_report(&rest)),
+        // `crawmux run` (M7 line 115). NB: run_cmd forks (daemonize) — it must be
+        // reached on this single-threaded path, before any runtime exists.
+        Some("run") => std::process::exit(run_cmd::cmd_run(&rest)),
+        // §11.3 resolution + read/act subcommands (M7 line 117).
+        Some("attach") => std::process::exit(cli::cmd_attach(&rest)),
+        Some("kill") => std::process::exit(cli::cmd_kill(&rest)),
+        Some("ls") => std::process::exit(cli::cmd_ls(&rest)),
+        Some("ui") => std::process::exit(cli::cmd_ui(&rest)),
+        // `serve`, `init`, `diag`, and the full clap surface are lines 116-118.
+        _ => {
+            eprintln!("crawmux: not yet implemented (build phase in progress)");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// `crawmux hook-report` — the §8.3/§9.4 status reporter. **Always returns 0**

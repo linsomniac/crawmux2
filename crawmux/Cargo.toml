@@ -20,13 +20,13 @@ crawmux-coord.workspace = true
 crawmux-viewer.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+serde_json.workspace = true
 
 # `tests/hook_report.rs` spawns the real `crawmux hook-report` binary against a
 # throwaway 0700 status socket (M6 line 102) and decodes the STATUS frame it sends.
 [dev-dependencies]
 tempfile.workspace = true
 libc.workspace = true
-serde_json.workspace = true
 
 [features]
 # Passthrough: the runtime-default VT backend (D29). The run command selects it

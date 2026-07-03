@@ -94,10 +94,9 @@ fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
     panic!("condition not met within the timeout: {what}");
 }
 
-/// `crawmux run` with a fully controlled environment rooted under `rt`.
-fn run_cmd(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+/// Any `crawmux` subcommand with a fully controlled environment rooted under `rt`.
+fn bin(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
-        .arg("run")
         .args(args)
         .env_clear()
         // PATH: the child program (`sleep`) resolves pre-fork via execvp rules.
@@ -108,7 +107,14 @@ fn run_cmd(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
         // The auto-started Coordinator must not outlive the test.
         .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "1")
         .output()
-        .expect("spawn crawmux run")
+        .expect("spawn crawmux")
+}
+
+/// `crawmux run …` (the common launch entry).
+fn run_cmd(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    let mut full = vec!["run"];
+    full.extend_from_slice(args);
+    bin(rt, state, &full)
 }
 
 #[test]
@@ -196,4 +202,84 @@ fn an_unknown_flag_is_a_usage_error() {
         String::from_utf8_lossy(&out.stderr).contains("unknown flag"),
         "actionable message"
     );
+}
+
+#[test]
+fn ls_and_kill_resolve_a_running_instance() {
+    let rt = rt_or_skip!("cli");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Launch a real session (auto-starts the Coordinator).
+    let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "60"]);
+    assert!(
+        out.status.success(),
+        "run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    // Panic backstop for the real detached processes.
+    let mut guard = ProcGuard::default();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    let host_pid = desc.host_pid as i32;
+    let child_pid = desc.child_pid.expect("child") as i32;
+    guard.track(host_pid);
+    guard.track(child_pid);
+    if let Ok(txt) = std::fs::read_to_string(rt.path.join("coord.lock")) {
+        if let Ok(m) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(p) = m["pid"].as_u64() {
+                guard.track(p as i32);
+            }
+        }
+    }
+
+    // `ls` lists the instance with the §11.3 default name `sleep-<id>` (slice A).
+    let expect_name = format!("sleep-{id}");
+    let ls = bin(&rt.path, &state, &["ls"]);
+    assert!(
+        ls.status.success(),
+        "ls: {}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls_out.contains(&id), "ls lists the id:\n{ls_out}");
+    assert!(
+        ls_out.contains(&expect_name),
+        "ls shows the <program>-<id> name:\n{ls_out}"
+    );
+
+    // `ls --json` carries the full row; the name is the default, program `sleep`.
+    let lsj = bin(&rt.path, &state, &["ls", "--json"]);
+    assert!(lsj.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&lsj.stdout).expect("json array");
+    let mine = v
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["instance_id"] == serde_json::json!(id))
+        .expect("row present");
+    assert_eq!(mine["name"], serde_json::json!(expect_name));
+    assert_eq!(mine["program"], serde_json::json!("sleep"));
+
+    // A bogus selector fails to resolve (exit 1, actionable).
+    let miss = bin(&rt.path, &state, &["kill", "no-such-thing"]);
+    assert_eq!(miss.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&miss.stderr).contains("no instance matches"),
+        "actionable not-found: {}",
+        String::from_utf8_lossy(&miss.stderr)
+    );
+
+    // `kill <unique id-prefix>` resolves + terminates; the child is reaped.
+    let kill = bin(&rt.path, &state, &["kill", &id[..4]]);
+    assert!(
+        kill.status.success(),
+        "kill: {}",
+        String::from_utf8_lossy(&kill.stderr)
+    );
+    wait_until(|| !pid_alive(child_pid), "the child is reaped after kill");
+
+    // The host daemon lingers (EXITED, §11.4); the guard SIGKILLs host + coord on drop.
 }
