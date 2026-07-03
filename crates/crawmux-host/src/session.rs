@@ -95,8 +95,13 @@ pub enum SessionOutcome {
     Shutdown,
     /// The Coordinator connection was **permanently** lost — `reconnect` hit a terminal error
     /// (the id was re-taken, or a deterministic protocol fault) or exhausted its retry budget.
-    /// The instance itself may still be running (viewers attach to it directly), so the caller
-    /// decides what to do.
+    /// Before returning this, `run_session` has already **clean-stopped** the instance via
+    /// `finalize_on_disconnect` — the §4.5 teardown + finalize (reap the child if still running,
+    /// unlink the runtime files) — rather than orphaning the child + leaking stale files with no
+    /// Coordinator left to reconcile them (§5.2). This is a deliberate divergence from §15 (a
+    /// Coordinator outage should NOT stop a running instance): full headless survival is deferred
+    /// (see the `finalize_on_disconnect` AIDEV-TODO + the M7 checklist item). The caller typically
+    /// logs and exits.
     Disconnected(CoordinatorError),
 }
 
