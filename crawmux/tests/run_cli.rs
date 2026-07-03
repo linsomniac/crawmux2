@@ -58,6 +58,31 @@ fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// A panic backstop: SIGKILLs the real detached processes (host daemon, child,
+/// auto-started Coordinator) on drop, so a failing assertion mid-test cannot
+/// leak them past the run. The graceful-teardown assertions still run on the
+/// happy path — by then these kills are ESRCH no-ops.
+#[derive(Default)]
+struct ProcGuard(Vec<i32>);
+
+impl ProcGuard {
+    fn track(&mut self, pid: i32) {
+        if pid > 0 {
+            self.0.push(pid);
+        }
+    }
+}
+
+impl Drop for ProcGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -105,19 +130,31 @@ fn run_no_attach_launches_a_real_session_end_to_end() {
     crawmux_core::ids::InstanceId::parse(&id)
         .unwrap_or_else(|e| panic!("stdout must be the instance id, got {id:?}: {e:?}"));
 
-    // The flow really ran: the Coordinator socket, the instance's attach
-    // socket, and the descriptor all exist under the isolated runtime root.
+    // Record the real processes into the panic backstop BEFORE the assertions
+    // that could fail, so a mid-test panic never leaks the detached daemon/child/
+    // coordinator.
+    let mut guard = ProcGuard::default();
+    let desc_path = rt.path.join(format!("{id}.json"));
+    let desc = crawmux_core::descriptor::read(&desc_path).expect("descriptor readable");
+    let host_pid = desc.host_pid as i32;
+    let child_pid = desc.child_pid.expect("child recorded") as i32;
+    guard.track(host_pid);
+    guard.track(child_pid);
+    if let Ok(txt) = std::fs::read_to_string(rt.path.join("coord.lock")) {
+        if let Ok(m) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(p) = m["pid"].as_u64() {
+                guard.track(p as i32);
+            }
+        }
+    }
+
+    // The flow really ran: the Coordinator socket, the instance's attach socket,
+    // and both processes are live.
     assert!(rt.path.join("coord.sock").exists(), "coordinator is up");
     assert!(
         rt.path.join(format!("{id}.sock")).exists(),
         "the attach socket is bound"
     );
-    let desc_path = rt.path.join(format!("{id}.json"));
-    let desc = crawmux_core::descriptor::read(&desc_path).expect("descriptor readable");
-
-    // Both the detached host daemon and the real child are alive.
-    let host_pid = desc.host_pid as i32;
-    let child_pid = desc.child_pid.expect("child recorded") as i32;
     assert!(pid_alive(host_pid), "the host daemon is running");
     assert!(pid_alive(child_pid), "the child is running");
 

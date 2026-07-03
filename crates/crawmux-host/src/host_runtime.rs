@@ -360,6 +360,14 @@ where
             if let Err(e) = &result {
                 tracing::warn!(instance = %instance_id, error = %e, "PTY pump ended with an error");
             }
+            // AIDEV-TODO(M7): if the pump errored while the child is STILL ALIVE
+            // (pathological — >16 MiB undrained past the 1 MiB input gate, or a
+            // non-EPIPE master write error), the session is now frozen and
+            // input-dead: the hub serves the stale grid and this finalizer parks
+            // below on the reap wait until the operator Kills it. pty_io's own
+            // contract says "run errors → the Supervisor tears the session down";
+            // wire a producer-failed signal into run_session's select (treated
+            // like a Terminate) so the §4.5 teardown runs promptly instead.
             // Wait for the authoritative reap info, then publish the terminal
             // ScreenState exactly once (grid + code atomic, §6.2).
             let exit = loop {

@@ -163,7 +163,14 @@ fn hook_plan(config: &Config, program: &OsStr, args_empty: bool) -> Option<HookD
     }
     let crawmux_abs = std::env::current_exe().ok()?;
     let bundle = BundlePaths::resolve();
-    let settings_paths: Vec<_> = bundle.iter().map(|b| b.settings.clone()).collect();
+    let mut settings_paths: Vec<_> = bundle.iter().map(|b| b.settings.clone()).collect();
+    // §8.3: the cache key covers the resolved USER + PROJECT settings. Append the
+    // project layer (operator cwd) so a project-settings edit invalidates a cached
+    // verdict; `settings_fingerprint` tolerates absent files via typed sentinels.
+    if let Ok(cwd) = std::env::current_dir() {
+        settings_paths.push(cwd.join(".claude/settings.json"));
+        settings_paths.push(cwd.join(".claude/settings.local.json"));
+    }
     let work_base = config.resolve_runtime_dir();
     let params = ProbeParams {
         claude_bin: Path::new(program),
@@ -542,5 +549,60 @@ async fn run_with_backend(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn empty_args_run_the_default_program() {
+        let a = parse_args(&argv(&[])).unwrap();
+        assert!(!a.no_attach);
+        assert!(
+            a.command.is_empty(),
+            "empty command → the §14 default program"
+        );
+    }
+
+    #[test]
+    fn the_no_attach_flag_is_parsed() {
+        let a = parse_args(&argv(&["--no-attach"])).unwrap();
+        assert!(a.no_attach);
+        assert!(a.command.is_empty());
+    }
+
+    #[test]
+    fn no_attach_then_double_dash_then_command() {
+        let a = parse_args(&argv(&["--no-attach", "--", "claude", "--dangerously"])).unwrap();
+        assert!(a.no_attach);
+        // Everything after `--` is the child's, including a `--flag`.
+        assert_eq!(a.command, argv(&["claude", "--dangerously"]));
+    }
+
+    #[test]
+    fn a_bare_command_starts_at_the_first_non_flag() {
+        // The first non-flag token and everything after it is the command — a
+        // later `--verbose` belongs to the child, not to crawmux.
+        let a = parse_args(&argv(&["sleep", "60", "--verbose"])).unwrap();
+        assert!(!a.no_attach);
+        assert_eq!(a.command, argv(&["sleep", "60", "--verbose"]));
+    }
+
+    #[test]
+    fn double_dash_first_passes_flags_through_to_the_child() {
+        let a = parse_args(&argv(&["--", "--no-attach"])).unwrap();
+        assert!(!a.no_attach, "after `--`, --no-attach is the CHILD's arg");
+        assert_eq!(a.command, argv(&["--no-attach"]));
+    }
+
+    #[test]
+    fn an_unknown_leading_flag_is_a_usage_error() {
+        assert!(parse_args(&argv(&["--bogus"])).is_err());
     }
 }
