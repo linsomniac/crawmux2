@@ -665,23 +665,37 @@ pub fn cmd_diag(rest: &[OsString]) -> i32 {
             eprintln!("crawmux diag: send failed: {e}");
             return 1;
         }
-        loop {
-            match client.recv().await {
-                Ok(Some(CoordToViewer::Diag { json })) => {
-                    println!("{json}");
-                    return 0;
+        // Bound the wait: a wedged Coordinator (accepted, never answers) must not hang
+        // `diag` either (§11.3, same guard as `query_dashboard`).
+        let read = async {
+            loop {
+                match client.recv().await {
+                    Ok(Some(CoordToViewer::Diag { json })) => {
+                        println!("{json}");
+                        return 0;
+                    }
+                    Ok(Some(_)) => continue, // tolerate an interleaved frame
+                    Ok(None) => {
+                        eprintln!(
+                            "crawmux diag: the Coordinator closed the connection before answering"
+                        );
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("crawmux diag: read failed: {e}");
+                        return 1;
+                    }
                 }
-                Ok(Some(_)) => continue, // tolerate an interleaved frame
-                Ok(None) => {
-                    eprintln!(
-                        "crawmux diag: the Coordinator closed the connection before answering"
-                    );
-                    return 1;
-                }
-                Err(e) => {
-                    eprintln!("crawmux diag: read failed: {e}");
-                    return 1;
-                }
+            }
+        };
+        match tokio::time::timeout(config.query_timeout(), read).await {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!(
+                    "crawmux diag: the Coordinator did not answer within {:?}; it may be wedged",
+                    config.query_timeout()
+                );
+                1
             }
         }
     })
