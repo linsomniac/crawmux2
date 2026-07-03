@@ -801,8 +801,10 @@ mod tests {
 
         // Recognized claude → status socket bound, but injection was SKIPPED.
         assert!(session.status_listener.is_some());
-        assert_eq!(
-            session.expected_session_id, None,
+        // Plain `assert!` (not `assert_eq!`): on failure `assert_eq!` would Debug-dump
+        // the (session-id) operands into the log (§13). The message carries the intent.
+        assert!(
+            session.expected_session_id.is_none(),
             "a skipped injection must leave no expected session id (→ §8.6 degraded)"
         );
         // But the token IS still retained: this is exactly the token-only §8.6 input
@@ -871,9 +873,11 @@ mod tests {
             .iter()
             .position(|l| *l == "--settings")
             .expect("--settings injected");
-        assert_eq!(
-            lines.get(idx + 1),
-            Some(&injected.as_str()),
+        // Plain `assert!` (not `assert_eq!`): `assert_eq!` would Debug-dump the raw
+        // `--settings` payload (both operands) into the log on failure (§13); the
+        // redacted message is enough.
+        assert!(
+            lines.get(idx + 1) == Some(&injected.as_str()),
             "the generated hooks JSON is the --settings value: {}",
             redact_argv_dump(&lines)
         );
