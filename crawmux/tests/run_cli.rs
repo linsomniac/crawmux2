@@ -417,6 +417,26 @@ fn serve_starts_a_coordinator_and_rejects_a_second() {
 }
 
 #[test]
+fn serve_force_requires_replace() {
+    let rt = rt_or_skip!("srvf");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    // `--force` without `--replace` is a usage error (the spec grammar is
+    // `--replace --force`); clap rejects it before anything is spawned.
+    let out = bin(&rt.path, &state, &["serve", "--force"]);
+    assert_eq!(out.status.code(), Some(2), "serve --force alone → exit 2");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--replace"),
+        "actionable: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !rt.path.join("coord.sock").exists(),
+        "nothing was spawned on the usage error"
+    );
+}
+
+#[test]
 fn init_installs_checks_and_uninstalls_the_hook_bundle() {
     let rt = rt_or_skip!("init");
     // A fresh 0700 Claude config dir (install refuses a group/other-writable one).
@@ -506,6 +526,14 @@ fn diag_dumps_the_coordinator_state_as_json() {
         "diag: {}",
         String::from_utf8_lossy(&diag.stderr)
     );
+    // §13: the diag JSON must never carry a secret-bearing field.
+    let raw = String::from_utf8_lossy(&diag.stdout);
+    for forbidden in ["argv", "token", "session_id", "session-id", "detail"] {
+        assert!(
+            !raw.contains(forbidden),
+            "diag JSON leaked a {forbidden:?} field:\n{raw}"
+        );
+    }
     let v: serde_json::Value = serde_json::from_slice(&diag.stdout).expect("diag json");
     assert_eq!(
         v["coordinator"]["pid"].as_u64(),

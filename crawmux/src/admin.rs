@@ -42,8 +42,9 @@ struct ServeArgs {
     #[arg(long)]
     replace: bool,
     /// With `--replace`: forcibly take over a **wedged-but-alive** Coordinator
-    /// (`SIGTERM`→grace→`SIGKILL` the validated owner, §5.4).
-    #[arg(long)]
+    /// (`SIGTERM`→grace→`SIGKILL` the validated owner, §5.4). Requires `--replace`
+    /// (the spec grammar is `--replace --force`).
+    #[arg(long, requires = "replace")]
     force: bool,
 }
 

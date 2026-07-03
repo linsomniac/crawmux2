@@ -545,6 +545,8 @@ enum ViewerSessionEnd {
     Eof,
     /// A one-shot `Query` was answered with a `Dashboard`; the connection is closed (§9.2).
     QueryComplete,
+    /// A one-shot `Diag` was answered with the JSON dump; the connection is closed (§16).
+    DiagComplete,
     /// A subscribed viewer fell too far behind the dashboard delta stream (the §7.4
     /// slow-viewer-disconnect analog, M4 line 78); the connection is closed so it can reconnect
     /// with a fresh subscription. Two paths reach here: the fan-out hub dropped the viewer because
@@ -585,6 +587,9 @@ pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordCont
                 coord_pid = ctx.pid(),
                 "VIEWER_COORD one-shot Query complete"
             )
+        }
+        ViewerSessionEnd::DiagComplete => {
+            tracing::debug!(coord_pid = ctx.pid(), "VIEWER_COORD one-shot Diag complete")
         }
         ViewerSessionEnd::Lagged => {
             tracing::debug!(
@@ -842,7 +847,15 @@ async fn handle_viewer_msg(
         }
         // One-shot diagnostics (§16): reply with the JSON dump, then the caller
         // closes (like `Query`).
-        ViewerToCoord::Diag => send_or_end(framed, codec, write_deadline, &apply_diag(ctx)).await,
+        // One-shot diagnostics (§16): reply with the JSON dump, then CLOSE (like
+        // `Query` — this is not a subscription).
+        ViewerToCoord::Diag => {
+            let reply = apply_diag(ctx);
+            match send_viewer(framed, &reply, codec, write_deadline).await {
+                Ok(()) => ViewerStep::End(ViewerSessionEnd::DiagComplete),
+                Err(end) => ViewerStep::End(end),
+            }
+        }
         // `Unsubscribe` carries no `req_id` (no reply) — just stop streaming deltas.
         ViewerToCoord::Unsubscribe => ViewerStep::Unsubscribed,
     }

@@ -286,8 +286,22 @@ fn read_marker(mut file: &File) -> io::Result<LockMarker> {
 /// Read the two-phase marker from a `coord.lock` path (a passive `O_RDONLY` read;
 /// does NOT touch the advisory `flock`, so the live owner can read its own
 /// marker). Used by `crawmux diag` (§16) to report the lock state.
+///
+/// Opened `O_NOFOLLOW|O_CLOEXEC` and confirmed a **regular file** (mirroring
+/// [`open_lock_file`], §13): even within the 0700 runtime dir, refuse to follow a
+/// same-user planted symlink or block on a FIFO.
 pub fn read_lock_marker(path: &Path) -> io::Result<LockMarker> {
-    let file = File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "coord.lock is not a regular file",
+        ));
+    }
     read_marker(&file)
 }
 
