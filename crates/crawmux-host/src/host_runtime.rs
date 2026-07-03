@@ -71,12 +71,10 @@ const EMISSION_BUFFER: usize = 64;
 
 /// A watch-backed shutdown signal for the sibling tasks (resolves when
 /// [`run_instance`]'s terminal event fires or the sender is dropped).
-fn shutdown_signal(mut rx: watch::Receiver<bool>) -> impl Future<Output = ()> {
-    async move {
-        while !*rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                break;
-            }
+async fn shutdown_signal(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
         }
     }
 }

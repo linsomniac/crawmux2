@@ -9,6 +9,9 @@
 //! never loads config (env-only, §13).
 
 #[cfg(unix)]
+mod run_cmd;
+
+#[cfg(unix)]
 fn main() {
     let mut args = std::env::args_os();
     let _argv0 = args.next();
@@ -21,8 +24,14 @@ fn main() {
         let rest: Vec<std::ffi::OsString> = args.collect();
         std::process::exit(dispatch_hook_report(&rest));
     }
+    if first.as_deref().map(|s| s == "run").unwrap_or(false) {
+        // `crawmux run` (M7 line 115). NB: run_cmd forks (daemonize) — it must
+        // be reached on this single-threaded path, before any runtime exists.
+        let rest: Vec<std::ffi::OsString> = args.collect();
+        std::process::exit(run_cmd::cmd_run(&rest));
+    }
 
-    // Everything else: the real CLI dispatch is built at M7.
+    // Everything else: the remaining CLI surface is built at M7 lines 116-118.
     eprintln!("crawmux: not yet implemented (build phase in progress)");
     std::process::exit(2);
 }
