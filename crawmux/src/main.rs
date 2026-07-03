@@ -39,13 +39,44 @@ fn main() {
         Some("serve") => std::process::exit(admin::cmd_serve(&rest)),
         Some("init") => std::process::exit(admin::cmd_init(&rest)),
         Some("diag") => std::process::exit(cli::cmd_diag(&rest)),
-        // The optional top-level clap surface (`crawmux --help`) is line 119's polish.
-        _ => {
-            eprintln!("crawmux: not yet implemented (build phase in progress)");
+        // No/unknown subcommand → usage. (A unified top-level `clap` parser with
+        // `crawmux --help` per-subcommand help is deferred polish; each subcommand
+        // already has its own `--help` via its clap args.)
+        Some("--help" | "-h" | "help") => {
+            print!("{USAGE}");
+            std::process::exit(0);
+        }
+        None => {
+            print!("{USAGE}");
+            std::process::exit(2);
+        }
+        Some(other) => {
+            eprintln!("crawmux: unknown command {other:?}\n\n{USAGE}");
             std::process::exit(2);
         }
     }
 }
+
+/// Top-level usage — the wired subcommands (each has its own `--help`).
+#[cfg(unix)]
+const USAGE: &str = "\
+crawmux — coordinate many terminal sessions
+
+Usage: crawmux <command> [options]
+
+Commands:
+  run [opts] [--] <cmd...>   Launch a session under a Coordinator (§4.4)
+  attach <name|id> [--steal] Attach a controller viewer to a session
+  ls [--json] [--history <id>]  List sessions / one session's status history
+  kill <name|id> [--grace <s>] [--force]  Terminate a running session
+  ui                         Open the interactive dashboard
+  serve [--replace [--force]]  Run the Coordinator (detached)
+  init [--check | --uninstall]  Install/verify/remove the Claude hook bundle
+  diag                       Dump Coordinator diagnostics as JSON
+  hook-report --source <m>   (internal) the Claude status-hook reporter
+
+Run `crawmux <command> --help` for a command's options.
+";
 
 /// `crawmux hook-report` — the §8.3/§9.4 status reporter. **Always returns 0**
 /// (the §18 fire-and-forget invariant): the whole dispatch is wrapped in
