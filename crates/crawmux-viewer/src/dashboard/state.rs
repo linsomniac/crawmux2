@@ -51,6 +51,9 @@ pub enum Applied {
     },
     /// Status history arrived for the detail pane.
     History { key: Key, events: Vec<HistoryEvent> },
+    /// A message with no dashboard effect — e.g. a stray `Diag` (the `crawmux
+    /// diag` response is CLI-only, never delivered to a dashboard subscriber).
+    Ignored,
 }
 
 /// The pure dashboard state: the instance map, the viewer-controlled-session key
@@ -124,6 +127,9 @@ impl DashboardModel {
                 key: (host_id, instance_id),
                 events,
             },
+            // `crawmux diag` is answered on its own one-shot connection; a
+            // dashboard subscriber never receives it. Ignore defensively.
+            CoordToViewer::Diag { .. } => Applied::Ignored,
         }
     }
 

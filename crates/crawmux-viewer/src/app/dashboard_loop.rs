@@ -137,6 +137,7 @@ where
                     edit, ok, message, ..
                 } => ui.set_status(format_ack(edit.as_ref(), ok, message.as_deref())),
                 Applied::History { key, events } => history = Some((key, events)),
+                Applied::Ignored => {}
             },
             Step::Redraw => {}
         }

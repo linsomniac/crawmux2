@@ -697,6 +697,16 @@ impl Registry {
         self.instances.values()
     }
 
+    /// Diagnostic (`crawmux diag`, §16) view of the id reservations: each
+    /// `(host_id, instance_id, expiry_ms, active_at_now)`. Read-only.
+    #[must_use]
+    pub fn reservation_diag(&self, now: u64) -> Vec<(HostId, InstanceId, u64, bool)> {
+        self.reservations
+            .iter()
+            .map(|((host, id), r)| (*host, id.clone(), r.expires_at, r.is_active(now)))
+            .collect()
+    }
+
     /// The control connection that owns `key`'s registration ([`UNOWNED_CONN`] for a
     /// seeded/disowned record), or `None` if unregistered — the ViewerHandler reads this to
     /// route an operator push to the owning host (M4 line 77).

@@ -623,6 +623,55 @@ pub fn cmd_ui(rest: &[OsString]) -> i32 {
     }
 }
 
+/// `crawmux diag` — dump the Coordinator's diagnostics as JSON (§16): the
+/// registry rows, active id reservations, and the lock marker.
+pub fn cmd_diag(rest: &[OsString]) -> i32 {
+    if let Some(a) = rest.first() {
+        eprintln!("crawmux diag: takes no arguments (got {a:?})");
+        return 2;
+    }
+    let config = match load_config() {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let rt = match runtime() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    rt.block_on(async move {
+        let mut client = match connect(&config).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("crawmux diag: {e}");
+                return 1;
+            }
+        };
+        if let Err(e) = client.send(&ViewerToCoord::Diag).await {
+            eprintln!("crawmux diag: send failed: {e}");
+            return 1;
+        }
+        loop {
+            match client.recv().await {
+                Ok(Some(CoordToViewer::Diag { json })) => {
+                    println!("{json}");
+                    return 0;
+                }
+                Ok(Some(_)) => continue, // tolerate an interleaved frame
+                Ok(None) => {
+                    eprintln!(
+                        "crawmux diag: the Coordinator closed the connection before answering"
+                    );
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("crawmux diag: read failed: {e}");
+                    return 1;
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

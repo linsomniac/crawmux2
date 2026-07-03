@@ -840,6 +840,9 @@ async fn handle_viewer_msg(
             };
             send_or_end(framed, codec, write_deadline, &reply).await
         }
+        // One-shot diagnostics (§16): reply with the JSON dump, then the caller
+        // closes (like `Query`).
+        ViewerToCoord::Diag => send_or_end(framed, codec, write_deadline, &apply_diag(ctx)).await,
         // `Unsubscribe` carries no `req_id` (no reply) — just stop streaming deltas.
         ViewerToCoord::Unsubscribe => ViewerStep::Unsubscribed,
     }
@@ -886,6 +889,50 @@ fn dashboard_snapshot(ctx: &CoordContext) -> Vec<InstanceInfo> {
         Ok(reg) => reg.records().map(viewmap::instance_info).collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Assemble the `crawmux diag` JSON dump (§16): the coordinator's pid + on-disk
+/// lock marker, the full registry rows (the same redaction-safe `InstanceInfo`
+/// as the dashboard — no argv/token/detail), and the active id reservations.
+fn apply_diag(ctx: &CoordContext) -> CoordToViewer {
+    let now = ctx.now_ms();
+    let (instances, reservations) = match ctx.registry().lock() {
+        Ok(reg) => (
+            reg.records()
+                .map(viewmap::instance_info)
+                .collect::<Vec<_>>(),
+            reg.reservation_diag(now),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+    // The on-disk lock marker (passive read; does not touch the flock we hold).
+    let lock =
+        crate::election::read_lock_marker(&ctx.config().resolve_runtime_dir().join("coord.lock"))
+            .ok();
+    let reservations_json: Vec<_> = reservations
+        .iter()
+        .map(|(host, id, expires_at, active)| {
+            serde_json::json!({
+                "host_id": host.to_string(),
+                "instance_id": id.to_string(),
+                "expires_at_ms": expires_at,
+                "active": active,
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "now_ms": now,
+        "coordinator": {
+            "pid": std::process::id(),
+            "lock": lock,
+        },
+        "live_instances": instances.len(),
+        "reservations_count": reservations.len(),
+        "instances": instances,
+        "reservations": reservations_json,
+    });
+    let json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    CoordToViewer::Diag { json }
 }
 
 /// A success `Ack` echoing `req_id`.

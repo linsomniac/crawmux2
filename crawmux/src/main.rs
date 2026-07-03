@@ -38,7 +38,8 @@ fn main() {
         // single-threaded path before any runtime exists.
         Some("serve") => std::process::exit(admin::cmd_serve(&rest)),
         Some("init") => std::process::exit(admin::cmd_init(&rest)),
-        // `diag` + the top-level clap surface are the rest of line 119.
+        Some("diag") => std::process::exit(cli::cmd_diag(&rest)),
+        // The optional top-level clap surface (`crawmux --help`) is line 119's polish.
         _ => {
             eprintln!("crawmux: not yet implemented (build phase in progress)");
             std::process::exit(2);

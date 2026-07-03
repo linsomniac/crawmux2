@@ -283,6 +283,14 @@ fn read_marker(mut file: &File) -> io::Result<LockMarker> {
     serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Read the two-phase marker from a `coord.lock` path (a passive `O_RDONLY` read;
+/// does NOT touch the advisory `flock`, so the live owner can read its own
+/// marker). Used by `crawmux diag` (§16) to report the lock state.
+pub fn read_lock_marker(path: &Path) -> io::Result<LockMarker> {
+    let file = File::open(path)?;
+    read_marker(&file)
+}
+
 /// One non-blocking election attempt: open + secure-check the lock file, then try the
 /// exclusive `flock`. Winning writes the `starting` marker; losing reads the live
 /// owner's marker (best-effort).

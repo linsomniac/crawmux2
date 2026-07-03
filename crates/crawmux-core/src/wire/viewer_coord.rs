@@ -166,6 +166,10 @@ pub enum ViewerToCoord {
         grace_ms: u32,
         force: bool,
     },
+    /// One-shot Coordinator diagnostics (`crawmux diag`, §16): answered with a
+    /// [`CoordToViewer::Diag`] JSON dump (registry + reservations + liveness +
+    /// lock state), then the connection closes.
+    Diag,
 }
 
 /// Coordinator → Viewer (§9.2).
@@ -198,6 +202,11 @@ pub enum CoordToViewer {
         host_id: HostId,
         instance_id: InstanceId,
     },
+    /// The `crawmux diag` (§16) JSON dump — registry + reservations + liveness +
+    /// lock state, assembled by the Coordinator (no secret fields — the same
+    /// redaction-safe registry rows as the dashboard, plus reservation ids + the
+    /// lock marker). The connection closes right after.
+    Diag { json: String },
 }
 
 impl Redact for ViewerToCoord {
@@ -285,6 +294,7 @@ impl Redact for ViewerToCoord {
                 "GetHistory{{host_id={host_id}, instance_id={instance_id}, limit={limit:?}}}"
             ),
             Self::Unsubscribe => "Unsubscribe".to_string(),
+            Self::Diag => "Diag".to_string(),
         }
     }
 }
@@ -324,6 +334,9 @@ impl Redact for CoordToViewer {
                 host_id,
                 instance_id,
             } => format!("InstanceRemoved{{host_id={host_id}, instance_id={instance_id}}}"),
+            // The diag JSON is redaction-safe by construction (§16), but keep the
+            // Debug/Redact form terse — a byte count only.
+            Self::Diag { json } => format!("Diag{{json={} bytes}}", json.len()),
         }
     }
 }
@@ -508,7 +521,8 @@ mod tests {
             }),
             10
         );
-        // CoordToViewer — every variant 0..5.
+        assert_eq!(idx(&ViewerToCoord::Diag), 11);
+        // CoordToViewer — every variant 0..6.
         assert_eq!(
             idx(&CoordToViewer::Ack {
                 req_id: ReqId(0),
@@ -534,6 +548,12 @@ mod tests {
                 instance_id: iid()
             }),
             5
+        );
+        assert_eq!(
+            idx(&CoordToViewer::Diag {
+                json: String::new()
+            }),
+            6
         );
     }
 

@@ -470,3 +470,67 @@ fn init_installs_checks_and_uninstalls_the_hook_bundle() {
     let bad = init(&["--check", "--uninstall"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn diag_dumps_the_coordinator_state_as_json() {
+    let rt = rt_or_skip!("diag");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Launch a session (auto-starts the Coordinator + registers an instance).
+    let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "60"]);
+    assert!(
+        out.status.success(),
+        "run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    let mut guard = ProcGuard::default();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    let host_pid = desc.host_pid as i32;
+    guard.track(host_pid);
+    guard.track(desc.child_pid.expect("child") as i32);
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.path.join("coord.lock")).expect("lock marker"),
+    )
+    .expect("marker json");
+    let coord_pid = marker["pid"].as_u64().expect("marker pid") as i32;
+    guard.track(coord_pid);
+
+    // `crawmux diag` dumps the Coordinator state as JSON.
+    let diag = bin(&rt.path, &state, &["diag"]);
+    assert!(
+        diag.status.success(),
+        "diag: {}",
+        String::from_utf8_lossy(&diag.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&diag.stdout).expect("diag json");
+    assert_eq!(
+        v["coordinator"]["pid"].as_u64(),
+        Some(coord_pid as u64),
+        "diag reports the coordinator pid"
+    );
+    assert_eq!(
+        v["coordinator"]["lock"]["state"],
+        serde_json::json!("ready")
+    );
+    let has_instance = v["instances"]
+        .as_array()
+        .expect("instances array")
+        .iter()
+        .any(|r| r["instance_id"] == serde_json::json!(id));
+    assert!(has_instance, "diag lists the running instance:\n{v:#}");
+
+    // `diag` takes no arguments.
+    let bad = bin(&rt.path, &state, &["diag", "--nope"]);
+    assert_eq!(bad.status.code(), Some(2));
+
+    // Teardown: SIGTERM the host + coordinator; SIGKILL the child.
+    unsafe {
+        libc::kill(host_pid, libc::SIGTERM);
+        libc::kill(coord_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+}
