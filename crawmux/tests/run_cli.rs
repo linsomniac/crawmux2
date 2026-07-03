@@ -2,8 +2,10 @@
 //! the whole subcommand surface end to end against an isolated runtime/state
 //! root — `run` (fork → ReserveId → bind/spawn/register a REAL child → readiness),
 //! `ls`/`kill` (§11.3 resolution), the `run` flag set, `serve`/`init`/`diag`, and
-//! the **§17 / line-120(i) scalability gate** (`scale_stub_ptys_...`, #[ignore]'d,
-//! ≥50 stub PTYs → bounded crawmux overhead + a responsive dashboard).
+//! the two **§17 / line-120 scalability gates** (both #[ignore]'d): (i)
+//! `scale_stub_ptys_...` — ≥50 stub PTYs → bounded crawmux overhead + a responsive
+//! dashboard; (ii) `scale_real_claude_...` — the PAID ≥10-real-`claude` gate
+//! (status churn correct, dashboard responsive, no hook backlog).
 //!
 //! Anchors under a validated `$XDG_RUNTIME_DIR` (the §13 walk refuses 1777
 //! roots); SKIPs when absent/insecure. Auto-started Coordinators get a 1-second
@@ -614,6 +616,185 @@ fn scale_stub_ptys_within_crawmux_overhead_budget() {
         libc::kill(coord_pid, libc::SIGTERM);
     }
     wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+}
+
+// The §17 / checklist-line-120(ii) REQUIRED real-`claude` scale gate: ≥N (default
+// 10) concurrent REAL claude sessions each running one trivial turn, asserting the
+// status pipeline churns correctly under real hook/VT load (no session stuck at
+// UNKNOWN/STARTING; all reach a turn-complete IDLE/EXITED) and the dashboard stays
+// responsive. This is the representative "many sessions" validation (the stub gate
+// above only measures overhead).
+//
+// **PAID** — spends real API tokens. Double-guarded: #[ignore]'d AND requires
+// PAID_CLAUDE_GATE=1, so it never runs by accident. N = $CLAUDE_SCALE_N
+// (default 10). Uses the REAL environment (inherited, for claude's auth) with an
+// isolated CRAWMUX_RUNTIME_DIR/XDG_STATE_HOME; runs claude in the repo root (a
+// trusted dir, so no interactive trust prompt blocks a session).
+#[test]
+#[ignore = "PAID real-claude scale gate (§17 / line 120(ii)); set PAID_CLAUDE_GATE=1"]
+fn scale_real_claude_status_churns_under_load() {
+    if std::env::var("PAID_CLAUDE_GATE").as_deref() != Ok("1") {
+        eprintln!("skip: PAID gate — set PAID_CLAUDE_GATE=1 to run (spends API tokens)");
+        return;
+    }
+    let claude = which_claude();
+    let Some(claude) = claude else {
+        eprintln!("skip: no `claude` binary found");
+        return;
+    };
+    let rt = rt_or_skip!("rclaude");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let n: usize = std::env::var("CLAUDE_SCALE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    // A trusted cwd (the repo root) avoids claude's first-run trust prompt.
+    let trusted_cwd = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    const PROMPT: &str = "Reply with the single word OK and nothing else.";
+
+    // Launch a real claude session (inherit the real env for auth; isolate only
+    // the crawmux runtime/state). `crawmux run` returns after readiness — the turn
+    // runs asynchronously in the detached daemon.
+    let launch = |cwd_str: &str| {
+        Command::new(BIN)
+            .args([
+                "run",
+                "--no-attach",
+                "--cwd",
+                cwd_str,
+                "--",
+                &claude,
+                PROMPT,
+            ])
+            .env("CRAWMUX_RUNTIME_DIR", &rt.path)
+            .env("XDG_STATE_HOME", &state)
+            .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "600")
+            .output()
+            .expect("spawn crawmux run claude")
+    };
+
+    let cwd_str = trusted_cwd.to_string_lossy().into_owned();
+    let mut guard = ProcGuard::default();
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let out = launch(&cwd_str);
+        assert!(
+            out.status.success(),
+            "run claude #{i}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Ok(desc) = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))) {
+            guard.track(desc.host_pid as i32);
+            if let Some(c) = desc.child_pid {
+                guard.track(c as i32);
+            }
+        }
+        ids.push(id);
+    }
+    if let Ok(txt) = std::fs::read_to_string(rt.path.join("coord.lock")) {
+        if let Ok(m) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(p) = m["pid"].as_u64() {
+                guard.track(p as i32);
+            }
+        }
+    }
+
+    // Poll `ls --json` until every session churns to a turn-complete state, tracking
+    // dashboard responsiveness. Real turns take seconds; 10 concurrent under a
+    // trivial prompt settle well within the budget.
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut worst_ls = Duration::ZERO;
+    let mut saw_working = false;
+    let statuses = |out: &[u8]| -> std::collections::HashMap<String, String> {
+        serde_json::from_slice::<serde_json::Value>(out)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| {
+                Some((
+                    r["instance_id"].as_str()?.to_string(),
+                    r["status"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    loop {
+        let t0 = Instant::now();
+        let ls = bin(&rt.path, &state, &["ls", "--json"]);
+        let elapsed = t0.elapsed();
+        worst_ls = worst_ls.max(elapsed);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dashboard unresponsive: ls took {elapsed:?} (hook/fan-out backlog?)"
+        );
+        assert!(
+            ls.status.success(),
+            "ls: {}",
+            String::from_utf8_lossy(&ls.stderr)
+        );
+        let map = statuses(&ls.stdout);
+        assert_eq!(map.len(), n, "dashboard lists all {n} sessions");
+        if map.values().any(|s| s == "working") {
+            saw_working = true;
+        }
+        let done = ids
+            .iter()
+            .all(|id| matches!(map.get(id).map(String::as_str), Some("idle" | "exited")));
+        if done {
+            // No session degraded to UNKNOWN (hooks delivered) or stuck STARTING.
+            for id in &ids {
+                let st = map.get(id).map(String::as_str).unwrap_or("<missing>");
+                assert!(
+                    matches!(st, "idle" | "exited"),
+                    "session {id} ended at {st:?}, not a turn-complete state"
+                );
+            }
+            eprintln!(
+                "REAL-CLAUDE SCALE GATE (§17 line 120(ii)): {n} sessions churned \
+                 STARTING→{}→turn-complete; worst ls {worst_ls:?}; no UNKNOWN/backlog",
+                if saw_working {
+                    "WORKING"
+                } else {
+                    "(working unobserved between polls)"
+                }
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let summary: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{}={}",
+                        &id[..4],
+                        map.get(id).map(String::as_str).unwrap_or("?")
+                    )
+                })
+                .collect();
+            panic!("timed out waiting for status churn; statuses: {summary:?}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // Teardown: kill the sessions (they idle after the turn) + the Coordinator.
+    drop(guard); // SIGKILLs all tracked pids
+}
+
+/// Resolve the `claude` binary (PATH lookup) for the paid gate.
+fn which_claude() -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("claude"))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 #[test]
