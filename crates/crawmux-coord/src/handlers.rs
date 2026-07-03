@@ -2672,6 +2672,211 @@ mod tests {
         }
     }
 
+    /// Poll the registry until `key`'s status is `want` (bounded) — a host
+    /// `StatusUpdate` has no reply, so this synchronizes the driving-through-the-handler
+    /// steps of the end-to-end test.
+    async fn wait_for_status(ctx: &Arc<CoordContext>, key: &InstanceKey, want: Status) {
+        for _ in 0..400 {
+            if ctx.registry().lock().unwrap().get(key).map(|r| r.status) == Some(want) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("status did not reach {want:?} within the timeout");
+    }
+
+    /// The M7 Definition-of-Done end-to-end test (§18 / checklist line 122), COORDINATOR
+    /// control plane: one host + one subscribed viewer driven through the whole lifecycle
+    /// — (Hello implicit) → ReserveId → Register → StatusUpdate → Subscribe (Dashboard +
+    /// deltas) → operator metadata edit (SetName precedence + ApplyMetadata push) → Kill
+    /// (Terminate) → EXITED → Dismiss (FinalizeExited) → InstanceRemoved. (The attach-grid
+    /// snapshot/deltas are the VIEWER_HOST channel — covered by the M5 attach tests and
+    /// the real-binary `run_cli` end-to-end.)
+    #[tokio::test]
+    async fn m7_dod_lifecycle_end_to_end_through_the_coordinator() {
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+
+        // --- Host: (Hello implicit in the connection) ReserveId → Register → Working ---
+        let (hc, hs) = UnixStream::pair().unwrap();
+        let ctxh = Arc::clone(&ctx);
+        let hhandle =
+            tokio::spawn(async move { run_host(frame(hs), CodecId::Postcard, &ctxh).await });
+        let mut h = frame(hc);
+
+        send(
+            &mut h,
+            &HostToCoord::ReserveId {
+                host_id: host,
+                instance_id: iid(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut h).await,
+            CoordToHost::IdResult {
+                ok: true,
+                resample: false
+            }
+        ));
+        send(&mut h, &register_msg(host, "host-name")).await;
+        assert!(matches!(
+            recv(&mut h).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+        send(
+            &mut h,
+            &HostToCoord::StatusUpdate {
+                instance_id: iid(),
+                status: Status::Working,
+                status_summary: None,
+                stall_hint: None,
+                exit_code: None,
+                exit_reason: None,
+                activity_at: 1_700_000_000_500,
+            },
+        )
+        .await;
+        wait_for_status(&ctx, &key, Status::Working).await;
+
+        // --- Viewer: Subscribe → the initial Dashboard snapshot ---
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+        vsend(&mut v, &ViewerToCoord::Subscribe).await;
+        match vrecv(&mut v).await {
+            CoordToViewer::Dashboard { instances } => {
+                assert_eq!(instances.len(), 1);
+                assert_eq!(instances[0].name, "host-name");
+                assert_eq!(instances[0].status, Status::Working);
+            }
+            other => panic!("expected Dashboard, got {other:?}"),
+        }
+
+        // --- Metadata precedence: operator SetName → Ack + ApplyMetadata to the host;
+        //     the dashboard now shows the OPERATOR name (not the host-reported one) ---
+        vsend(
+            &mut v,
+            &ViewerToCoord::SetName {
+                req_id: ReqId(1),
+                host_id: host,
+                instance_id: iid(),
+                name: "operator-name".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(1),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut h).await {
+            CoordToHost::ApplyMetadata {
+                instance_id, name, ..
+            } => {
+                assert_eq!(instance_id, iid());
+                assert_eq!(name.as_deref(), Some("operator-name"));
+            }
+            other => panic!("expected ApplyMetadata, got {other:?}"),
+        }
+        ctx.dashboard_broadcast(ctx.now_ms(), crate::dashboard::LAST_ACTIVITY_REFRESH_MS);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceUpdated { info } => assert_eq!(info.name, "operator-name"),
+            other => panic!("expected InstanceUpdated(name), got {other:?}"),
+        }
+
+        // --- Kill → Ack + Terminate to the host (grace→force is the host's policy) ---
+        vsend(
+            &mut v,
+            &ViewerToCoord::Kill {
+                req_id: ReqId(2),
+                host_id: host,
+                instance_id: iid(),
+                force: false,
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(2),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut h).await {
+            CoordToHost::Terminate { instance_id, .. } => assert_eq!(instance_id, iid()),
+            other => panic!("expected Terminate, got {other:?}"),
+        }
+
+        // --- The host reports the child EXITED → the instance goes EXITED-lingering ---
+        send(
+            &mut h,
+            &HostToCoord::StatusUpdate {
+                instance_id: iid(),
+                status: Status::Exited,
+                status_summary: None,
+                stall_hint: None,
+                exit_code: Some(0),
+                exit_reason: Some(ExitReason::NonzeroExit),
+                activity_at: 1_700_000_001_000,
+            },
+        )
+        .await;
+        wait_for_status(&ctx, &key, Status::Exited).await;
+        ctx.dashboard_broadcast(ctx.now_ms(), crate::dashboard::LAST_ACTIVITY_REFRESH_MS);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceUpdated { info } => assert_eq!(info.status, Status::Exited),
+            other => panic!("expected InstanceUpdated(exited), got {other:?}"),
+        }
+
+        // --- Dismiss the EXITED instance → Ack + FinalizeExited to the host →
+        //     the instance leaves the Registry → InstanceRemoved delta ---
+        vsend(
+            &mut v,
+            &ViewerToCoord::Dismiss {
+                req_id: ReqId(3),
+                host_id: host,
+                instance_id: iid(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(3),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut h).await {
+            CoordToHost::FinalizeExited { instance_id } => assert_eq!(instance_id, iid()),
+            other => panic!("expected FinalizeExited, got {other:?}"),
+        }
+        assert!(
+            !ctx.registry().lock().unwrap().is_registered(&key),
+            "the instance is removed from the Registry after dismiss"
+        );
+        ctx.dashboard_broadcast(ctx.now_ms(), crate::dashboard::LAST_ACTIVITY_REFRESH_MS);
+        match vrecv(&mut v).await {
+            CoordToViewer::InstanceRemoved {
+                host_id,
+                instance_id,
+            } => {
+                assert_eq!(host_id, host);
+                assert_eq!(instance_id, iid());
+            }
+            other => panic!("expected InstanceRemoved, got {other:?}"),
+        }
+
+        drop(v);
+        vhandle.await.unwrap();
+        drop(h);
+        hhandle.await.unwrap();
+    }
+
     #[tokio::test]
     async fn get_history_replies_with_an_empty_history_without_a_store() {
         // With no durable Store (in-memory-only / test context) GetHistory is wired
