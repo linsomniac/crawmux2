@@ -790,6 +790,12 @@ impl Registry {
                 last_seen: p.last_seen,
                 // In-memory only (§12/§79): the true status-change time is never persisted, so
                 // restore a best-effort proxy — the status was last known current at `last_seen`.
+                // AIDEV-NOTE: this proxy is also the EXITED linger clock (line 121) across a
+                // Coordinator restart. It trends LATER than the true exit — a re-registering
+                // lingering host bumps persisted `last_seen` — so a finite `exited_linger` may
+                // finalize a restart-surviving EXITED row LATER than configured, but NEVER
+                // prematurely (the safe direction). An exact cross-restart linger would need a
+                // persisted `last_status_change_at`; deferred by the §12 in-memory-only model.
                 last_status_change_at: p.last_seen,
             };
             self.instances.insert(key, record);

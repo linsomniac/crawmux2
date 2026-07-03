@@ -2625,6 +2625,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linger_timer_finalizes_a_host_gone_exited_instance() {
+        // A host-crash linger: reconciled to EXITED + disowned (UNOWNED_CONN). The
+        // sweep finalizes it with NO host push (there is no live host to notify).
+        let ctx = Arc::new(CoordContext::new(Config {
+            exited_linger_secs: Some(1),
+            ..Config::default()
+        }));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            reg.register(&key, 1, reg_fields("running"), 1000);
+            reg.reconcile_to_exited(&key, 1500, ExitReason::Other); // → EXITED + UNOWNED_CONN
+        }
+        finalize_expired_lingers(&ctx);
+        assert!(
+            !ctx.registry().lock().unwrap().is_registered(&key),
+            "a host-gone (disowned) EXITED linger is finalized"
+        );
+    }
+
+    #[tokio::test]
+    async fn linger_timer_finalizes_every_expired_instance_in_one_sweep() {
+        // Multiple expired EXITED instances (distinct hosts) are all finalized in one
+        // sweep — exercises the collect-keys-then-dismiss loop.
+        let ctx = Arc::new(CoordContext::new(Config {
+            exited_linger_secs: Some(1),
+            ..Config::default()
+        }));
+        let keys: Vec<InstanceKey> = (0..3).map(|_| (HostId::generate(), iid())).collect();
+        {
+            let mut reg = ctx.registry().lock().unwrap();
+            for key in &keys {
+                reg.register(key, 1, reg_fields("running"), 1000);
+                reg.reconcile_to_exited(key, 1500, ExitReason::Other);
+            }
+        }
+        finalize_expired_lingers(&ctx);
+        let reg = ctx.registry().lock().unwrap();
+        for key in &keys {
+            assert!(
+                !reg.is_registered(key),
+                "every expired EXITED instance is finalized in one sweep"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn get_history_replies_with_an_empty_history_without_a_store() {
         // With no durable Store (in-memory-only / test context) GetHistory is wired
         // end-to-end but returns empty (status-event *append* is M4 line 80).
