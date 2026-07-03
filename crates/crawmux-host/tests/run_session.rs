@@ -21,14 +21,17 @@ use std::time::Duration;
 
 use crawmux_coord::{serve_accept_loop, CoordContext};
 use crawmux_core::config::{Config, Size};
-use crawmux_core::status::Status;
+use crawmux_core::status::{Status, StatusSummary};
 use crawmux_core::wire::host_coord::CoordToHost;
 use crawmux_core::wire::HostId;
 use crawmux_host::coord_client::CoordinatorConn;
 use crawmux_host::session::{run_session, SessionConfig, SessionOutcome, SessionWiring};
+use crawmux_host::status_engine::StatusEmission;
 use crawmux_host::supervisor::{launch, LaunchSpec, RunningSession};
+use crawmux_host::viewer_hub::Exit;
 use crawmux_proto::CodecId;
 use tokio::net::UnixListener;
+use tokio::sync::{mpsc, watch};
 
 /// A unique 0700 runtime dir under a *validated* `$XDG_RUNTIME_DIR`; removed on drop.
 struct RtGuard {
@@ -505,4 +508,206 @@ async fn a_shutdown_while_exited_finalizes_the_lingering_files() {
         !descriptor.exists() && !attach.exists(),
         "a shutdown while EXITED unlinks the lingering files"
     );
+}
+
+/// Await a watch value satisfying `pred`, bounded so a regression fails fast.
+async fn watch_becomes<T: Clone + Send + Sync + 'static>(
+    rx: &mut watch::Receiver<T>,
+    pred: impl Fn(&T) -> bool,
+    what: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|v| pred(v)))
+        .await
+        .unwrap_or_else(|_| panic!("watch never satisfied: {what}"))
+        .expect("watch sender lives");
+}
+
+// --- 15a-5 regression pins: announce_exit actually flips the exit-info watch ---
+// (a no-op announce_exit body previously survived every suite — the finalizer's
+// downstream publish was unasserted). These pin BOTH reap call sites.
+
+#[tokio::test]
+async fn a_natural_exit_announces_the_reap_on_the_exit_info_watch() {
+    let rt = rt_or_skip!("xnat");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sh", &["-c", "exit 5"]).await;
+    let id = session.instance_id.clone();
+
+    let (exit_tx, mut exit_rx) = watch::channel(None::<Exit>);
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: None,
+            exit_info: Some(exit_tx),
+        },
+        std::future::pending::<()>(),
+    ));
+
+    // The child-exit reap arm calls announce_exit → the watch flips to the code.
+    watch_becomes(
+        &mut exit_rx,
+        |v| *v == Some(Exit { code: Some(5) }),
+        "natural reap announced with its code",
+    )
+    .await;
+
+    let host_conn = ctx
+        .registry()
+        .lock()
+        .unwrap()
+        .owner_conn(&(host_id, id.clone()))
+        .unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
+}
+
+#[tokio::test]
+async fn an_operator_terminate_announces_the_reap_on_the_exit_info_watch() {
+    let rt = rt_or_skip!("xterm");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+
+    let (exit_tx, mut exit_rx) = watch::channel(None::<Exit>);
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: None,
+            exit_info: Some(exit_tx),
+        },
+        std::future::pending::<()>(),
+    ));
+
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(
+        host_conn,
+        CoordToHost::Terminate {
+            instance_id: id.clone(),
+            grace_ms: 0,
+            force: true,
+        },
+    ));
+
+    // The Terminate teardown reaps the child → announce_exit flips the watch
+    // (a SIGKILL death has no code, so we only require the announcement).
+    watch_becomes(
+        &mut exit_rx,
+        |v| v.is_some(),
+        "operator-Terminate reap announced",
+    )
+    .await;
+
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
+}
+
+/// 15a-5 regression pin (MAJOR-B): after a Coordinator restart the host re-asserts
+/// its last **non-EXITED** status. The re-`Register` defaults the fresh record to
+/// `Starting`; without the `last_report` replay a live `WORKING` would be masked
+/// until the next change (the engine is change-driven).
+#[tokio::test]
+async fn a_reconnect_reasserts_the_last_non_exited_status() {
+    let rt = rt_or_skip!("reassert");
+    let sock = rt.path().join("coord.sock");
+    let mut coord1 = SpawnedCoord::spawn(&sock);
+    let host_id = HostId::generate();
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let child_pid = session.child.id() as i32;
+
+    // Feed one WORKING emission through the seam (no live driver in this test).
+    let (em_tx, em_rx) = mpsc::channel(8);
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: Some(em_rx),
+            exit_info: None,
+        },
+        std::future::pending::<()>(),
+    ));
+    em_tx
+        .send(StatusEmission {
+            status: Status::Working,
+            summary: StatusSummary::Working,
+            stall_hint: None,
+        })
+        .await
+        .expect("emission accepted");
+
+    let (c, k) = (Arc::clone(&coord1.ctx), key.clone());
+    watch_registry(
+        &c,
+        &k,
+        |r| r.status == Status::Working,
+        "WORKING recorded on #1",
+    )
+    .await;
+
+    // Kill Coordinator #1, bring up #2 on the same path. The reconnect re-Registers
+    // (fresh record → Starting) and MUST re-assert WORKING.
+    coord1.shutdown();
+    std::fs::remove_file(&sock).unwrap();
+    let ctx2 = spawn_coord(&sock);
+    let (c, k) = (Arc::clone(&ctx2), key.clone());
+    watch_registry(
+        &c,
+        &k,
+        |r| r.status == Status::Working,
+        "reconnect re-asserts WORKING (not the fresh-Register Starting)",
+    )
+    .await;
+
+    // Tidy: kill the child, then finalize.
+    let host_conn2 = ctx2.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx2.push_to_host(
+        host_conn2,
+        CoordToHost::Terminate {
+            instance_id: key.1.clone(),
+            grace_ms: 0,
+            force: true,
+        },
+    ));
+    wait_until(|| !pid_alive(child_pid), "child reaped").await;
+    let host_conn2 = ctx2.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx2.push_to_host(
+        host_conn2,
+        CoordToHost::FinalizeExited { instance_id: key.1 }
+    ));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
+    drop(em_tx);
+}
+
+/// A registry-polling `wait_until` specialized to one record.
+async fn watch_registry(
+    ctx: &Arc<CoordContext>,
+    key: &(HostId, crawmux_core::ids::InstanceId),
+    pred: impl Fn(&crawmux_coord::registry::InstanceRecord) -> bool + Copy,
+    what: &str,
+) {
+    let (c, k) = (Arc::clone(ctx), key.clone());
+    wait_until(
+        move || c.registry().lock().unwrap().get(&k).is_some_and(pred),
+        what,
+    )
+    .await;
 }

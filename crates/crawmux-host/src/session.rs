@@ -193,30 +193,55 @@ async fn apply_control(
     }
 }
 
-/// Re-establish a dropped Coordinator connection (§5.5) and re-assert the current status.
+/// Re-establish a dropped Coordinator connection (§5.5) and **re-assert the current status**.
 /// Returns `None` to continue the loop, or `Some(Disconnected)` if the reconnect was terminal
-/// (the budget exhausted, or a terminal error). On success a lingering EXITED instance
-/// re-reports `EXITED` (the re-`Register` defaulted the fresh record to `Starting`).
+/// (the budget exhausted, or a terminal error).
+///
+/// The re-`Register` defaults the fresh record to `Starting` (its wire message carries no
+/// status), so after a Coordinator restart the host MUST re-send its last status — for **any**
+/// state, not just `EXITED` (a §8.4 needs-attention state like `WAITING_INPUT` would otherwise
+/// be masked until the next change, since the engine is change-driven; HIGH-r-reconnect). It also
+/// recovers a live emission whose forward *failed* (the failed report is the retained
+/// `last_report`, so the reconnect re-sends exactly it).
 async fn handle_disconnect(
     conn: &mut CoordinatorConn,
     instance_id: &InstanceId,
-    exited: bool,
-    last_exit: &Option<ExitOutcome>,
+    last_report: &Option<StatusReport>,
 ) -> Option<SessionOutcome> {
     match conn.reconnect().await {
         Ok(()) => {
-            if exited {
-                if let Some(outcome) = last_exit {
-                    // Best-effort: a failure here is caught by the next loop op → reconnect.
-                    let _ = conn
-                        .status_update(instance_id.clone(), exited_report(outcome))
-                        .await;
-                }
+            if let Some(report) = last_report {
+                // Best-effort: a failure here is caught by the next loop op → reconnect.
+                let _ = conn
+                    .status_update(instance_id.clone(), report.clone())
+                    .await;
             }
             None
         }
         Err(e) => Some(SessionOutcome::Disconnected(e)),
     }
+}
+
+/// Cleanly stop the session on a **permanent** Coordinator disconnect (the sole terminal
+/// [`handle_disconnect`] outcome). Spec §15 says a Coordinator going down must NOT stop a
+/// running instance — full headless survival (keep the hub + child serving, re-enter a capped
+/// reconnect cycle) is deferred (checklist §"host survives a Coordinator outage"; see the
+/// AIDEV-TODO). For now the host stops CLEANLY rather than the alternative defect of orphaning
+/// the child (PTY-master close → SIGHUP) and leaking the descriptor/sockets with no Coordinator
+/// left to reconcile them: [`finalize_session`] reaps the child if it is still running (§5.2) and
+/// unlinks the runtime files.
+///
+/// AIDEV-TODO(M7, §15 resilience): replace this clean-stop with headless survival — on a
+/// permanent disconnect keep `run_instance`'s hub/producer serving and retry registration on a
+/// timer (re-`Register` + re-assert on success), only exiting once the child itself exits. That
+/// also needs the §11.4 "EXITED-linger with no Coordinator" semantics pinned down.
+async fn finalize_on_disconnect(
+    outcome: SessionOutcome,
+    session: RunningSession,
+    exited: bool,
+) -> SessionOutcome {
+    finalize_session(session, exited).await;
+    outcome
 }
 
 /// Finalize an EXITED-lingering instance (§11.4): unlink the descriptor + sockets and let the
@@ -253,6 +278,10 @@ pub async fn run_session(
 
     let mut exited = false;
     let mut last_exit: Option<ExitOutcome> = None;
+    // The last status this host pushed to the Coordinator — replayed on reconnect so a restarted
+    // Coordinator (which re-`Register`s us as `Starting`) learns our true current status, and a
+    // forward that failed mid-drop is recovered (see [`handle_disconnect`]).
+    let mut last_report: Option<StatusReport> = None;
     tokio::pin!(shutdown);
 
     // Drain any push buffered during the launch register (e.g. a bundled ApplyMetadata) before
@@ -263,6 +292,8 @@ pub async fn run_session(
             ControlFlow::Exited(outcome) => {
                 exited = true;
                 wiring.announce_exit(&outcome);
+                // apply_control already pushed this EXITED report; retain it for reconnect.
+                last_report = Some(exited_report(&outcome));
                 last_exit = Some(outcome);
             }
             ControlFlow::Finalized => {
@@ -290,8 +321,8 @@ pub async fn run_session(
             // Liveness heartbeat (§5.5) — continues while EXITED-lingering (§11.4).
             _ = heartbeat.tick() => {
                 if conn.send_heartbeat(id.clone(), now_ms()).await.is_err() {
-                    if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
-                        return out;
+                    if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
+                        return finalize_on_disconnect(out, session, exited).await;
                     }
                 }
             }
@@ -308,11 +339,15 @@ pub async fn run_session(
                     Some(e) => {
                         debug_assert_ne!(e.status, Status::Exited,
                             "EXITED travels only via the reap report");
-                        if e.status != Status::Exited
-                            && conn.status_update(id.clone(), emission_report(e)).await.is_err()
-                        {
-                            if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
-                                return out;
+                        if e.status != Status::Exited {
+                            let report = emission_report(e);
+                            // Retain BEFORE the send: a failed forward is then replayed on
+                            // reconnect (it is `last_report`), never silently lost.
+                            last_report = Some(report.clone());
+                            if conn.status_update(id.clone(), report).await.is_err() {
+                                if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
+                                    return finalize_on_disconnect(out, session, exited).await;
+                                }
                             }
                         }
                     }
@@ -325,10 +360,11 @@ pub async fn run_session(
                 exited = true;
                 wiring.announce_exit(&reaped);
                 let report = exited_report(&reaped);
+                last_report = Some(report.clone());
                 last_exit = Some(reaped);
                 if conn.status_update(id.clone(), report).await.is_err() {
-                    if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
-                        return out;
+                    if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
+                        return finalize_on_disconnect(out, session, exited).await;
                     }
                 }
             }
@@ -340,6 +376,8 @@ pub async fn run_session(
                         ControlFlow::Exited(outcome) => {
                             exited = true;
                             wiring.announce_exit(&outcome);
+                            // apply_control already pushed this EXITED report; retain it.
+                            last_report = Some(exited_report(&outcome));
                             last_exit = Some(outcome);
                         }
                         ControlFlow::Finalized => {
@@ -349,14 +387,14 @@ pub async fn run_session(
                     },
                     // A clean EOF — the Coordinator went away (restart). Reconnect.
                     Ok(None) => {
-                        if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
-                            return out;
+                        if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
+                            return finalize_on_disconnect(out, session, exited).await;
                         }
                     }
                     // A transport/protocol error on the read. Reconnect (a terminal one ends).
                     Err(_e) => {
-                        if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
-                            return out;
+                        if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
+                            return finalize_on_disconnect(out, session, exited).await;
                         }
                     }
                 }
