@@ -57,68 +57,89 @@ enum ResolveError {
     Ambiguous(Vec<(String, String, String)>), // (host_id, instance_id, name)
 }
 
-/// §11.3 resolution over a `Query` snapshot. Returns the single matching row.
-fn resolve<'a>(
-    instances: &'a [InstanceInfo],
-    selector: &str,
-) -> Result<&'a InstanceInfo, ResolveError> {
-    // Optional reserved `host_id:name|id` — the left side filters by host (id or
-    // label) in single-host v1; everything after the first ':' is the selector.
-    // AIDEV-NOTE(§11.3): this `split_once(':')` means a NAME containing ':' would
-    // mis-split (the part before ':' treated as a host filter). Not a concern for
-    // the `<program>-<id>` default (basenames carry no colon), and `--name` is a
-    // later flag (line 118); the id path always remains a colon-free fallback. If
-    // `--name` ever allows ':', only split when the left side matches a known host.
-    let (host_filter, sel) = match selector.split_once(':') {
-        Some((h, s)) => (Some(h), s),
-        None => (None, selector),
-    };
-    let filtered: Vec<&InstanceInfo> = instances
-        .iter()
-        .filter(|i| match host_filter {
-            None => true,
-            Some(h) => {
-                let hid = i.host_id.to_string();
-                hid.eq_ignore_ascii_case(h)
-                    || hid
-                        .to_ascii_uppercase()
-                        .starts_with(&h.to_ascii_uppercase())
-                    || i.host_label == h
-            }
-        })
-        .collect();
+/// The outcome of matching a selector against a candidate set.
+enum Match<'a> {
+    One(&'a InstanceInfo),
+    None,
+    Ambiguous(Vec<&'a InstanceInfo>),
+}
 
-    // 1. exact id / unique id-prefix. Ids are canonical uppercase Crockford; a
-    //    selector that isn't a real id-prefix (e.g. a name with i/l/o/u, which
-    //    ids never contain) simply matches zero ids and falls through to names —
-    //    so no alphabet table is needed, we match against the live ids directly.
+/// Match `sel` against `candidates` as (§11.3) an exact id / unique id-prefix
+/// FIRST, then an exact case-sensitive name. Ids are canonical uppercase
+/// Crockford, so a selector that isn't a real id-prefix (a name with i/l/o/u,
+/// which ids never contain) matches zero ids and falls through to the name path —
+/// no alphabet table needed; we match against the live ids directly.
+fn match_selector<'a>(candidates: &[&'a InstanceInfo], sel: &str) -> Match<'a> {
     let up = sel.to_ascii_uppercase();
     let id_hits: Vec<&InstanceInfo> = if sel.is_empty() {
         Vec::new()
     } else {
-        filtered
+        candidates
             .iter()
             .copied()
             .filter(|i| i.instance_id.as_str().starts_with(&up))
             .collect()
     };
     if id_hits.len() == 1 {
-        return Ok(id_hits[0]);
+        return Match::One(id_hits[0]);
     }
-
-    // 2. exact name (case-sensitive).
-    let name_hits: Vec<&InstanceInfo> =
-        filtered.iter().copied().filter(|i| i.name == sel).collect();
+    let name_hits: Vec<&InstanceInfo> = candidates
+        .iter()
+        .copied()
+        .filter(|i| i.name == sel)
+        .collect();
     if name_hits.len() == 1 {
-        return Ok(name_hits[0]);
+        return Match::One(name_hits[0]);
     }
     if name_hits.len() > 1 {
-        return Err(ambiguous(&name_hits));
+        return Match::Ambiguous(name_hits);
     }
-
-    // 3. no name matched: surface an ambiguous id-prefix if there was one.
+    // No name matched: an ambiguous id-prefix (if any) is the surviving reason.
     if id_hits.len() > 1 {
-        return Err(ambiguous(&id_hits));
+        return Match::Ambiguous(id_hits);
+    }
+    Match::None
+}
+
+/// Does `i`'s host match the reserved-selector host part `h` (id exact/prefix, or
+/// the human label)?
+fn host_matches(i: &InstanceInfo, h: &str) -> bool {
+    let hid = i.host_id.to_string();
+    hid.eq_ignore_ascii_case(h)
+        || hid
+            .to_ascii_uppercase()
+            .starts_with(&h.to_ascii_uppercase())
+        || i.host_label == h
+}
+
+/// §11.3 resolution over a `Query` snapshot. Returns the single matching row.
+fn resolve<'a>(
+    instances: &'a [InstanceInfo],
+    selector: &str,
+) -> Result<&'a InstanceInfo, ResolveError> {
+    // PRIMARY: match the WHOLE selector as an id/prefix or exact name over all
+    // instances. Trying the whole selector first means a name containing ':'
+    // resolves correctly, and the reserved `host:` qualifier below can never
+    // mis-target a differently-named row (it only runs as a fallback).
+    let all: Vec<&InstanceInfo> = instances.iter().collect();
+    match match_selector(&all, selector) {
+        Match::One(i) => return Ok(i),
+        Match::Ambiguous(hits) => return Err(ambiguous(&hits)),
+        Match::None => {}
+    }
+    // FALLBACK: the reserved `host_id:name|id` selector (parsed trivially in
+    // single-host v1) — ONLY when the whole selector didn't resolve AND the left
+    // side names a known host, so it can never override a real id/name match.
+    if let Some((h, sel)) = selector.split_once(':') {
+        let host_hits: Vec<&InstanceInfo> =
+            instances.iter().filter(|i| host_matches(i, h)).collect();
+        if !host_hits.is_empty() {
+            match match_selector(&host_hits, sel) {
+                Match::One(i) => return Ok(i),
+                Match::Ambiguous(hits) => return Err(ambiguous(&hits)),
+                Match::None => {}
+            }
+        }
     }
     Err(ResolveError::NotFound)
 }
@@ -192,26 +213,46 @@ async fn query_dashboard(config: &Config) -> Result<Vec<InstanceInfo>, String> {
     }
 }
 
-/// `crawmux attach <name|id> [--steal]`.
-pub fn cmd_attach(rest: &[OsString]) -> i32 {
+/// Parsed `attach` args. `--` terminates options so a `-`-leading name is
+/// selectable (`attach -- -weird-name`).
+struct AttachArgs {
+    selector: String,
+    steal: bool,
+}
+
+fn parse_attach_args(rest: &[OsString]) -> Result<AttachArgs, String> {
     let mut selector: Option<String> = None;
     let mut steal = false;
+    let mut positional_only = false;
     for a in rest {
-        if a == "--steal" {
+        if !positional_only && a == "--" {
+            positional_only = true;
+        } else if !positional_only && a == "--steal" {
             steal = true;
-        } else if a.to_string_lossy().starts_with('-') {
-            eprintln!("crawmux attach: unknown flag {a:?} (supported: --steal)");
-            return 2;
+        } else if !positional_only && a.to_string_lossy().starts_with('-') {
+            return Err(format!(
+                "unknown flag {a:?} (supported: --steal; use `-- <name>` for a name starting with -)"
+            ));
         } else if selector.is_none() {
             selector = Some(a.to_string_lossy().into_owned());
         } else {
-            eprintln!("crawmux attach: unexpected extra argument {a:?}");
-            return 2;
+            return Err(format!("unexpected extra argument {a:?}"));
         }
     }
-    let Some(selector) = selector else {
-        eprintln!("crawmux attach: missing <name|id> (usage: crawmux attach <name|id> [--steal])");
-        return 2;
+    match selector {
+        Some(selector) => Ok(AttachArgs { selector, steal }),
+        None => Err("missing <name|id> (usage: crawmux attach <name|id> [--steal])".into()),
+    }
+}
+
+/// `crawmux attach <name|id> [--steal]`.
+pub fn cmd_attach(rest: &[OsString]) -> i32 {
+    let AttachArgs { selector, steal } = match parse_attach_args(rest) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crawmux attach: {e}");
+            return 2;
+        }
     };
 
     let config = match load_config() {
@@ -248,39 +289,60 @@ pub fn cmd_attach(rest: &[OsString]) -> i32 {
     })
 }
 
-/// `crawmux kill <name|id> [--force]`. (`--grace <s>` is deferred — see below.)
-pub fn cmd_kill(rest: &[OsString]) -> i32 {
+/// Parsed `kill` args. `--` terminates options (a `-`-leading name is
+/// selectable). `--grace` is rejected (see the error text) — the wire `Kill`
+/// carries no per-kill grace.
+struct KillArgs {
+    selector: String,
+    force: bool,
+}
+
+fn parse_kill_args(rest: &[OsString]) -> Result<KillArgs, String> {
     let mut selector: Option<String> = None;
     let mut force = false;
+    let mut positional_only = false;
     let mut iter = rest.iter();
     while let Some(a) = iter.next() {
-        if a == "--force" {
+        if !positional_only && a == "--" {
+            positional_only = true;
+        } else if !positional_only && a == "--force" {
             force = true;
-        } else if a == "--grace" {
+        } else if !positional_only && a == "--grace" {
             // The viewer→coord `Kill` wire message carries no per-kill grace (the
             // Coordinator applies its §14 configured grace; re-issuing escalates to
             // force). A `--grace <s>` override needs a wire field — deferred.
             // AIDEV-TODO(M7 line 118): add `grace_ms` to `ViewerToCoord::Kill`
             // (append-compatible only via a new variant) + plumb it here.
             let _ = iter.next(); // consume the value if present
-            eprintln!(
-                "crawmux kill: --grace is not supported yet; the Coordinator uses its configured \
-                 grace (re-run `kill --force` to escalate to an immediate SIGKILL)"
+            return Err(
+                "--grace is not supported yet; the Coordinator uses its configured grace \
+                 (re-run `kill --force` to escalate to an immediate SIGKILL)"
+                    .into(),
             );
-            return 2;
-        } else if a.to_string_lossy().starts_with('-') {
-            eprintln!("crawmux kill: unknown flag {a:?} (supported: --force)");
-            return 2;
+        } else if !positional_only && a.to_string_lossy().starts_with('-') {
+            return Err(format!(
+                "unknown flag {a:?} (supported: --force; use `-- <name>` for a name starting with -)"
+            ));
         } else if selector.is_none() {
             selector = Some(a.to_string_lossy().into_owned());
         } else {
-            eprintln!("crawmux kill: unexpected extra argument {a:?}");
-            return 2;
+            return Err(format!("unexpected extra argument {a:?}"));
         }
     }
-    let Some(selector) = selector else {
-        eprintln!("crawmux kill: missing <name|id> (usage: crawmux kill <name|id> [--force])");
-        return 2;
+    match selector {
+        Some(selector) => Ok(KillArgs { selector, force }),
+        None => Err("missing <name|id> (usage: crawmux kill <name|id> [--force])".into()),
+    }
+}
+
+/// `crawmux kill <name|id> [--force]`. (`--grace <s>` is deferred — see below.)
+pub fn cmd_kill(rest: &[OsString]) -> i32 {
+    let KillArgs { selector, force } = match parse_kill_args(rest) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crawmux kill: {e}");
+            return 2;
+        }
     };
 
     let config = match load_config() {
@@ -572,6 +634,16 @@ mod tests {
         }
     }
 
+    fn row_labeled(id: &str, name: &str, host_label: &str) -> InstanceInfo {
+        let mut r = row(id, name);
+        r.host_label = host_label.into();
+        r
+    }
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     // Two valid 8-char Crockford ids (no I/L/O/U) sharing the prefix "ABC".
     const ID1: &str = "ABC12345";
     const ID2: &str = "ABC67890";
@@ -666,7 +738,8 @@ mod tests {
     fn host_selector_prefix_filters() {
         let rows = [row(ID1, "alpha")];
         let hid = rows[0].host_id.to_string();
-        // `host:sel` — the host part filters; the id still resolves.
+        // `host:sel` — the whole "hid:ID1" misses (has ':'), so the reserved host
+        // fallback filters by host and the id resolves.
         let sel = format!("{hid}:{ID1}");
         assert_eq!(ok(resolve(&rows, &sel)).name, "alpha");
         // A non-matching host filters everything out.
@@ -674,5 +747,64 @@ mod tests {
             resolve(&rows, "NOSUCHHOST:ABC12345"),
             Err(ResolveError::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_colon_bearing_name_resolves_as_a_whole_selector() {
+        // A name literally containing ':' resolves — the WHOLE selector is tried
+        // before the reserved host: split (the review-fix for the mis-split).
+        let rows = [row(ID1, "web:app"), row(ID3, "other")];
+        assert_eq!(ok(resolve(&rows, "web:app")).instance_id.as_str(), ID1);
+    }
+
+    #[test]
+    fn a_host_qualifier_never_mistargets_a_colon_name() {
+        // B is named "app" ON host label "web" — exactly the row a naive
+        // split(':')→(host=web, sel=app) would mis-target. Resolving "web:app"
+        // must still return A (the exact colon-name), proving whole-selector-first.
+        let rows = [row(ID1, "web:app"), row_labeled(ID3, "app", "web")];
+        assert_eq!(ok(resolve(&rows, "web:app")).instance_id.as_str(), ID1);
+    }
+
+    #[test]
+    fn the_host_qualifier_is_only_a_fallback() {
+        // No row is named "web:app"; B named "app" on host "web" → the reserved
+        // host-qualified fallback resolves it.
+        let rows = [row(ID1, "alpha"), row_labeled(ID3, "app", "web")];
+        assert_eq!(ok(resolve(&rows, "web:app")).instance_id.as_str(), ID3);
+    }
+
+    #[test]
+    fn attach_args_double_dash_allows_a_dash_leading_name() {
+        let a = parse_attach_args(&os(&["--", "-weird-name"])).unwrap();
+        assert_eq!(a.selector, "-weird-name");
+        assert!(!a.steal);
+    }
+
+    #[test]
+    fn attach_args_steal_before_or_after_the_selector() {
+        let a = parse_attach_args(&os(&["--steal", "web"])).unwrap();
+        assert!(a.steal && a.selector == "web");
+        let a = parse_attach_args(&os(&["web", "--steal"])).unwrap();
+        assert!(a.steal && a.selector == "web");
+    }
+
+    #[test]
+    fn attach_args_errors() {
+        assert!(parse_attach_args(&os(&[])).is_err()); // missing selector
+        assert!(parse_attach_args(&os(&["--bogus"])).is_err()); // unknown flag
+        assert!(parse_attach_args(&os(&["a", "b"])).is_err()); // extra arg
+    }
+
+    #[test]
+    fn kill_args_force_grace_and_dash_name() {
+        let k = parse_kill_args(&os(&["--force", "web"])).unwrap();
+        assert!(k.force && k.selector == "web");
+        // --grace is rejected (no per-kill grace on the wire).
+        assert!(parse_kill_args(&os(&["--grace", "5", "web"])).is_err());
+        // `--` lets a dash-leading name through.
+        let k = parse_kill_args(&os(&["--", "-dashname"])).unwrap();
+        assert!(!k.force && k.selector == "-dashname");
+        assert!(parse_kill_args(&os(&[])).is_err()); // missing selector
     }
 }
