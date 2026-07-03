@@ -52,6 +52,7 @@ use tokio::sync::{mpsc, watch};
 use crawmux_core::hook::HookEvent;
 
 use crate::status_engine::{InstanceStatusEngine, StatusEmission};
+use crate::viewer_hub::Exit;
 
 /// Convert an engine deadline (`std::time::Instant`) into a tokio sleep target.
 fn tokio_deadline(at: Instant) -> tokio::time::Instant {
@@ -63,14 +64,16 @@ fn tokio_deadline(at: Instant) -> tokio::time::Instant {
 ///
 /// * `events` — the line-106 listener's decoded `HookEvent`s (the driver is the
 ///   channel's sole consumer; the engine gates them through §8.6 admission).
-/// * `child_exited` — flipped to `true` by the session loop once the child is
-///   reaped (the loop itself reports the authoritative coded `EXITED`).
+/// * `child_exited` — flipped to `Some(exit)` by the session loop once the
+///   child is reaped (the loop itself reports the authoritative coded
+///   `EXITED`; the payload is for the daemon's finalizer — the driver only
+///   cares that it exists).
 /// * `emissions` — change-driven wire triples for the session loop to forward
 ///   as `StatusUpdate`s (the initial `STARTING`/`UNKNOWN` emission included).
 pub async fn drive_status(
     mut engine: InstanceStatusEngine,
     mut events: mpsc::Receiver<HookEvent>,
-    mut child_exited: watch::Receiver<bool>,
+    mut child_exited: watch::Receiver<Option<Exit>>,
     emissions: mpsc::Sender<StatusEmission>,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -91,7 +94,7 @@ pub async fn drive_status(
     }
     // A session that was already reaped before the driver started (a fast-exit
     // child) must not wait for a watch edge.
-    let mut exited = *child_exited.borrow_and_update();
+    let mut exited = child_exited.borrow_and_update().is_some();
     if exited {
         // Terminal flip; the emission is deliberately swallowed (module docs).
         let _ = engine.on_process_exited();
@@ -126,7 +129,7 @@ pub async fn drive_status(
             changed = child_exited.changed(), if !exited => {
                 match changed {
                     Ok(()) => {
-                        if *child_exited.borrow_and_update() {
+                        if child_exited.borrow_and_update().is_some() {
                             exited = true;
                             let _ = engine.on_process_exited();
                         }
@@ -255,7 +258,7 @@ mod tests {
 
     struct Harness {
         events: mpsc::Sender<HookEvent>,
-        exited: watch::Sender<bool>,
+        exited: watch::Sender<Option<Exit>>,
         emissions: mpsc::Receiver<StatusEmission>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         task: tokio::task::JoinHandle<()>,
@@ -263,7 +266,7 @@ mod tests {
 
     fn spawn_driver(engine: InstanceStatusEngine) -> Harness {
         let (events_tx, events_rx) = mpsc::channel(16);
-        let (exited_tx, exited_rx) = watch::channel(false);
+        let (exited_tx, exited_rx) = watch::channel(None);
         let (emissions_tx, emissions_rx) = mpsc::channel(16);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(drive_status(
@@ -410,7 +413,7 @@ mod tests {
 
         // The session loop reaped the child (and reports the coded EXITED
         // itself): the driver must NOT forward the engine's code-less EXITED.
-        h.exited.send(true).unwrap();
+        h.exited.send(Some(Exit { code: Some(0) })).unwrap();
         assert_quiet(&mut h, Duration::from_millis(50)).await;
 
         // Late hook events after the exit change nothing.
@@ -423,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn a_child_already_exited_at_start_is_terminal_from_the_first_iteration() {
         let (events_tx, events_rx) = mpsc::channel(16);
-        let (exited_tx, exited_rx) = watch::channel(true); // reaped before start
+        let (exited_tx, exited_rx) = watch::channel(Some(Exit { code: Some(0) })); // reaped before start
         let (emissions_tx, mut emissions_rx) = mpsc::channel(16);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(drive_status(
@@ -459,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_emission_receiver_ends_the_driver() {
         let (events_tx, events_rx) = mpsc::channel(16);
-        let (_exited_tx, exited_rx) = watch::channel(false);
+        let (_exited_tx, exited_rx) = watch::channel(None);
         let (emissions_tx, emissions_rx) = mpsc::channel(16);
         let task = tokio::spawn(drive_status(
             engine(),
@@ -492,7 +495,7 @@ mod tests {
 
         let polls = Arc::new(AtomicUsize::new(0));
         let (events_tx, events_rx) = mpsc::channel::<HookEvent>(16);
-        let (exited_tx, exited_rx) = watch::channel(false);
+        let (exited_tx, exited_rx) = watch::channel(None);
         let (emissions_tx, mut emissions_rx) = mpsc::channel(16);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let counted = {

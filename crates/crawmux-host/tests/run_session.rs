@@ -25,7 +25,7 @@ use crawmux_core::status::Status;
 use crawmux_core::wire::host_coord::CoordToHost;
 use crawmux_core::wire::HostId;
 use crawmux_host::coord_client::CoordinatorConn;
-use crawmux_host::session::{run_session, SessionConfig, SessionOutcome};
+use crawmux_host::session::{run_session, SessionConfig, SessionOutcome, SessionWiring};
 use crawmux_host::supervisor::{launch, LaunchSpec, RunningSession};
 use crawmux_proto::CodecId;
 use tokio::net::UnixListener;
@@ -209,6 +209,7 @@ async fn an_operator_terminate_reaps_the_child_then_finalize_ends_the_session() 
         conn,
         session,
         fast_config(),
+        SessionWiring::default(),
         std::future::pending::<()>(),
     ));
 
@@ -282,6 +283,7 @@ async fn a_natural_child_exit_reports_exited_with_its_code_then_finalizes() {
         conn,
         session,
         fast_config(),
+        SessionWiring::default(),
         std::future::pending::<()>(),
     ));
 
@@ -324,6 +326,7 @@ async fn an_apply_metadata_edit_is_adopted_and_survives_a_reconnect() {
         conn,
         session,
         fast_config(),
+        SessionWiring::default(),
         std::future::pending::<()>(),
     ));
 
@@ -408,9 +411,15 @@ async fn a_shutdown_signal_deregisters_and_returns() {
     let child_pgid = session.child_pgid;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(run_session(conn, session, fast_config(), async move {
-        let _ = rx.await;
-    }));
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring::default(),
+        async move {
+            let _ = rx.await;
+        },
+    ));
 
     // The instance is registered (running).
     let (c, k) = (Arc::clone(&ctx), key.clone());
@@ -458,9 +467,15 @@ async fn a_shutdown_while_exited_finalizes_the_lingering_files() {
     let attach = session.attach_path.clone();
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(run_session(conn, session, fast_config(), async move {
-        let _ = rx.await;
-    }));
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring::default(),
+        async move {
+            let _ = rx.await;
+        },
+    ));
 
     // Wait until the natural exit is reported (the instance is now lingering, files present).
     let (c, k) = (Arc::clone(&ctx), key.clone());

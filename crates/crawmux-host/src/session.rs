@@ -26,8 +26,10 @@ use crawmux_core::wire::ExitReason;
 
 use crate::coord_client::{CoordinatorConn, HostControl, StatusReport};
 use crate::coordinator::CoordinatorError;
+use crate::status_engine::StatusEmission;
 use crate::supervisor::RunningSession;
 use crate::teardown::{self, ExitOutcome};
+use crate::viewer_hub::Exit;
 
 /// How often the child-exit watcher polls `try_wait` (the future completes only when the
 /// child exits, so this is just the granularity of noticing a natural exit).
@@ -37,6 +39,48 @@ const CHILD_POLL: Duration = Duration::from_millis(50);
 pub struct SessionConfig {
     /// Liveness heartbeat interval (§5.5; `config.heartbeat()`, default 5 s).
     pub heartbeat: Duration,
+}
+
+/// The M7 daemon wiring into the session loop (both optional so the loop also
+/// runs bare, e.g. in the M4-era tests). See `host_runtime` for the assembly.
+#[derive(Default)]
+pub struct SessionWiring {
+    /// Change-driven wire triples from the status driver (M6/M7): forwarded as
+    /// `StatusUpdate`s. The arm is **gated once `EXITED`** — the loop's own
+    /// coded `EXITED` report is terminal and hook-derived states must never
+    /// follow it (§4.5/HIGH-r8; the driver also swallows engine-side EXITED —
+    /// this gate is the second defense).
+    pub emissions: Option<tokio::sync::mpsc::Receiver<StatusEmission>>,
+    /// Flipped to `Some(exit)` at the reap (natural exit AND operator
+    /// `Terminate`): the status driver turns its engine terminal off this, and
+    /// the daemon's finalizer pairs it with the producer's final grid for
+    /// `publish_final` (§6.2 atomicity).
+    pub exit_info: Option<tokio::sync::watch::Sender<Option<Exit>>>,
+}
+
+impl SessionWiring {
+    /// Announce a reap to the daemon (no-op when unwired).
+    fn announce_exit(&self, outcome: &ExitOutcome) {
+        if let Some(tx) = &self.exit_info {
+            let _ = tx.send(Some(Exit {
+                code: outcome.exit_code,
+            }));
+        }
+    }
+}
+
+/// Map a driver [`StatusEmission`] onto the wire [`StatusReport`] (§9.1): the
+/// exit fields stay `None` (EXITED travels only via the loop's own reap
+/// report), `activity_at` is the host wall clock (diagnostics-only, §79).
+fn emission_report(e: StatusEmission) -> StatusReport {
+    StatusReport {
+        status: e.status,
+        status_summary: Some(e.summary),
+        stall_hint: e.stall_hint,
+        exit_code: None,
+        exit_reason: None,
+        activity_at: now_ms(),
+    }
 }
 
 /// How a [`run_session`] ended.
@@ -196,6 +240,7 @@ pub async fn run_session(
     mut conn: CoordinatorConn,
     mut session: RunningSession,
     config: SessionConfig,
+    mut wiring: SessionWiring,
     shutdown: impl Future<Output = ()>,
 ) -> SessionOutcome {
     let id = session.instance_id.clone();
@@ -217,6 +262,7 @@ pub async fn run_session(
             ControlFlow::Continue => {}
             ControlFlow::Exited(outcome) => {
                 exited = true;
+                wiring.announce_exit(&outcome);
                 last_exit = Some(outcome);
             }
             ControlFlow::Finalized => {
@@ -249,10 +295,35 @@ pub async fn run_session(
                     }
                 }
             }
+            // A status-driver emission (M6/M7): forward as a StatusUpdate. Gated
+            // once EXITED (the second defense behind the driver's swallow); the
+            // channel closing (driver ended) just disables the arm.
+            maybe_emission = async {
+                match wiring.emissions.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if !exited && wiring.emissions.is_some() => {
+                match maybe_emission {
+                    Some(e) => {
+                        debug_assert_ne!(e.status, Status::Exited,
+                            "EXITED travels only via the reap report");
+                        if e.status != Status::Exited
+                            && conn.status_update(id.clone(), emission_report(e)).await.is_err()
+                        {
+                            if let Some(out) = handle_disconnect(&mut conn, &id, exited, &last_exit).await {
+                                return out;
+                            }
+                        }
+                    }
+                    None => wiring.emissions = None, // driver gone; stop polling
+                }
+            }
             // The child exited on its own → report EXITED, then linger. Disabled once EXITED
             // (the child is already reaped — `try_wait` would return the cached status).
             reaped = wait_for_exit(&mut session.child), if !exited => {
                 exited = true;
+                wiring.announce_exit(&reaped);
                 let report = exited_report(&reaped);
                 last_exit = Some(reaped);
                 if conn.status_update(id.clone(), report).await.is_err() {
@@ -268,6 +339,7 @@ pub async fn run_session(
                         ControlFlow::Continue => {}
                         ControlFlow::Exited(outcome) => {
                             exited = true;
+                            wiring.announce_exit(&outcome);
                             last_exit = Some(outcome);
                         }
                         ControlFlow::Finalized => {

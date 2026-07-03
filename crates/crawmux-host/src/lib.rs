@@ -160,6 +160,13 @@ pub(crate) mod testutil {
 #[cfg(unix)]
 pub mod producer;
 
+// The per-instance daemon runtime assembly (M7 line 115, slice 15a-3): composes
+// producer + hub + status listener/driver + run_session (the terminal
+// authority) into one JoinSet lifecycle, with the post-reap final-grid
+// publication (grid + exit code atomic) and the pump-error synthesis path.
+#[cfg(unix)]
+pub mod host_runtime;
+
 // The async status driver (M7 line 115): the per-instance run-loop over the M6
 // seam — drains the line-106 listener channel into the line-110 engine, arms one
 // sleep per state-derived deadline (settle/STARTING/stall), learns of the reap

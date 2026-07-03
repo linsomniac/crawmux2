@@ -127,8 +127,9 @@ pub struct RunningSession {
     /// The child's process-group id (== `child.id()`, since it `setsid`'d) — the
     /// teardown signals this whole group (§4.5).
     pub child_pgid: u32,
-    /// The bound instance (viewer-attach) socket.
-    pub instance_listener: UnixListener,
+    /// The bound instance (viewer-attach) socket. `Some` until the M7 daemon
+    /// moves it into the ViewerHub via [`Self::take_instance_listener`].
+    pub instance_listener: Option<UnixListener>,
     /// The bound status socket (Claude only).
     pub status_listener: Option<UnixListener>,
     /// The descriptor file path.
@@ -158,6 +159,21 @@ impl RunningSession {
     #[must_use]
     pub fn take_master(&mut self) -> Option<OwnedFd> {
         self.master.take()
+    }
+
+    /// Move the bound instance (viewer-attach) socket out for the ViewerHub
+    /// (M7): callable once. The PATH stays on the session (teardown unlinks it).
+    #[must_use]
+    pub fn take_instance_listener(&mut self) -> Option<UnixListener> {
+        self.instance_listener.take()
+    }
+
+    /// Move the bound status socket out for the STATUS listener (M7): callable
+    /// once; `None` for a generic (non-Claude) spawn or once taken. The PATH
+    /// stays on the session (teardown unlinks it).
+    #[must_use]
+    pub fn take_status_listener(&mut self) -> Option<UnixListener> {
+        self.status_listener.take()
     }
 }
 
@@ -437,7 +453,7 @@ pub async fn launch<C: CoordinatorClient>(
         master: Some(master),
         child,
         child_pgid,
-        instance_listener,
+        instance_listener: Some(instance_listener),
         status_listener,
         descriptor_path,
         attach_path: instance_path,
