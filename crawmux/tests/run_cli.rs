@@ -369,3 +369,104 @@ fn run_name_flag_and_no_coordinator_autostart() {
         "--name is the exact registered name (no -<id> suffix)"
     );
 }
+
+#[test]
+fn serve_starts_a_coordinator_and_rejects_a_second() {
+    let rt = rt_or_skip!("serve");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // `crawmux serve` starts the detached Coordinator.
+    let out = bin(&rt.path, &state, &["serve"]);
+    assert!(
+        out.status.success(),
+        "serve: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("listening"),
+        "serve announces the socket: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(rt.path.join("coord.sock").exists(), "coord.sock bound");
+
+    // Backstop: SIGKILL the detached Coordinator on any panic.
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.path.join("coord.lock")).expect("lock marker"),
+    )
+    .expect("marker json");
+    let coord_pid = marker["pid"].as_u64().expect("marker pid") as i32;
+    let mut guard = ProcGuard::default();
+    guard.track(coord_pid);
+
+    // A second `serve` (no --replace) fails — the flock is held.
+    let second = bin(&rt.path, &state, &["serve"]);
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "a second serve is rejected; stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // Clean teardown.
+    unsafe {
+        libc::kill(coord_pid, libc::SIGTERM);
+    }
+    wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+}
+
+#[test]
+fn init_installs_checks_and_uninstalls_the_hook_bundle() {
+    let rt = rt_or_skip!("init");
+    // A fresh 0700 Claude config dir (install refuses a group/other-writable one).
+    let cfg = rt.path.join("claude");
+    std::fs::create_dir(&cfg).unwrap();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let init = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("init")
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CLAUDE_CONFIG_DIR", &cfg)
+            .output()
+            .expect("spawn crawmux init")
+    };
+
+    // Plain `init` installs the settings hooks + the marker (recording THIS
+    // binary's path + content hash).
+    let out = init(&[]);
+    assert!(
+        out.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cfg.join("settings.json").exists(), "settings.json written");
+    assert!(cfg.join(".crawmux-hooks.json").exists(), "marker written");
+
+    // `--check` → healthy (the recorded binary hash matches this binary).
+    let chk = init(&["--check"]);
+    assert!(
+        chk.status.success(),
+        "check healthy: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    assert!(String::from_utf8_lossy(&chk.stdout).contains("healthy"));
+
+    // `--uninstall` removes the hooks + marker.
+    let un = init(&["--uninstall"]);
+    assert!(un.status.success());
+    assert!(String::from_utf8_lossy(&un.stdout).contains("removed"));
+    assert!(!cfg.join(".crawmux-hooks.json").exists(), "marker removed");
+
+    // `--check` after uninstall → not installed (still exit 0, informational).
+    let chk2 = init(&["--check"]);
+    assert!(chk2.status.success());
+    assert!(String::from_utf8_lossy(&chk2.stdout).contains("not installed"));
+
+    // `--check` + `--uninstall` are mutually exclusive (clap conflict → exit 2).
+    let bad = init(&["--check", "--uninstall"]);
+    assert_eq!(bad.status.code(), Some(2));
+}

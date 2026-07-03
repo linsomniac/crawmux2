@@ -9,6 +9,8 @@
 //! never loads config (env-only, §13).
 
 #[cfg(unix)]
+mod admin;
+#[cfg(unix)]
 mod cli;
 #[cfg(unix)]
 mod run_cmd;
@@ -31,7 +33,12 @@ fn main() {
         Some("kill") => std::process::exit(cli::cmd_kill(&rest)),
         Some("ls") => std::process::exit(cli::cmd_ls(&rest)),
         Some("ui") => std::process::exit(cli::cmd_ui(&rest)),
-        // `serve`, `init`, `diag`, and the full clap surface are lines 116-118.
+        // The Coordinator + hook-bundle admin commands (M7 line 119). NB: `serve`
+        // forks a detached daemon — like `run`, it must be reached on this
+        // single-threaded path before any runtime exists.
+        Some("serve") => std::process::exit(admin::cmd_serve(&rest)),
+        Some("init") => std::process::exit(admin::cmd_init(&rest)),
+        // `diag` + the top-level clap surface are the rest of line 119.
         _ => {
             eprintln!("crawmux: not yet implemented (build phase in progress)");
             std::process::exit(2);
