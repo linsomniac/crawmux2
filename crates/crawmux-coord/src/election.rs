@@ -288,7 +288,7 @@ fn read_marker(mut file: &File) -> io::Result<LockMarker> {
 /// marker). Used by `crawmux diag` (§16) to report the lock state.
 ///
 /// Opened `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` and confirmed a **regular file**
-/// (mirroring [`open_lock_file`], §13): even within the 0700 runtime dir, refuse
+/// (mirroring `open_lock_file`, §13): even within the 0700 runtime dir, refuse
 /// to follow a same-user planted symlink, and `O_NONBLOCK` so a planted FIFO
 /// returns from `open` immediately (rather than blocking for a writer) and is
 /// then rejected by the regular-file check. `O_NONBLOCK` is a no-op for a real
