@@ -795,7 +795,22 @@ async fn handle_viewer_msg(
                 framed,
                 codec,
                 write_deadline,
-                &apply_kill(ctx, host_id, instance_id, force, req_id),
+                &apply_kill(ctx, host_id, instance_id, force, req_id, None),
+            )
+            .await
+        }
+        ViewerToCoord::KillGraced {
+            req_id,
+            host_id,
+            instance_id,
+            grace_ms,
+            force,
+        } => {
+            send_or_end(
+                framed,
+                codec,
+                write_deadline,
+                &apply_kill(ctx, host_id, instance_id, force, req_id, Some(grace_ms)),
             )
             .await
         }
@@ -1053,6 +1068,7 @@ fn apply_kill(
     instance_id: crawmux_core::ids::InstanceId,
     force: bool,
     req_id: ReqId,
+    grace_override: Option<u32>,
 ) -> CoordToViewer {
     let key = (host_id, instance_id.clone());
     let owner = {
@@ -1070,7 +1086,10 @@ fn apply_kill(
     if owner == UNOWNED_CONN {
         return ack_fail(req_id, "the instance's host connection is gone");
     }
-    let grace_ms = u32::try_from(ctx.config().kill_grace().as_millis()).unwrap_or(u32::MAX);
+    // A per-kill `--grace <s>` override (KillGraced), else the §14 configured grace.
+    let grace_ms = grace_override.unwrap_or_else(|| {
+        u32::try_from(ctx.config().kill_grace().as_millis()).unwrap_or(u32::MAX)
+    });
     let delivered = ctx.push_to_host(
         owner,
         CoordToHost::Terminate {
@@ -2196,6 +2215,46 @@ mod tests {
                 assert_eq!(instance_id, iid());
                 assert!(!force);
                 assert_eq!(grace_ms, 5000, "default kill_grace is 5s");
+            }
+            other => panic!("expected Terminate, got {other:?}"),
+        }
+        drop(v);
+        vhandle.await.unwrap();
+        drop(host_c);
+        host_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_graced_routes_the_override_grace_not_the_config_default() {
+        let ctx = Arc::new(CoordContext::new(Config::default())); // config kill_grace = 5s
+        let (mut host_c, host_handle, host) = spawn_registered_host(&ctx).await;
+        let (mut v, vhandle) = spawn_viewer(&ctx);
+
+        vsend(
+            &mut v,
+            &ViewerToCoord::KillGraced {
+                req_id: ReqId(2),
+                host_id: host,
+                instance_id: iid(),
+                grace_ms: 2500,
+                force: false,
+            },
+        )
+        .await;
+        assert!(matches!(
+            vrecv(&mut v).await,
+            CoordToViewer::Ack {
+                req_id: ReqId(2),
+                ok: true,
+                ..
+            }
+        ));
+        match recv(&mut host_c).await {
+            CoordToHost::Terminate { grace_ms, .. } => {
+                assert_eq!(
+                    grace_ms, 2500,
+                    "the per-kill --grace override wins over the 5s config"
+                );
             }
             other => panic!("expected Terminate, got {other:?}"),
         }

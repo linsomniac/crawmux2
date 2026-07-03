@@ -290,16 +290,18 @@ pub fn cmd_attach(rest: &[OsString]) -> i32 {
 }
 
 /// Parsed `kill` args. `--` terminates options (a `-`-leading name is
-/// selectable). `--grace` is rejected (see the error text) — the wire `Kill`
-/// carries no per-kill grace.
+/// selectable). `--grace <s>` overrides the §14 grace for this kill (seconds).
 struct KillArgs {
     selector: String,
     force: bool,
+    /// A per-kill grace override in SECONDS (§11.3); `None` → the coord's config.
+    grace_secs: Option<u32>,
 }
 
 fn parse_kill_args(rest: &[OsString]) -> Result<KillArgs, String> {
     let mut selector: Option<String> = None;
     let mut force = false;
+    let mut grace_secs: Option<u32> = None;
     let mut positional_only = false;
     let mut iter = rest.iter();
     while let Some(a) = iter.next() {
@@ -308,20 +310,18 @@ fn parse_kill_args(rest: &[OsString]) -> Result<KillArgs, String> {
         } else if !positional_only && a == "--force" {
             force = true;
         } else if !positional_only && a == "--grace" {
-            // The viewer→coord `Kill` wire message carries no per-kill grace (the
-            // Coordinator applies its §14 configured grace; re-issuing escalates to
-            // force). A `--grace <s>` override needs a wire field — deferred.
-            // AIDEV-TODO(M7 line 118): add `grace_ms` to `ViewerToCoord::Kill`
-            // (append-compatible only via a new variant) + plumb it here.
-            let _ = iter.next(); // consume the value if present
-            return Err(
-                "--grace is not supported yet; the Coordinator uses its configured grace \
-                 (re-run `kill --force` to escalate to an immediate SIGKILL)"
-                    .into(),
-            );
+            let val = iter
+                .next()
+                .ok_or("--grace requires a value in seconds (e.g. --grace 10)")?;
+            let secs: u32 = val
+                .to_string_lossy()
+                .parse()
+                .map_err(|_| format!("--grace expects whole seconds, got {val:?}"))?;
+            grace_secs = Some(secs);
         } else if !positional_only && a.to_string_lossy().starts_with('-') {
             return Err(format!(
-                "unknown flag {a:?} (supported: --force; use `-- <name>` for a name starting with -)"
+                "unknown flag {a:?} (supported: --force, --grace <s>; use `-- <name>` for a name \
+                 starting with -)"
             ));
         } else if selector.is_none() {
             selector = Some(a.to_string_lossy().into_owned());
@@ -330,14 +330,24 @@ fn parse_kill_args(rest: &[OsString]) -> Result<KillArgs, String> {
         }
     }
     match selector {
-        Some(selector) => Ok(KillArgs { selector, force }),
-        None => Err("missing <name|id> (usage: crawmux kill <name|id> [--force])".into()),
+        Some(selector) => Ok(KillArgs {
+            selector,
+            force,
+            grace_secs,
+        }),
+        None => {
+            Err("missing <name|id> (usage: crawmux kill <name|id> [--grace <s>] [--force])".into())
+        }
     }
 }
 
-/// `crawmux kill <name|id> [--force]`. (`--grace <s>` is deferred — see below.)
+/// `crawmux kill <name|id> [--grace <s>] [--force]`.
 pub fn cmd_kill(rest: &[OsString]) -> i32 {
-    let KillArgs { selector, force } = match parse_kill_args(rest) {
+    let KillArgs {
+        selector,
+        force,
+        grace_secs,
+    } = match parse_kill_args(rest) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crawmux kill: {e}");
@@ -390,15 +400,24 @@ pub fn cmd_kill(rest: &[OsString]) -> i32 {
             }
         };
         let req_id = ReqId(1);
-        if let Err(e) = client
-            .send(&ViewerToCoord::Kill {
+        // A `--grace <s>` override rides the append-safe KillGraced variant; a
+        // plain kill uses Kill (the coord applies its §14 grace).
+        let msg = match grace_secs {
+            Some(secs) => ViewerToCoord::KillGraced {
+                req_id,
+                host_id,
+                instance_id,
+                grace_ms: secs.saturating_mul(1000),
+                force,
+            },
+            None => ViewerToCoord::Kill {
                 req_id,
                 host_id,
                 instance_id,
                 force,
-            })
-            .await
-        {
+            },
+        };
+        if let Err(e) = client.send(&msg).await {
             eprintln!("crawmux kill: send failed: {e}");
             return 1;
         }
@@ -799,9 +818,16 @@ mod tests {
     #[test]
     fn kill_args_force_grace_and_dash_name() {
         let k = parse_kill_args(&os(&["--force", "web"])).unwrap();
-        assert!(k.force && k.selector == "web");
-        // --grace is rejected (no per-kill grace on the wire).
-        assert!(parse_kill_args(&os(&["--grace", "5", "web"])).is_err());
+        assert!(k.force && k.selector == "web" && k.grace_secs.is_none());
+        // --grace <s> is parsed (seconds), in any position.
+        let k = parse_kill_args(&os(&["--grace", "5", "web"])).unwrap();
+        assert_eq!(k.grace_secs, Some(5));
+        assert_eq!(k.selector, "web");
+        let k = parse_kill_args(&os(&["web", "--grace", "0", "--force"])).unwrap();
+        assert!(k.force && k.grace_secs == Some(0) && k.selector == "web");
+        // --grace with a missing / non-numeric value errors.
+        assert!(parse_kill_args(&os(&["--grace"])).is_err());
+        assert!(parse_kill_args(&os(&["--grace", "soon", "web"])).is_err());
         // `--` lets a dash-leading name through.
         let k = parse_kill_args(&os(&["--", "-dashname"])).unwrap();
         assert!(!k.force && k.selector == "-dashname");

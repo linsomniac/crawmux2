@@ -155,6 +155,17 @@ pub enum ViewerToCoord {
     },
     /// Stop streaming.
     Unsubscribe,
+    /// Running → `Terminate` with a **per-kill grace override** (`crawmux kill
+    /// --grace <s>`, §11.3/§11.4). A distinct variant (not a field on `Kill`) so
+    /// the postcard wire stays append-compatible — an older Coordinator that
+    /// doesn't know it simply can't be sent one. `grace_ms` is milliseconds.
+    KillGraced {
+        req_id: ReqId,
+        host_id: HostId,
+        instance_id: InstanceId,
+        grace_ms: u32,
+        force: bool,
+    },
 }
 
 /// Coordinator → Viewer (§9.2).
@@ -245,6 +256,17 @@ impl Redact for ViewerToCoord {
                 force,
             } => format!(
                 "Kill{{req_id={}, host_id={host_id}, instance_id={instance_id}, force={force}}}",
+                req_id.0,
+            ),
+            Self::KillGraced {
+                req_id,
+                host_id,
+                instance_id,
+                grace_ms,
+                force,
+            } => format!(
+                "KillGraced{{req_id={}, host_id={host_id}, instance_id={instance_id}, \
+                 grace_ms={grace_ms}, force={force}}}",
                 req_id.0,
             ),
             Self::Dismiss {
@@ -476,6 +498,16 @@ mod tests {
             8
         );
         assert_eq!(idx(&ViewerToCoord::Unsubscribe), 9);
+        assert_eq!(
+            idx(&ViewerToCoord::KillGraced {
+                req_id: ReqId(0),
+                host_id: HostId::generate(),
+                instance_id: iid(),
+                grace_ms: 0,
+                force: false
+            }),
+            10
+        );
         // CoordToViewer — every variant 0..5.
         assert_eq!(
             idx(&CoordToViewer::Ack {
