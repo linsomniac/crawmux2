@@ -845,8 +845,6 @@ async fn handle_viewer_msg(
             };
             send_or_end(framed, codec, write_deadline, &reply).await
         }
-        // One-shot diagnostics (§16): reply with the JSON dump, then the caller
-        // closes (like `Query`).
         // One-shot diagnostics (§16): reply with the JSON dump, then CLOSE (like
         // `Query` — this is not a subscription).
         ViewerToCoord::Diag => {

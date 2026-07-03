@@ -287,14 +287,17 @@ fn read_marker(mut file: &File) -> io::Result<LockMarker> {
 /// does NOT touch the advisory `flock`, so the live owner can read its own
 /// marker). Used by `crawmux diag` (§16) to report the lock state.
 ///
-/// Opened `O_NOFOLLOW|O_CLOEXEC` and confirmed a **regular file** (mirroring
-/// [`open_lock_file`], §13): even within the 0700 runtime dir, refuse to follow a
-/// same-user planted symlink or block on a FIFO.
+/// Opened `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` and confirmed a **regular file**
+/// (mirroring [`open_lock_file`], §13): even within the 0700 runtime dir, refuse
+/// to follow a same-user planted symlink, and `O_NONBLOCK` so a planted FIFO
+/// returns from `open` immediately (rather than blocking for a writer) and is
+/// then rejected by the regular-file check. `O_NONBLOCK` is a no-op for a real
+/// (regular) `coord.lock`.
 pub fn read_lock_marker(path: &Path) -> io::Result<LockMarker> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     if !file.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
