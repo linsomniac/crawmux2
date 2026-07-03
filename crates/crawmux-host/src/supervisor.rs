@@ -821,7 +821,14 @@ mod tests {
             "no --session-id injected on the skip path: {}",
             redact_argv_dump(&lines)
         );
-        assert_eq!(lines, vec!["--print", "hi"], "argv passed through verbatim");
+        // Plain `assert!` (not `assert_eq!`): on a regression (injection wrongly
+        // happened) the failing argv could carry an injected `--session-id`/`--settings`
+        // value, which `assert_eq!` would Debug-dump; the redacted message suffices (§13).
+        assert!(
+            lines == ["--print", "hi"],
+            "argv passed through verbatim: {}",
+            redact_argv_dump(&lines)
+        );
 
         teardown_session(&mut session);
     }
