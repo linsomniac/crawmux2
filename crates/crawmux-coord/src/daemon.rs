@@ -95,6 +95,12 @@ fn run_daemon(
 ) -> ! {
     let runtime_dir = config.resolve_runtime_dir();
 
+    // AIDEV-TODO(§16 / checklist line 29): this detached Coordinator daemon does NOT yet
+    // install the per-process file subscriber, so its diagnostics go to the /dev/null stdio.
+    // The host daemon (`crawmux run`) now calls `crawmux_core::logging::init_file_logging`;
+    // the Coordinator should do the same here (role "coord") once its state-dir/role plumbing
+    // is settled. Pre-existing gap (predates the M7 run CLI); tracked, not line-115 scope.
+
     // 1) §13: create (0700, umask-independent) + validate the runtime dir BEFORE any
     //    socket/lock work. `ensure_dir` manipulates the process umask, which is only safe
     //    here on the single-threaded, pre-`tokio` startup path.

@@ -27,6 +27,7 @@ use crawmux_coord::election::ReplaceMode;
 use crawmux_core::config::Config;
 use crawmux_core::daemonize::{daemonize, DaemonHandle, Daemonized, Readiness};
 use crawmux_core::host_identity::HostIdentity;
+use crawmux_core::logging::init_file_logging;
 use crawmux_core::wire::AttachEndpoint;
 use crawmux_core::{fsval, sanitize};
 use crawmux_host::coord_client::CoordinatorConn;
@@ -101,27 +102,54 @@ fn ensure_coordinator(config: &Config) -> Result<(), String> {
     }
     .map_err(|e| format!("coordinator autostart failed: {e}"))?;
     let DetachOutcome::Launcher(readiness) = outcome;
-    match readiness {
-        Readiness::Ready(_) => Ok(()),
-        // A concurrent `run` may have won the §5.4 election first — that IS a
-        // running Coordinator. Re-check before failing.
-        Readiness::Failed(msg) => {
-            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "the Coordinator could not start: {msg}\n\
-                     (try `crawmux serve` manually to see the full error)"
-                ))
-            }
-        }
-        Readiness::Died => Err("the auto-started Coordinator died before becoming ready \
-             (try `crawmux serve` manually to see the full error)"
-            .into()),
-        Readiness::Timeout => Err(format!(
-            "the auto-started Coordinator did not become ready within {READINESS_TIMEOUT:?}"
-        )),
+    if let Readiness::Ready(_) = readiness {
+        return Ok(());
     }
+    // We did NOT bring the Coordinator up ourselves: we lost the §5.4 election to
+    // a concurrent `run` (Failed), or our own spawn died/timed out. §5.4 says
+    // clients then **poll-connect with bounded backoff** — a concurrent winner's
+    // `coord.sock` may be milliseconds from accepting (it binds only after the
+    // flock + marker + rename), so a single re-check races it.
+    //
+    // AIDEV-TODO(M7 lines 117/118): §5.4 further specifies treating a post-connect
+    // Hello/ReserveId timeout like connect-refused and RE-ENTERING the election,
+    // plus the FEAS-6 `serve --replace --force` hint for a wedged-but-alive
+    // Coordinator — deferred with the rest of the wedged-coordinator messaging.
+    if poll_connect(&sock, config) {
+        return Ok(());
+    }
+    Err(match readiness {
+        Readiness::Failed(msg) => format!(
+            "no Coordinator became reachable at {}: {msg}\n\
+             (try `crawmux serve` manually to see the full error)",
+            sock.display()
+        ),
+        Readiness::Died => format!(
+            "the auto-started Coordinator died before becoming ready and none is reachable at {} \
+             (try `crawmux serve` manually to see the full error)",
+            sock.display()
+        ),
+        Readiness::Timeout | Readiness::Ready(_) => format!(
+            "no Coordinator became reachable at {} within {READINESS_TIMEOUT:?}",
+            sock.display()
+        ),
+    })
+}
+
+/// §5.4 poll-connect with bounded backoff: try to connect up to
+/// `election_attempt_cap` times, spaced by `election_poll_backoff`. Blocking
+/// (single-threaded, pre-`tokio` — the [`cmd_run`] ordering contract).
+fn poll_connect(sock: &Path, config: &Config) -> bool {
+    let backoff = config.election_poll_backoff();
+    for attempt in 0..config.election_attempt_cap {
+        if attempt > 0 {
+            std::thread::sleep(backoff);
+        }
+        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The blocking §8.3 hook-delivery decision for a recognized `claude` launch
@@ -213,18 +241,24 @@ pub fn cmd_run(rest: &[OsString]) -> i32 {
 
 /// The launcher after the fork: wait for readiness, then attach (or print).
 fn launcher_side(config: &Config, no_attach: bool, readiness: Readiness) -> i32 {
+    // §4.5: the daemon's own error goes to its per-process log (stdio is
+    // /dev/null once detached), so a startup failure points the operator at it.
+    let log_hint = format!(
+        "(see the daemon log under {}/logs/)",
+        config.state_dir().display()
+    );
     let payload = match readiness {
         Readiness::Ready(p) => p,
         Readiness::Failed(msg) => {
-            eprintln!("crawmux run: launch failed: {msg}");
+            eprintln!("crawmux run: launch failed: {msg} {log_hint}");
             return 1;
         }
         Readiness::Died => {
-            eprintln!("crawmux run: the session daemon died before becoming ready");
+            eprintln!("crawmux run: the session daemon died before becoming ready {log_hint}");
             return 1;
         }
         Readiness::Timeout => {
-            eprintln!("crawmux run: the session daemon did not become ready in time");
+            eprintln!("crawmux run: the session daemon did not become ready in time {log_hint}");
             return 1;
         }
     };
@@ -294,10 +328,32 @@ fn daemon_main(
         Err(e) => die!("host identity: {e}"),
     };
 
-    let cwd = std::env::current_dir()
-        .unwrap_or_else(|_| "/".into())
-        .to_string_lossy()
-        .to_string();
+    // §16 / checklist line 29: install the per-process 0600 file subscriber so the
+    // detached daemon's diagnostics — the §8.3 chosen-path log, the D29 backend
+    // fallback warning, launch/runtime/disconnect errors — land in a log instead
+    // of /dev/null (daemonize redirected stdio). Held for the daemon's life. A
+    // logging-init failure is itself unloggable here; the daemon proceeds without.
+    let log_dir = config.state_dir().join("logs");
+    let _log_guard = init_file_logging(
+        &log_dir,
+        "host",
+        &identity.host_id.to_string(),
+        None,
+        &config.log_filter,
+    )
+    .ok();
+
+    // §4.4: the child inherits the OPERATOR's cwd, captured here POST-fork. This
+    // relies on `daemonize` NOT chdir'ing (it does not — a `chdir("/")` there,
+    // the classic daemon(3) step, would silently break §4.4; see its docs). On a
+    // (rare) unreadable cwd we WARN and fall back to "/" rather than fail silently.
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d.to_string_lossy().to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the launch cwd; the child will run in /");
+            "/".to_string()
+        }
+    };
     let size = resolve_size(None, &config);
     // Default name for the line-115 minimal surface: the sanitized program
     // basename (line 116 owns `<program>-<id>` + resolution).
@@ -333,6 +389,33 @@ fn daemon_main(
     };
 
     let code = rt.block_on(async move {
+        // Arm SIGTERM/SIGINT EAGERLY — before connect/launch/signal_ready — so a
+        // signal during startup triggers a clean shutdown rather than a
+        // default-disposition kill after the launcher was told "ready" (mirrors
+        // crawmux-coord's build_shutdown). A registration failure (pathological)
+        // degrades to no-signal shutdown rather than a panic.
+        let shutdown: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = {
+            use tokio::signal::unix::{signal, SignalKind};
+            match (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                (Ok(mut term), Ok(mut intr)) => Box::pin(async move {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = intr.recv() => {}
+                    }
+                }),
+                _ => {
+                    tracing::warn!(
+                        "could not install SIGTERM/SIGINT handlers; \
+                        the daemon will run until the session finalizes"
+                    );
+                    Box::pin(std::future::pending::<()>())
+                }
+            }
+        };
+
         let coord_sock = config.resolve_runtime_dir().join("coord.sock");
         let mut conn =
             match CoordinatorConn::connect(&coord_sock, CodecId::Postcard, config.hello_deadline())
@@ -357,17 +440,6 @@ fn daemon_main(
                 tracing::debug!("readiness pipe closed before ready");
             }
         }
-
-        // The daemon runs until SIGTERM/SIGINT (or the session finalizes).
-        let shutdown = async {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-            let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
-        };
 
         let outcome = run_with_backend(conn, session, &config, spawned_at, shutdown).await;
         match outcome {

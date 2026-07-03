@@ -119,6 +119,12 @@ impl DaemonHandle {
 /// [`Daemonized::Daemon`] in the final detached daemon. The daemon's stdio is
 /// redirected to `/dev/null` (it has no controlling terminal).
 ///
+/// AIDEV-NOTE(§4.4): this deliberately does **not** `chdir("/")` (the classic
+/// `daemon(3)` step). Callers capture the operator's cwd POST-fork for the
+/// child's working directory (spec §4.4) — adding a `chdir` here would silently
+/// break that. If a future daemon-hygiene need arises, chdir in the *caller*
+/// after it has captured the cwd, never here.
+///
 /// # Safety
 /// The caller MUST guarantee the process is **single-threaded** (no `tokio`
 /// runtime, no spawned threads) — see the module docs. Forking a multi-threaded
