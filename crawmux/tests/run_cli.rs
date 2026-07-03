@@ -75,6 +75,19 @@ fn proc_fd_count(pid: i32) -> Option<usize> {
     Some(std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count())
 }
 
+/// A process's cumulative CPU (utime + stime, in clock ticks) from
+/// `/proc/<pid>/stat`. The `(comm)` field can contain spaces/parens, so the numeric
+/// fields are taken AFTER the last `)`: there they start at `state` (field 3), so
+/// utime (field 14) / stime (field 15) are indices 11 / 12.
+fn proc_cpu_ticks(pid: i32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = s.rsplit_once(')')?.1;
+    let f: Vec<&str> = after.split_whitespace().collect();
+    let utime: u64 = f.get(11)?.parse().ok()?;
+    let stime: u64 = f.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
 /// A panic backstop: SIGKILLs the real detached processes (host daemon, child,
 /// auto-started Coordinator) on drop, so a failing assertion mid-test cannot
 /// leak them past the run. The graceful-teardown assertions still run on the
@@ -111,10 +124,11 @@ fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
     panic!("condition not met within the timeout: {what}");
 }
 
-/// Any `crawmux` subcommand with a fully controlled environment rooted under `rt`.
-fn bin(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(BIN)
-        .args(args)
+/// A `crawmux` subcommand builder with a fully controlled environment rooted under
+/// `rt` (env_clear'd, so no `CRAWMUX_*` test var leaks into the child's config).
+fn crawmux_cmd(rt: &Path, state: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
         .env_clear()
         // PATH: the child program (`sleep`) resolves pre-fork via execvp rules.
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -122,9 +136,56 @@ fn bin(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
         .env("XDG_STATE_HOME", state)
         .env("HOME", state)
         // The auto-started Coordinator must not outlive the test.
-        .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "1")
+        .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "1");
+    c
+}
+
+/// Any `crawmux` subcommand, run to completion.
+fn bin(rt: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    crawmux_cmd(rt, state, args)
         .output()
         .expect("spawn crawmux")
+}
+
+/// Like [`bin`], but bounds the call by a wall-clock deadline: a hung command (a
+/// wedged Coordinator that accepts the connection but never answers `Query`) is
+/// KILLED and the test fails loudly rather than hanging. The scale gates poll `ls`
+/// through this so an unresponsive dashboard FAILS the gate instead of stalling it.
+fn bin_deadline(
+    rt: &Path,
+    state: &Path,
+    args: &[&str],
+    deadline: Duration,
+) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = crawmux_cmd(rt, state, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn crawmux");
+    let start = Instant::now();
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return child.wait_with_output().expect("wait_with_output");
+        }
+        if start.elapsed() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "`crawmux {}` exceeded the {deadline:?} responsiveness deadline \
+                 (wedged coordinator?)",
+                args.join(" ")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The Coordinator's pid from `$rt/coord.lock` (present once a run auto-started it).
+fn read_coord_pid(rt: &Path) -> Option<i32> {
+    let txt = std::fs::read_to_string(rt.join("coord.lock")).ok()?;
+    let m: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    Some(m["pid"].as_u64()? as i32)
 }
 
 /// `crawmux run …` (the common launch entry).
@@ -525,6 +586,11 @@ fn init_installs_checks_and_uninstalls_the_hook_bundle() {
 // regression (the §17 release target is ~30 MB; debug already beats it).
 const SCALE_FD_CEILING: usize = 24;
 const SCALE_RSS_CEILING_KB: u64 = 40_000; // 40 MB (debug backstop; ~30 MB release, §17)
+                                          // Near-zero IDLE CPU (§17: "a 5 s heartbeat, no busy-polling"). Over a 1.5 s idle
+                                          // window a heartbeating daemon accrues ~0 clock ticks; a busy-poll regression would
+                                          // burn ~150 (100 Hz × 1.5 s ≈ one core). The ceiling cleanly separates the two.
+const SCALE_IDLE_WINDOW: Duration = Duration::from_millis(1500);
+const SCALE_IDLE_CPU_TICKS: u64 = 15;
 
 #[test]
 #[ignore = "heavy scale gate (§17 / line 120(i)); run with `--ignored` (CRAWMUX_SCALE_N=50)"]
@@ -541,6 +607,7 @@ fn scale_stub_ptys_within_crawmux_overhead_budget() {
 
     let mut guard = ProcGuard::default();
     let mut host_pids = Vec::with_capacity(n);
+    let mut coord_pid: Option<i32> = None;
     for i in 0..n {
         let out = run_cmd(&rt.path, &state, &["--no-attach", "--", "sleep", "600"]);
         assert!(
@@ -555,21 +622,22 @@ fn scale_stub_ptys_within_crawmux_overhead_budget() {
         guard.track(host_pid);
         guard.track(desc.child_pid.expect("child") as i32);
         host_pids.push(host_pid);
+        // Track the auto-started Coordinator the moment it exists (after run #0), so a
+        // failure later in the loop can't leak it past the ProcGuard backstop.
+        if coord_pid.is_none() {
+            if let Some(p) = read_coord_pid(&rt.path) {
+                coord_pid = Some(p);
+                guard.track(p);
+            }
+        }
     }
-    let coord_pid = {
-        let m: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(rt.path.join("coord.lock")).expect("lock marker"),
-        )
-        .expect("marker json");
-        m["pid"].as_u64().expect("coord pid") as i32
-    };
-    guard.track(coord_pid);
+    let coord_pid = coord_pid.expect("coordinator pid from coord.lock");
 
-    // Dashboard responsive: `ls --json` lists all N (retry briefly while the last
-    // registrations settle).
+    // Dashboard responsive: a deadline-bounded `ls --json` lists all N (retry briefly
+    // while the last registrations settle; a wedged coord FAILS via the deadline).
     let mut listed = 0usize;
     for _ in 0..40 {
-        let ls = bin(&rt.path, &state, &["ls", "--json"]);
+        let ls = bin_deadline(&rt.path, &state, &["ls", "--json"], Duration::from_secs(5));
         if ls.status.success() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ls.stdout) {
                 listed = v.as_array().map_or(0, Vec::len);
@@ -599,9 +667,29 @@ fn scale_stub_ptys_within_crawmux_overhead_budget() {
         max_rss = max_rss.max(rss);
         max_fd = max_fd.max(fds);
     }
+    // Near-zero IDLE CPU (§17: no busy-polling). Sample each host daemon's CPU ticks
+    // across an idle window; a heartbeating daemon accrues ~0, a busy-poll ~a core.
+    // Fail-closed: the t0 read must succeed (daemon alive); a dead daemon at t1 →
+    // sentinel MAX → a huge delta → the assert trips (never a vacuous pass).
+    let cpu0: Vec<u64> = host_pids
+        .iter()
+        .map(|&p| proc_cpu_ticks(p).expect("cpu ticks @ t0"))
+        .collect();
+    std::thread::sleep(SCALE_IDLE_WINDOW);
+    let mut max_cpu = 0u64;
+    for (&pid, &c0) in host_pids.iter().zip(&cpu0) {
+        let delta = proc_cpu_ticks(pid).unwrap_or(u64::MAX).saturating_sub(c0);
+        assert!(
+            delta <= SCALE_IDLE_CPU_TICKS,
+            "host daemon {pid}: {delta} CPU ticks over {SCALE_IDLE_WINDOW:?} idle \
+             exceeds the {SCALE_IDLE_CPU_TICKS}-tick budget (busy-polling?)"
+        );
+        max_cpu = max_cpu.max(delta);
+    }
     eprintln!(
         "SCALE GATE (overhead-only, §17 line 120(i)): {n} stub PTYs; per-instance crawmux \
-         RSS avg {} kB / max {max_rss} kB; FD max {max_fd} (ceiling {SCALE_FD_CEILING})",
+         RSS avg {} kB / max {max_rss} kB; FD max {max_fd} (ceiling {SCALE_FD_CEILING}); \
+         idle CPU max {max_cpu} ticks/{SCALE_IDLE_WINDOW:?} (ceiling {SCALE_IDLE_CPU_TICKS})",
         total_rss / n as u64
     );
 
@@ -682,6 +770,7 @@ fn scale_real_claude_status_churns_under_load() {
     let cwd_str = trusted_cwd.to_string_lossy().into_owned();
     let mut guard = ProcGuard::default();
     let mut ids = Vec::with_capacity(n);
+    let mut coord_tracked = false;
     for i in 0..n {
         let out = launch(&cwd_str);
         assert!(
@@ -690,20 +779,28 @@ fn scale_real_claude_status_churns_under_load() {
             String::from_utf8_lossy(&out.stderr)
         );
         let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Ok(desc) = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))) {
-            guard.track(desc.host_pid as i32);
-            if let Some(c) = desc.child_pid {
-                guard.track(c as i32);
+        // The descriptor is written before readiness, so a successful `run` always
+        // has one — but track it MANDATORILY (not best-effort): a missing descriptor
+        // must fail loudly, and we kill the just-launched (untracked, PAID) session
+        // first so it can't leak.
+        let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json")))
+            .unwrap_or_else(|e| {
+                let _ = bin(&rt.path, &state, &["kill", "--force", &id]);
+                panic!("descriptor #{i} ({id}): {e}");
+            });
+        guard.track(desc.host_pid as i32);
+        if let Some(c) = desc.child_pid {
+            guard.track(c as i32);
+        }
+        // Track the auto-started Coordinator as soon as it exists, so a failure later
+        // in the loop can't leak it (or its paid children).
+        if !coord_tracked {
+            if let Some(p) = read_coord_pid(&rt.path) {
+                guard.track(p);
+                coord_tracked = true;
             }
         }
         ids.push(id);
-    }
-    if let Ok(txt) = std::fs::read_to_string(rt.path.join("coord.lock")) {
-        if let Ok(m) = serde_json::from_str::<serde_json::Value>(&txt) {
-            if let Some(p) = m["pid"].as_u64() {
-                guard.track(p as i32);
-            }
-        }
     }
 
     // Poll `ls --json` until every session churns to a turn-complete state, tracking
@@ -727,14 +824,11 @@ fn scale_real_claude_status_churns_under_load() {
             .collect()
     };
     loop {
+        // A hung/backlogged coordinator FAILS via the 5 s deadline (kill + panic)
+        // rather than stalling the poll; `worst_ls` still reports the real latency.
         let t0 = Instant::now();
-        let ls = bin(&rt.path, &state, &["ls", "--json"]);
-        let elapsed = t0.elapsed();
-        worst_ls = worst_ls.max(elapsed);
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "dashboard unresponsive: ls took {elapsed:?} (hook/fan-out backlog?)"
-        );
+        let ls = bin_deadline(&rt.path, &state, &["ls", "--json"], Duration::from_secs(5));
+        worst_ls = worst_ls.max(t0.elapsed());
         assert!(
             ls.status.success(),
             "ls: {}",
