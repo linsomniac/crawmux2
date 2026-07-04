@@ -243,4 +243,49 @@ dropped (it is a test-only backend), the ratatui-0.29 / crossterm-0.28 line beco
 is no reason to go back. Keep crossterm a **single** version: never reintroduce a 0.28 dependency alongside
 ratatui 0.30.
 
+## ID11 — M0 Claude CLI + hook-contract spike: contract VALIDATED against claude 2.1.200
+**Status:** chosen / **resolved at M0** (gates checklist line 38; operator-authorized paid spike)
+
+**Method:** ran the installed `claude` (**2.1.200**, `/home/sean/.local/bin/claude`) with a capture
+`--settings` whose hooks dump each event's raw JSON (a script that `cat`s stdin to a file). Probed: a $0
+start+EOF (SessionStart/SessionEnd, no turn), a `--print` turn with a pre-allowed Bash tool, a failed-tool
+turn, a `--session-id` reuse, and PTY (`script`) sessions that block on a permission / idle prompt. Fixtures
+under `crates/crawmux-host/tests/fixtures/claude_hooks/` (session-id + home paths sanitized).
+
+**Findings (crawmux's hook contract HOLDS — no code change needed):**
+- **Events present** (all crawmux `hook_settings::HOOK_EVENTS`): `SessionStart` (`source:"startup"`),
+  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, **`PostToolUseFailure`** (fires on a nonzero-exit tool
+  instead of `PostToolUse`), `Notification`, `Stop`, `SessionEnd` (`reason:"other"`).
+- **Field names** crawmux parses are all correct: `session_id`, `hook_event_name`, `notification_type`,
+  `tool_name` (`tool_input`/`tool_response`/`tool_use_id` also present).
+- **Notification subtypes** (the `notification_type` field): **`permission_prompt`** (message "Claude needs
+  your permission" — a blocking tool-permission prompt -> crawmux `WAITING_INPUT`) and **`idle_prompt`**
+  (message "Claude is waiting for your input" -> crawmux idle). Event order at a gated tool: `PreToolUse` ->
+  `Notification[permission_prompt]` (then approve) -> `PostToolUse`.
+- **`--session-id` (§8.6):** the injected UUID is **accepted and echoed** in every hook's `session_id` (the
+  §8.6 **enforce** path — not rejected/ignored/mismatched); reusing an already-used id is **rejected**:
+  `Error: Session ID <uuid> is already in use.` (exit 1) — the §8.6 reuse-rejection (an operator-supplied
+  reuse conflict is a spawn error).
+- **`--settings` MERGES** additively with the user's `~/.claude/settings.json`: a hook in the config dir AND
+  a hook in `--settings` **both fire** on the same event — the additive merge crawmux's per-invocation
+  injection depends on (validated live, not just the M6 probe).
+- **§4.4 skip-set flags** all present in `--help` EXCEPT **`--exec`** (absent in 2.1.200 — crawmux skipping a
+  non-existent flag is harmless/conservative; the skip set can drop it at a future cleanup). `-p`/`--print`,
+  `--bg`/`--background`, `--bare`, `--session-id`, `--resume`, `--continue`, `--fork-session`, `--settings`,
+  `--setting-sources`, and the subcommands (`agents`/`auth`/`mcp`/...) are all present.
+- **Forward-compat:** 2.1.200 adds fields crawmux's minimal parser ignores (`permission_mode`, `prompt_id`,
+  `tool_use_id`, `effort`, `duration_ms`, `stop_hook_active`, `background_tasks`, `session_crons`) — so the
+  narrow `hook_event_name`/`session_id`/`notification_type`/`tool_name` parse is resilient.
+
+**Documented gaps (low-risk, not blocking M0):** `StopFailure` (a whole-turn error) was not triggered
+deterministically; explicit `PermissionDenied`/deny-rule are **not** distinct hook events in 2.1.200 (permission
+is a `Notification` subtype — consistent with the 2.1.197 finding + the `hook_settings` AIDEV-TODO); the
+`async`/`asyncRewake`/`timeout` schema is the hook **response** shape crawmux *emits* (its own `hook-report`
+output, §8.3), not a Claude event; `Elicitation`/`ElicitationResult` need an MCP server. The **nested-Claude
+distinguishability** capture is its own gate (checklist line 39).
+
+**Consequence:** the M0 Claude hook contract is validated against the shipping 2.1.200 — `hook_settings`,
+`hook_adapter`, the `hook_probe` merge assumption, and the §8.6 session-id enforce/reject path all match. No
+implementation change is required by this spike.
+
 ## (further impl decisions appended as the guide is authored)

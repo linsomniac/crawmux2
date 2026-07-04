@@ -1,0 +1,25 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/HOME/.claude/projects/PROJECT/00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "/PROJECT",
+  "prompt_id": "11111111-1111-1111-1111-111111111111",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "xhigh"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo crawmux-spike-ok",
+    "description": "Echo test string"
+  },
+  "tool_response": {
+    "stdout": "crawmux-spike-ok",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_PLACEHOLDER",
+  "duration_ms": 132
+}
