@@ -1,0 +1,7 @@
+{
+  "session_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+  "transcript_path": "/HOME/.claude/projects/PROJECT/ffffffff-ffff-ffff-ffff-ffffffffffff.jsonl",
+  "cwd": "/PROJECT",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

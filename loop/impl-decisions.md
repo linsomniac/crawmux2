@@ -281,8 +281,15 @@ under `crates/crawmux-host/tests/fixtures/claude_hooks/` (session-id + home path
 deterministically; explicit `PermissionDenied`/deny-rule are **not** distinct hook events in 2.1.200 (permission
 is a `Notification` subtype — consistent with the 2.1.197 finding + the `hook_settings` AIDEV-TODO); the
 `async`/`asyncRewake`/`timeout` schema is the hook **response** shape crawmux *emits* (its own `hook-report`
-output, §8.3), not a Claude event; `Elicitation`/`ElicitationResult` need an MCP server. The **nested-Claude
-distinguishability** capture is its own gate (checklist line 39).
+output, §8.3), not a Claude event; `Elicitation`/`ElicitationResult` need an MCP server.
+
+**Nested-Claude distinguishability (§8.6, checklist line 39) — CONFIRMED, good case:** a crawmux-managed
+parent claude (session `A`) spawned a **nested** claude (session `B`) via a Bash tool call; the capture shows
+6 parent hooks (`session_id = A`) + 4 nested hooks (`session_id = B`) — the two `session_id`s are **distinct**,
+so crawmux's §8.6 StatusEngine attribution (line 108) can tell them apart and **drop** the nested event (the
+parent's live spawn expects only its own id). This is the good (non-`RC-1`) posture — the ids genuinely differ,
+so no degrade-to-token-only-same-uid residual is needed. Fixtures `nested_parent.SessionStart.json` /
+`nested_child.SessionStart.json`.
 
 **Consequence:** the M0 Claude hook contract is validated against the shipping 2.1.200 — `hook_settings`,
 `hook_adapter`, the `hook_probe` merge assumption, and the §8.6 session-id enforce/reject path all match. No
