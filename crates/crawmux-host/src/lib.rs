@@ -182,3 +182,8 @@ pub mod status_driver;
 // the M7 driver owns the channel/sleeps; line 111 adds the WORKING-stall hint.
 #[cfg(unix)]
 pub mod status_engine;
+
+/// §17 performance spot-checks (line 127) — `#[ignore]`d measurement tests, not CI gates.
+/// `unix`-gated: it uses `nix::pty` (a `cfg(unix)` dependency) for a real PTY master write.
+#[cfg(all(test, unix))]
+mod perf_spotcheck;
