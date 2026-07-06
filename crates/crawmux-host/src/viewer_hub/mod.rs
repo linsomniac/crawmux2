@@ -247,6 +247,25 @@ async fn accept_loop<S>(listener: UnixListener, shared: Arc<HubShared>, shutdown
 where
     S: Future<Output = ()>,
 {
+    // The §13 SEC-2 peer-cred check is the production gate; `accept_loop_with_gate` takes it
+    // as a seam so a test can inject a rejecting gate and prove THIS loop enforces it (drops
+    // the peer before any protocol state) — a same-uid unit test can never make
+    // `reject_foreign_peer` itself fail. The real cross-uid rejection against a second OS
+    // uid is the dedicated §13/§18 gate (`crawmux-proto/tests/cross_uid_gate.rs`).
+    accept_loop_with_gate(listener, shared, shutdown, reject_foreign_peer).await
+}
+
+/// [`accept_loop`] with the peer-cred gate abstracted as `gate` — it runs synchronously at
+/// accept, **before** any protocol state is allocated; a gate error drops the connection.
+async fn accept_loop_with_gate<S, G>(
+    listener: UnixListener,
+    shared: Arc<HubShared>,
+    shutdown: S,
+    gate: G,
+) where
+    S: Future<Output = ()>,
+    G: Fn(&UnixStream) -> std::io::Result<()>,
+{
     tracing::info!(host_pid = shared.host_pid, "ViewerHub accept loop started");
     tokio::pin!(shutdown);
     loop {
@@ -260,7 +279,7 @@ where
                 Ok((stream, _addr)) => {
                     // §13 SEC-2: refuse a different-uid peer before allocating any
                     // protocol state.
-                    if let Err(e) = reject_foreign_peer(&stream) {
+                    if let Err(e) = gate(&stream) {
                         tracing::warn!(error = %e, "ViewerHub rejected a foreign peer at accept");
                         continue;
                     }

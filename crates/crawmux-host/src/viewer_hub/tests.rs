@@ -694,6 +694,92 @@ async fn the_accept_loop_serves_sequential_viewers_then_shuts_down() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn a_gate_rejection_drops_the_viewer_before_handshake_and_the_loop_continues() {
+    // §13/§18 call-site wiring proof (mirrors the coord + status_listener gate-seam tests):
+    // a same-uid unit test can never make `reject_foreign_peer` itself fail, so inject a gate
+    // that REJECTS the first connection and accepts the rest, and prove (a) a rejected viewer
+    // gets NO HelloAck (catches the "gate deleted / Err ignored" regression) and (b) the loop
+    // continues for a later viewer. The real cross-uid rejection against a second OS uid is the
+    // dedicated §13/§18 gate (`crawmux-proto/tests/cross_uid_gate.rs`).
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ABCDEFGH.sock");
+    let std_listener = crate::socket::safe_bind(&path).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listener = UnixListener::from_std(std_listener).unwrap();
+
+    let (_screen_tx, screen_rx) = watch::channel(Arc::new(ScreenState {
+        snapshot: Arc::new(blank_snapshot(SIZE.cols, SIZE.rows, 0)),
+        bell: 0,
+        exited: None,
+    }));
+    let (control_tx, _control_rx) = mpsc::channel(64);
+    let (resize_tx, _resize_rx) = tokio::sync::watch::channel(None);
+    let hub = Arc::new(ViewerHub::new(
+        Config::default(),
+        screen_rx,
+        HubControl {
+            input: control_tx,
+            resize: resize_tx,
+        },
+        std::process::id(),
+    ));
+
+    let reject_next = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&reject_next);
+    let gate = move |_s: &UnixStream| {
+        if flag.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "test reject",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(super::accept_loop_with_gate(
+        listener,
+        Arc::clone(&hub.shared),
+        async {
+            let _ = rx.await;
+        },
+        gate,
+    ));
+
+    // (a) The first viewer is gate-rejected → dropped before the handshake; NO HelloAck.
+    // The write itself may fail (BrokenPipe/reset) because a correct gate accepts-then-closes
+    // before we finish writing the Hello — that failure IS the rejection, not a test bug, so
+    // treat a write error the same as "no HelloAck arrived".
+    let mut stream = UnixStream::connect(&path).await.unwrap();
+    let wrote = stream
+        .write_all(&Hello::new(ChannelId::ViewerHost, CodecId::Postcard).encode())
+        .await
+        .is_ok();
+    let handshaked = if wrote {
+        let mut framed = Framed::new(stream, length_delimited(frame_cap()));
+        let got = tokio::time::timeout(Duration::from_secs(2), framed.next()).await;
+        matches!(&got, Ok(Some(Ok(_))))
+    } else {
+        false // the write failed → the peer was already dropped → certainly no HelloAck
+    };
+    assert!(
+        !handshaked,
+        "a gate-rejected viewer must receive NO HelloAck"
+    );
+
+    // (b) The loop continues → a later viewer handshakes (`connect` asserts ack.ok).
+    let _v = TestViewer::connect(&path).await;
+
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .expect("accept loop must stop on shutdown")
+        .expect("accept loop task joined");
+}
+
 // ---- 5a-2: per-viewer snapshot/delta fan-out (M5 line 87) ----
 
 #[tokio::test]

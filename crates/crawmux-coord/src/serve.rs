@@ -144,6 +144,26 @@ pub async fn serve_accept_loop<S>(listener: UnixListener, ctx: Arc<CoordContext>
 where
     S: Future<Output = ()>,
 {
+    // The §13 SEC-2 peer-cred check is the production gate; `serve_accept_loop_with_gate`
+    // takes it as a seam so a test can inject a rejecting gate and prove THIS loop enforces
+    // it (drops the peer before any protocol state) — a same-uid unit test can never make
+    // `reject_foreign_peer` itself fail. The real cross-uid rejection against a second OS
+    // uid is the dedicated §13/§18 gate (`crawmux-proto/tests/cross_uid_gate.rs`).
+    serve_accept_loop_with_gate(listener, ctx, shutdown, reject_foreign_peer).await
+}
+
+/// [`serve_accept_loop`] with the peer-cred gate abstracted as `gate` — it runs
+/// synchronously at accept, **before** any protocol state is allocated; a gate error drops
+/// the connection (no per-connection task spawned).
+async fn serve_accept_loop_with_gate<S, G>(
+    listener: UnixListener,
+    ctx: Arc<CoordContext>,
+    shutdown: S,
+    gate: G,
+) where
+    S: Future<Output = ()>,
+    G: Fn(&UnixStream) -> std::io::Result<()>,
+{
     tracing::info!(coord_pid = ctx.pid(), "Coordinator accept loop started");
     tokio::pin!(shutdown);
     loop {
@@ -157,7 +177,7 @@ where
                 Ok((stream, _addr)) => {
                     // §13 SEC-2: refuse a different-uid peer before allocating any
                     // protocol state.
-                    if let Err(e) = reject_foreign_peer(&stream) {
+                    if let Err(e) = gate(&stream) {
                         tracing::warn!(error = %e, "Coordinator rejected a foreign peer at accept");
                         continue;
                     }
@@ -353,6 +373,84 @@ mod tests {
         assert_eq!(ack.peer_role, PeerRole::Coordinator);
 
         // Shut the loop down cleanly.
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("loop must stop on shutdown")
+            .expect("loop task joined");
+    }
+
+    /// Like [`client_handshake`] but fallible: `None` if the peer was dropped (EOF) or the
+    /// HelloAck never arrived within a short deadline — the observable signature of an
+    /// accept-time gate rejection (no per-connection task, nothing written back).
+    async fn try_client_handshake(mut client: UnixStream, hello: Hello) -> Option<HelloAck> {
+        client.write_all(&hello.encode()).await.ok()?;
+        let mut framed = Framed::new(client, length_delimited(COORD_MAX_FRAME));
+        match tokio::time::timeout(Duration::from_secs(2), framed.next()).await {
+            Ok(Some(Ok(frame))) => HelloAck::decode(&frame).ok(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gate_rejection_drops_the_peer_before_any_protocol_state_and_the_loop_continues() {
+        // §13/§18 call-site wiring proof (mirrors `status_listener`'s gate-seam test): a
+        // same-uid unit test can never make `reject_foreign_peer` itself fail, so inject a
+        // gate that REJECTS the first connection and accepts the rest, and prove:
+        //   (a) the gate is ENFORCED — a rejected peer gets NO HelloAck (catches the
+        //       "gate deleted / Err ignored" regression, where the handshake WOULD complete);
+        //   (b) the loop CONTINUES past a rejection — a later peer handshakes normally.
+        // (The real cross-uid rejection against a second OS uid is the dedicated §13/§18
+        // gate, `crawmux-proto/tests/cross_uid_gate.rs`.)
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("coord.sock");
+        let std_listener = crawmux_core::socket::safe_bind(&sock).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(std_listener).unwrap();
+
+        let reject_next = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&reject_next);
+        let gate = move |_s: &UnixStream| {
+            if flag.swap(false, Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "test reject",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        let ctx = test_ctx();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let loop_task = tokio::spawn(serve_accept_loop_with_gate(
+            listener,
+            ctx,
+            async {
+                let _ = rx.await;
+            },
+            gate,
+        ));
+
+        // (a) First connection is gate-rejected → dropped before any handshake.
+        let c1 = UnixStream::connect(&sock).await.unwrap();
+        let ack1 =
+            try_client_handshake(c1, Hello::new(ChannelId::HostCoord, CodecId::Postcard)).await;
+        assert!(
+            ack1.is_none(),
+            "a gate-rejected peer must receive NO HelloAck (the loop must drop it, not handshake it)"
+        );
+
+        // (b) The loop continues → a later same-uid peer handshakes.
+        let c2 = UnixStream::connect(&sock).await.unwrap();
+        let ack2 =
+            try_client_handshake(c2, Hello::new(ChannelId::HostCoord, CodecId::Postcard)).await;
+        assert!(
+            ack2.is_some_and(|a| a.ok),
+            "the loop must keep accepting peers after a rejection"
+        );
+
         tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), loop_task)
             .await
