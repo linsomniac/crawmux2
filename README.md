@@ -70,4 +70,5 @@ runtime directory (`$XDG_RUNTIME_DIR`, falling back to `$XDG_STATE_HOME`), gated
 
 ## License
 
-Licensed under either of MIT or Apache-2.0 at your option.
+Released into the public domain under [CC0 1.0 Universal](LICENSE). To the extent possible under law,
+the author has waived all copyright and related or neighboring rights to crawmux.
