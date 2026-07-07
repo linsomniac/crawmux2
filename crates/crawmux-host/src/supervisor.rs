@@ -81,6 +81,11 @@ pub struct LaunchSpec {
     /// `Degraded` inject none. `None` means no decision was made (pre-M7 / a test), which
     /// launches a recognized `claude` with `--session-id` only — no `--settings`.
     pub hook_delivery: Option<HookDeliveryPlan>,
+    /// §4.5/§8.6 relaunch posture: when `true`, a recognized `claude` is launched **without**
+    /// the generated `--session-id` (hooks/`--settings` still injected → `expected_session_id
+    /// = None`, token-only `hooks-degraded`). Set only on the **one** relaunch after a
+    /// suspected startup rejection of the generated id; `false` for the first (normal) launch.
+    pub suppress_session_id: bool,
 }
 
 impl fmt::Debug for LaunchSpec {
@@ -109,6 +114,7 @@ impl fmt::Debug for LaunchSpec {
                 "hook_delivery",
                 &self.hook_delivery.as_ref().map(|p| p.delivery),
             )
+            .field("suppress_session_id", &self.suppress_session_id)
             .finish()
     }
 }
@@ -393,7 +399,14 @@ pub async fn launch<C: CoordinatorClient>(
         ProgramKind::Claude => {
             let session_id = claude_argv::generate_session_id();
             let settings_source = hook_delivery_settings(spec.hook_delivery.as_ref());
-            let plan = claude_argv::plan_injection(&spec.args, settings_source, &session_id);
+            // §4.5/§8.6: the one relaunch after a suspected generated-`--session-id` rejection
+            // suppresses `--session-id` (hooks-degraded), everything else injects it.
+            let plan = claude_argv::plan_injection(
+                &spec.args,
+                settings_source,
+                &session_id,
+                !spec.suppress_session_id,
+            );
             if let Some(reason) = &plan.skipped {
                 tracing::warn!(
                     skip_reason = %reason,
@@ -594,6 +607,7 @@ mod tests {
             reserve_max_attempts: 16,
             kill_grace: Duration::from_secs(5),
             hook_delivery: None,
+            suppress_session_id: false,
         }
     }
 

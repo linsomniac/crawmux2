@@ -269,6 +269,118 @@ fn run_no_attach_launches_a_real_session_end_to_end() {
 }
 
 #[test]
+fn a_rejected_generated_session_id_relaunches_once_without_it() {
+    // §4.5/§8.6: a stub named `claude` (so it is recognized for `--session-id` injection)
+    // that EXITS NON-ZERO whenever it is passed `--session-id` (simulating a future-version
+    // rejection of a crawmux-GENERATED id) and runs (`exec sleep`) otherwise. The host must
+    // detect the fast startup rejection, relaunch ONCE WITHOUT `--session-id` (token-only
+    // hooks-degraded), and end with a RUNNING session — not hard-fail the claude path.
+    let rt = rt_or_skip!("relaunch");
+    let state = rt.path.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let stub_dir = rt.path.join("stub");
+    std::fs::create_dir(&stub_dir).unwrap();
+    let log = stub_dir.join("invocations.log");
+    let claude = stub_dir.join("claude"); // basename `claude` → recognized for injection
+                                          // The stub must answer crawmux's pre-launch probes FAST (`--version`; the `-p`
+                                          // non-interactive hook merge-probe) — otherwise they hang and the auto-started
+                                          // Coordinator idle-exits. Only INTERACTIVE launches are logged: the first (with the
+                                          // generated `--session-id`) exits non-zero to simulate a rejection; the relaunch (no
+                                          // `--session-id`) runs.
+    let script = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *' --version '*) echo 'claude 0.0.0-stub'; exit 0 ;;\n\
+         *' -p '*) exit 0 ;;\n\
+         esac\n\
+         printf '%s\\n' \"$*\" >> '{log}'\n\
+         case \" $* \" in\n\
+         *' --session-id '*) exit 1 ;;\n\
+         esac\n\
+         exec sleep 600\n",
+        log = log.display()
+    );
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A generous coordinator idle-shutdown (the harness default of 1s can expire during the
+    // recognized-claude hook-plan setup + the relaunch, before the daemon connects); the
+    // Coordinator is torn down explicitly at the end.
+    let out = crawmux_cmd(
+        &rt.path,
+        &state,
+        &["run", "--no-attach", "--", &claude.to_string_lossy()],
+    )
+    .env("CRAWMUX_COORDINATOR_IDLE_SHUTDOWN_SECS", "30")
+    .output()
+    .expect("spawn crawmux run");
+    assert!(
+        out.status.success(),
+        "run must succeed via the relaunch, not hard-fail; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    crawmux_core::ids::InstanceId::parse(&id)
+        .unwrap_or_else(|e| panic!("stdout must be the relaunched instance id, got {id:?}: {e:?}"));
+
+    // Guard the detached processes before the (fallible) assertions.
+    let mut guard = ProcGuard::default();
+    let desc = crawmux_core::descriptor::read(&rt.path.join(format!("{id}.json"))).expect("desc");
+    guard.track(desc.host_pid as i32);
+    if let Some(cp) = desc.child_pid {
+        guard.track(cp as i32);
+    }
+    if let Some(p) = read_coord_pid(&rt.path) {
+        guard.track(p);
+    }
+
+    // The relaunch (2nd stub) logs its argv shortly after spawn — poll for both lines.
+    wait_until(
+        || {
+            std::fs::read_to_string(&log)
+                .map(|s| s.lines().count() >= 2)
+                .unwrap_or(false)
+        },
+        "the stub logged both the rejected launch and the relaunch",
+    );
+    let logged = std::fs::read_to_string(&log).expect("stub log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "exactly two invocations expected (reject + one relaunch), got:\n{logged}"
+    );
+    assert!(
+        lines[0].contains("--session-id"),
+        "the first launch injects --session-id: {:?}",
+        lines[0]
+    );
+    assert!(
+        !lines[1].contains("--session-id"),
+        "the relaunch drops --session-id (token-only hooks-degraded): {:?}",
+        lines[1]
+    );
+
+    // The relaunched session is genuinely running.
+    let child_pid = desc.child_pid.expect("relaunched child recorded") as i32;
+    assert!(
+        pid_alive(child_pid),
+        "the relaunched (no-session-id) child runs"
+    );
+
+    // Teardown: SIGTERM the host, reap the child, SIGTERM the Coordinator.
+    unsafe { libc::kill(desc.host_pid as i32, libc::SIGTERM) };
+    wait_until(|| !pid_alive(desc.host_pid as i32), "host exits on SIGTERM");
+    unsafe { libc::kill(child_pid, libc::SIGKILL) };
+    if let Some(coord_pid) = read_coord_pid(&rt.path) {
+        unsafe { libc::kill(coord_pid, libc::SIGTERM) };
+        wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
+    }
+}
+
+#[test]
 fn a_bad_flag_value_is_a_usage_error() {
     let rt = rt_or_skip!("flag");
     let state = rt.path.join("state");

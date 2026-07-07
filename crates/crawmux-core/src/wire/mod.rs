@@ -117,7 +117,11 @@ pub enum ExitReason {
     NonzeroExit,
     /// The generated `--settings` were rejected by Claude.
     SettingsRejected,
-    /// An operator-supplied `--session-id`/`--resume` was rejected (§8.6).
+    /// An operator-supplied `--session-id`/`--resume` was rejected (§8.6). **Reserved
+    /// wire variant:** a crawmux-*generated* id rejection is handled by the §4.5 relaunch
+    /// (never emitted here); classifying an *operator-supplied* conflict distinctly would
+    /// need version-specific stderr matching, so v1 surfaces it as [`Self::NonzeroExit`]
+    /// and this variant is reserved for that v1.x refinement.
     SessionIdRejected,
     /// Any other / unclassified reason.
     Other,

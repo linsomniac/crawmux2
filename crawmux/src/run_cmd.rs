@@ -464,6 +464,7 @@ fn daemon_main(
         reserve_max_attempts: RESERVE_MAX_ATTEMPTS,
         kill_grace: config.kill_grace(),
         hook_delivery: plan,
+        suppress_session_id: false, // first launch injects `--session-id`; the §4.5 relaunch flips this
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -511,10 +512,50 @@ fn daemon_main(
                 Err(e) => die!("coordinator connect: {e}"),
             };
 
-        let spawned_at = Instant::now();
-        let session = match launch(&spec, &mut conn).await {
-            Ok(s) => s,
-            Err(e) => die!("launch: {e}"),
+        // §4.5/§8.6: launch, then — for a recognized claude we injected a crawmux-GENERATED
+        // `--session-id` into — watch a bounded window for a fast startup rejection (a non-zero
+        // exit). On one, relaunch ONCE WITHOUT `--session-id` (token-only hooks-degraded) rather
+        // than hard-fail the claude path. `session_reject_window_ms = 0` disables the probe (no
+        // relaunch, no added latency). Readiness is signalled AFTER this settles, so the launcher
+        // attaches to the FINAL session (a fresh id on the relaunch is invisible to it).
+        let mut spec = spec;
+        // The §8.1 STARTING-clock base — stamped per attempt (first thing in the loop) so a
+        // relaunch measures from ITS own spawn, not the (discarded) rejected one.
+        let mut spawned_at;
+        let session = loop {
+            spawned_at = Instant::now();
+            let mut session = match launch(&spec, &mut conn).await {
+                Ok(s) => s,
+                Err(e) => die!("launch: {e}"),
+            };
+            if !spec.suppress_session_id && session.expected_session_id.is_some() {
+                if let Some(window) = config.session_reject_window() {
+                    if let Some(code) = detect_startup_rejection(&mut session, window).await {
+                        tracing::warn!(
+                            exit_code = code,
+                            "claude exited immediately with a crawmux-generated --session-id \
+                             (suspected §8.6 rejection); relaunching once WITHOUT --session-id \
+                             (token-only hooks-degraded, §4.5)"
+                        );
+                        teardown_rejected_launch(session, &mut conn, code).await;
+                        spec.suppress_session_id = true;
+                        // The Deregister ends this per-instance HOST_COORD connection, so the
+                        // relaunch needs a fresh one to reserve its (new) id.
+                        conn = match CoordinatorConn::connect(
+                            &coord_sock,
+                            CodecId::Postcard,
+                            config.hello_deadline(),
+                        )
+                        .await
+                        {
+                            Ok(c) => c,
+                            Err(e) => die!("coordinator reconnect for the §4.5 relaunch: {e}"),
+                        };
+                        continue;
+                    }
+                }
+            }
+            break session;
         };
 
         // Ready: the launcher learns the id + attach endpoint and can attach.
@@ -541,6 +582,69 @@ fn daemon_main(
         }
     });
     std::process::exit(code);
+}
+
+/// §4.5/§8.6: poll for a **fast startup exit** of the just-launched child within `window`.
+/// Returns `Some(exit_code)` if it exits **non-zero** (a suspected rejection of the crawmux-
+/// generated `--session-id`), or `None` if it is still running at the deadline (the normal
+/// case) or exits cleanly (not a rejection). `try_wait` reaps the child, so a real exit leaves
+/// no zombie; a child that merely blocks on a full PTY-master buffer reads as "still running"
+/// and is unblocked once `run_instance` starts draining the master.
+async fn detect_startup_rejection(
+    session: &mut crawmux_host::supervisor::RunningSession,
+    window: std::time::Duration,
+) -> Option<i32> {
+    // `checked_add` so even a pathological window cannot panic on the `Instant` add (a `None`
+    // deadline then disables the probe rather than overflowing). The window is also clamped in
+    // `Config::session_reject_window`.
+    let deadline = Instant::now().checked_add(window);
+    loop {
+        // Check the deadline BEFORE observing the child, so an exit seen at/after the window is
+        // NOT counted as a rejection — the window strictly bounds detection.
+        if deadline.is_none_or(|d| Instant::now() >= d) {
+            return None;
+        }
+        match session.child.try_wait() {
+            Ok(Some(status)) if status.success() => return None,
+            Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            Err(_) => return None, // cannot determine → do not relaunch
+        }
+    }
+}
+
+/// Tear down the rejected first launch before the §4.5 relaunch: `Deregister` the instance from
+/// the Coordinator, then finalize its on-disk state (unlink descriptor/sockets, close fds) — the
+/// same best-effort pattern a normal session-end uses (`run_session` shutdown). The direct child
+/// is already reaped (by [`detect_startup_rejection`]'s `try_wait`); we deliberately do **not**
+/// re-`killpg` its `child_pgid` — per `session.rs`'s §13 policy, re-signalling a *reaped* child's
+/// group could hit a **reused** process group (and a `--session-id`-rejecting claude exits during
+/// arg-parse with no group members anyway).
+///
+/// This is best-effort, exactly like a normal session-end Deregister (`run_session` shutdown):
+/// an `Ok` means the frame was flushed to the socket, and with ordered AF_UNIX delivery the
+/// Coordinator consumes it (removing the record) ahead of this connection's close. The residual
+/// rare edge — a write error, or the Coordinator dying between the write and consuming it — leaves
+/// the record to the Coordinator's host-gone/liveness handling (`apply_host_gone` marks it
+/// EXITED-lingering); the same limitation the established best-effort Deregister carries, on a
+/// path that never fires with a fresh UUID anyway.
+async fn teardown_rejected_launch(
+    session: crawmux_host::supervisor::RunningSession,
+    conn: &mut CoordinatorConn,
+    exit_code: i32,
+) {
+    let id = session.instance_id.clone();
+    if let Err(e) = conn
+        .deregister(
+            id,
+            Some(exit_code),
+            "crawmux-generated --session-id rejected; relaunching without it".into(),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "could not Deregister the rejected launch; left to the Coordinator host-gone/liveness handling");
+    }
+    crawmux_host::teardown::finalize(session);
 }
 
 /// Run the instance with the §14-selected VT backend. Each arm hands

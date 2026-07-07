@@ -142,6 +142,15 @@ pub struct Config {
     /// if the Coordinator accepts the connection but does not answer within this, the
     /// CLI reports an actionable "wedged Coordinator" error instead of hanging (§11.3).
     pub query_timeout_secs: u64,
+    /// §4.5/§8.6 rejected-generated-`--session-id` relaunch window: after spawning a
+    /// recognized `claude` with a crawmux-**generated** `--session-id`, the host watches
+    /// this long for a fast **non-zero exit** (a startup rejection of the flag) before
+    /// signalling readiness; on such an exit it **relaunches once without `--session-id`**
+    /// (token-only `hooks-degraded`) rather than hard-fail the claude path. A fresh UUID is
+    /// accepted by current Claude, so this normally never fires — it is a future-version
+    /// safety net that costs this much startup latency on an injected claude launch. **`0`
+    /// disables** the probe (no relaunch, no added latency). Milliseconds.
+    pub session_reject_window_ms: u64,
     pub election_attempt_cap: u32,
     pub election_poll_backoff_ms: u64,
 
@@ -205,6 +214,7 @@ impl Default for Config {
             reserve_id_ttl_secs: 30,
             hello_deadline_secs: 5,
             query_timeout_secs: 10,
+            session_reject_window_ms: 500,
             election_attempt_cap: 10,
             election_poll_backoff_ms: 500,
 
@@ -308,6 +318,13 @@ const PER_CELL_OVERHEAD: usize = 16;
 /// budget the framing then rejects. `validate()` therefore refuses a ceiling above
 /// this. **Must equal `crawmux_proto::codec::FRAME_CEILING`** (which re-uses it).
 pub const ABSOLUTE_FRAME_CEILING_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+/// Upper bound on the §4.5 `session_reject_window_ms` (5 s). The probe runs **pre-readiness**
+/// (before heartbeats start), so it must stay well under the launcher readiness timeout (~20 s)
+/// and the missed-heartbeat window (`heartbeat_secs × missed_heartbeat_threshold`, ~15 s by
+/// default); the clamp also keeps `Instant + window` from overflowing. A fast startup rejection
+/// manifests in well under a second, so 5 s is already very generous.
+pub const SESSION_REJECT_WINDOW_MAX: u64 = 5_000;
 
 impl Config {
     /// Build the layered figment: defaults < TOML (if present) < env (`CRAWMUX_*`).
@@ -552,6 +569,17 @@ impl Config {
     #[must_use]
     pub fn query_timeout(&self) -> Duration {
         Duration::from_secs(self.query_timeout_secs)
+    }
+    /// The §4.5/§8.6 generated-`--session-id` rejection probe window, if enabled (`0`
+    /// disables it — no relaunch, no added launch latency). **Clamped to
+    /// [`SESSION_REJECT_WINDOW_MAX`]** so a misconfigured value can neither starve the
+    /// launcher readiness / missed-heartbeat budgets (the probe runs pre-readiness, before
+    /// heartbeats) nor overflow an `Instant` add.
+    #[must_use]
+    pub fn session_reject_window(&self) -> Option<Duration> {
+        (self.session_reject_window_ms != 0).then(|| {
+            Duration::from_millis(self.session_reject_window_ms.min(SESSION_REJECT_WINDOW_MAX))
+        })
     }
     #[must_use]
     pub fn reserve_id_ttl(&self) -> Duration {

@@ -29,18 +29,19 @@
 //! `settings_source`; L103 builds + tests the injection mechanism with that source as a
 //! parameter (the supervisor passes `None` until L105 lands).
 //!
-//! AIDEV-TODO(M7 L115, FEAS-1): the **rejected-injection relaunch fail-safe** is NOT
-//! implemented yet — if the installed Claude *rejects/ignores* a crawmux-**generated**
-//! fresh `--session-id` (a future-version regression; fresh-accept is the expected
-//! outcome, verified empirically by the M0 line-38 spike's outcome matrix), the spawn
-//! flow must **relaunch once WITHOUT `--session-id`** and run token-only
-//! `hooks-degraded` (never hard-fail the `claude` path; `ExitReason::SessionIdRejected`
-//! stays reserved for a deliberate *operator-supplied* `--session-id`/`--resume`
-//! conflict, spec §4.5/§8.6). The engine side is ready today: a relaunch hands
-//! `EngineParams.expected_session_id = None`, which is the tested skipped-injection
-//! posture. The DETECTION signal (how rejection manifests: exit code / stderr /
-//! ignored) comes from the line-38 outcome matrix; wire the retry in the M7 `run`
-//! spawn glue (checklist line 115).
+//! AIDEV-NOTE(FEAS-1, §4.5/§8.6): the **rejected-injection relaunch fail-safe** is
+//! implemented (checklist line 128). If the installed Claude *rejects* a crawmux-
+//! **generated** fresh `--session-id` (a future-version regression — fresh-accept is the
+//! expected outcome, verified by the M0 line-38 spike), the `run` spawn glue relaunches
+//! **once WITHOUT `--session-id`** rather than hard-fail. Detection is a **fast startup
+//! non-zero exit** within a config window (`session_reject_window_ms`, default 500 ms,
+//! `0` disables) observed in `crawmux::run_cmd::daemon_main`; the relaunch flips
+//! [`LaunchSpec::suppress_session_id`](crate::supervisor::LaunchSpec), so [`plan_injection`]
+//! drops `--session-id` (keeps `--settings`) → `expected_session_id = None` → token-only
+//! `hooks-degraded`. `ExitReason::SessionIdRejected` (wire) stays **reserved** for a
+//! deliberate *operator-supplied* `--session-id`/`--resume` conflict — a v1 operator
+//! conflict surfaces as the generic `NonzeroExit` (a more specific classification would need
+//! version-specific stderr matching; deferred to v1.x).
 
 #![cfg(unix)]
 
@@ -141,6 +142,11 @@ pub struct Injection {
 ///   `None` in global-bundle mode / before L105 — `--settings` is injected only when it
 ///   is `Some` AND the allow-list permits.
 /// - `session_id`: a fresh UUID ([`generate_session_id`]) to inject as `--session-id`.
+/// - `inject_session_id`: normally `true`; the §4.5/§8.6 **relaunch** passes `false` so a
+///   recognized claude is launched **without** `--session-id` (hooks/`--settings` still
+///   injected → `expected_session_id = None`, token-only `hooks-degraded`) after a suspected
+///   startup rejection of the generated id. It is **not** a "skip" (the allow-list still
+///   permitted injection), so `skipped` stays `None` and no degraded-argv warning is logged.
 ///
 /// On a skip the original `args` are returned **unmutated** with no session id, no
 /// marker, and the reason set. Generic (non-Claude) programs must not reach here.
@@ -149,6 +155,7 @@ pub fn plan_injection(
     args: &[OsString],
     settings_source: Option<&str>,
     session_id: &str,
+    inject_session_id: bool,
 ) -> Injection {
     let lossy: Vec<String> = args
         .iter()
@@ -162,10 +169,17 @@ pub fn plan_injection(
             skipped: Some(reason),
         },
         Ok(()) => {
-            let mut spawn_args: Vec<OsString> =
-                Vec::with_capacity(args.len() + if settings_source.is_some() { 4 } else { 2 });
-            spawn_args.push(OsString::from("--session-id"));
-            spawn_args.push(OsString::from(session_id));
+            let cap = args.len()
+                + if inject_session_id { 2 } else { 0 }
+                + if settings_source.is_some() { 2 } else { 0 };
+            let mut spawn_args: Vec<OsString> = Vec::with_capacity(cap);
+            let expected_session_id = if inject_session_id {
+                spawn_args.push(OsString::from("--session-id"));
+                spawn_args.push(OsString::from(session_id));
+                Some(session_id.to_string())
+            } else {
+                None
+            };
             let settings_injected = if let Some(src) = settings_source {
                 spawn_args.push(OsString::from("--settings"));
                 spawn_args.push(OsString::from(src));
@@ -176,7 +190,7 @@ pub fn plan_injection(
             spawn_args.extend_from_slice(args);
             Injection {
                 spawn_args,
-                expected_session_id: Some(session_id.to_string()),
+                expected_session_id,
                 settings_injected,
                 skipped: None,
             }
@@ -269,7 +283,7 @@ mod tests {
     #[test]
     fn plan_injects_session_id_and_settings_in_per_invocation_mode() {
         let sid = "11111111-2222-3333-4444-555555555555";
-        let plan = plan_injection(&argv(&["a prompt"]), Some("{\"hooks\":{}}"), sid);
+        let plan = plan_injection(&argv(&["a prompt"]), Some("{\"hooks\":{}}"), sid, true);
         assert_eq!(
             plan.spawn_args,
             argv(&[
@@ -290,7 +304,7 @@ mod tests {
         // Global-bundle mode / pre-L105: --session-id is still injected (decoupled),
         // but no --settings and NO marker (so a global bundle still reports, §8.3).
         let sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let plan = plan_injection(&argv(&[]), None, sid);
+        let plan = plan_injection(&argv(&[]), None, sid, true);
         assert_eq!(plan.spawn_args, argv(&["--session-id", sid]));
         assert_eq!(plan.expected_session_id.as_deref(), Some(sid));
         assert!(!plan.settings_injected, "no --settings => no marker");
@@ -298,9 +312,35 @@ mod tests {
     }
 
     #[test]
+    fn plan_suppresses_session_id_for_the_relaunch_but_keeps_hooks() {
+        // §4.5/§8.6 relaunch: `inject_session_id = false` drops `--session-id` (so
+        // `expected_session_id = None` → hooks-degraded) but STILL injects `--settings`, and
+        // it is NOT a skip (the allow-list permitted injection).
+        let sid = "unused-on-the-relaunch";
+        let plan = plan_injection(&argv(&["a prompt"]), Some("{\"hooks\":{}}"), sid, false);
+        assert_eq!(
+            plan.spawn_args,
+            argv(&["--settings", "{\"hooks\":{}}", "a prompt"]),
+            "no --session-id, but --settings + the prompt remain"
+        );
+        assert_eq!(
+            plan.expected_session_id, None,
+            "no id injected => hooks-degraded posture"
+        );
+        assert!(
+            plan.settings_injected,
+            "hooks still delivered on the relaunch"
+        );
+        assert!(
+            plan.skipped.is_none(),
+            "suppression is not an allow-list skip"
+        );
+    }
+
+    #[test]
     fn plan_leaves_a_skipped_argv_unmutated() {
         let original = argv(&["-p", "do a thing"]);
-        let plan = plan_injection(&original, Some("{}"), "sid");
+        let plan = plan_injection(&original, Some("{}"), "sid", true);
         assert_eq!(plan.spawn_args, original, "skipped argv is unchanged");
         assert_eq!(plan.expected_session_id, None);
         assert!(!plan.settings_injected);
@@ -327,7 +367,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         // A non-UTF8 positional must be classified (lossy) but spawned BYTE-FOR-BYTE.
         let raw = OsString::from_vec(vec![b'h', 0xff, b'i']);
-        let plan = plan_injection(std::slice::from_ref(&raw), None, "sid");
+        let plan = plan_injection(std::slice::from_ref(&raw), None, "sid", true);
         assert_eq!(
             plan.spawn_args,
             vec![OsString::from("--session-id"), OsString::from("sid"), raw]

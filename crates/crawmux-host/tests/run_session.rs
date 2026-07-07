@@ -162,6 +162,7 @@ fn spec(rt: &Path, host_id: HostId, program: &str, args: &[&str]) -> LaunchSpec 
         reserve_max_attempts: 16,
         kill_grace: Duration::from_secs(5),
         hook_delivery: None,
+        suppress_session_id: false,
     }
 }
 

@@ -1324,7 +1324,9 @@ program (`claude`), `default_size` (80×24), coordinator auto-start (on/off) and
 (heartbeat 5 s, missed threshold 3, restart grace 10 s), STARTING→UNKNOWN timeouts (claude 60 s /
 non-claude immediate), WORKING-stall interval (default 120 s), reconciler period (default 30 s),
 **ReserveId TTL** (default 30 s — comfortably greater than worst-case Register latency), **Hello-completion
-deadline** (default 5 s), **election attempt cap / poll backoff** (default ~10 attempts over ~5 s),
+deadline** (default 5 s), **generated-`--session-id` rejection window** (`session_reject_window_ms`, default
+500 ms; `0` disables — the §4.5/§8.6 pre-readiness probe for a fast startup rejection of an injected
+`--session-id`, triggering the one relaunch without it), **election attempt cap / poll backoff** (default ~10 attempts over ~5 s),
 delta dirty-fraction threshold (0.5), **kill grace window** (5 s), **per-viewer write deadline** (default
 5 s), per-channel `max_frame_length` (**derived** from the grid caps for `VIEWER_HOST`, §7.3; a few MiB for
 `coord.sock` channels) + the **hard frame ceiling** (default 16 MiB), **grid caps** (`max_cols` **400** /
