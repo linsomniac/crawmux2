@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "The crawmux TUI viewer: the ratatui dashboard and attached session views."
+publish = false
 
 [dependencies]
 crawmux-core.workspace = true

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "The crawmux Session Host: PTY supervision, VT engine, status pipeline, and Coordinator client."
+publish = false
 
 [dependencies]
 crawmux-core.workspace = true

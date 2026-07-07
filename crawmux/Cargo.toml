@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "A client-server terminal session coordinator for running many Claude Code processes from one TUI."
+publish = false
 
 [[bin]]
 name = "crawmux"

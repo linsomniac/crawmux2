@@ -30,6 +30,7 @@ use tokio::net::UnixListener;
 use crawmux_core::config::Config;
 use crawmux_core::daemonize::{daemonize, DaemonHandle, Daemonized, Readiness};
 use crawmux_core::fsval;
+use crawmux_core::logging::init_file_logging;
 use crawmux_core::socket::safe_bind;
 
 use crate::context::CoordContext;
@@ -94,12 +95,6 @@ fn run_daemon(
     max_lifetime: Option<Duration>,
 ) -> ! {
     let runtime_dir = config.resolve_runtime_dir();
-
-    // AIDEV-TODO(§16 / checklist line 29): this detached Coordinator daemon does NOT yet
-    // install the per-process file subscriber, so its diagnostics go to the /dev/null stdio.
-    // The host daemon (`crawmux run`) now calls `crawmux_core::logging::init_file_logging`;
-    // the Coordinator should do the same here (role "coord") once its state-dir/role plumbing
-    // is settled. Pre-existing gap (predates the M7 run CLI); tracked, not line-115 scope.
 
     // 1) §13: create (0700, umask-independent) + validate the runtime dir BEFORE any
     //    socket/lock work. `ensure_dir` manipulates the process umask, which is only safe
@@ -177,6 +172,21 @@ fn run_daemon(
     // Keep the owner thread's handle alive for the serve lifetime (dropping it only
     // detaches; the thread ends when every `StoreHandle` is dropped / the process exits).
     let _store_owner = store_owner;
+
+    // §16 / checklist line 29: install the per-process 0600 file subscriber NOW — deliberately
+    // after steps 1–4 and before the runtime. Two orderings are load-bearing: (a) it must follow
+    // ALL the umask-manipulating `ensure_dir` calls (step 1's runtime dir + `Store::open`'s state
+    // dir), because `tracing_appender`'s non-blocking writer spawns a worker thread — installing it
+    // earlier would break the single-threaded-umask invariant those steps rely on; (b) it must
+    // follow `Store::open`, which is what creates the state dir, so `logs/` beneath it exists (a
+    // cold `crawmux serve` has no state dir yet). It captures the steady-state serve diagnostics —
+    // the restart-load summary below, reconcile/disconnect errors in the accept loop — in a 0600
+    // log instead of the /dev/null stdio `daemonize` leaves; fatal startup errors above are already
+    // surfaced to the launcher via `signal_error`. Held for the daemon's life; role "coord", no
+    // host/instance id (a per-user singleton). A logging-init failure is itself unloggable, so the
+    // daemon proceeds without.
+    let log_dir = config.state_dir().join("logs");
+    let _log_guard = init_file_logging(&log_dir, "coord", "-", None, &config.log_filter).ok();
 
     // 5) Build the multi-threaded runtime IN THE DAEMON — post-fork (§4.5 fork-before-runtime).
     let runtime = match tokio::runtime::Builder::new_multi_thread()

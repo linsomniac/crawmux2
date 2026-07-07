@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "crawmux-coord",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-coord"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crawmux-core",
  "crawmux-proto",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.0",
  "figment",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-host"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crawmux-coord",
  "crawmux-core",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crawmux-core",
  "crawmux-vt",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-viewer"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crawmux-core",
  "crawmux-host",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "crawmux-vt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "crawmux-core",
@@ -3067,7 +3067,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "yansi"

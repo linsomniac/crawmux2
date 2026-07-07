@@ -24,12 +24,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.94.1"
 license = "MIT OR Apache-2.0"
 authors = ["Sean Reifschneider <jafo00@gmail.com>"]
-repository = "https://github.com/jafo/crawmux"
+repository = "https://github.com/linsomniac/crawmux2"
 
 # Pinned shared dependencies (impl-guide §3, pinning policy ID6). Declared here
 # for the whole workspace; each member opts in with `<dep>.workspace = true`.

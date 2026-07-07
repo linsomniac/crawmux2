@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "The crawmux Coordinator: instance registry, SQLite store, and attention model."
+publish = false
 
 [dependencies]
 crawmux-core.workspace = true
