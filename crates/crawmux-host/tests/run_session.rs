@@ -699,6 +699,91 @@ async fn a_reconnect_reasserts_the_last_non_exited_status() {
     drop(em_tx);
 }
 
+#[tokio::test]
+async fn a_running_child_survives_a_permanent_coordinator_outage_and_exits_cleanly() {
+    // §15 headless survival (line 116): a Coordinator that goes down PERMANENTLY must NOT stop a
+    // running instance. `run_session` keeps serving (does not return) and retries reconnect on a
+    // timer; it ends only when the CHILD exits, finalizing locally (§11.4: no Coordinator ⇒ no
+    // EXITED-linger to keep) → `HeadlessExited`.
+    let rt = rt_or_skip!("headless");
+    let sock = rt.path().join("coord.sock");
+    let mut coord = SpawnedCoord::spawn(&sock);
+    let host_id = HostId::generate();
+
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let child_pid = session.child.id() as i32;
+    let descriptor = session.descriptor_path.clone();
+    let attach = session.attach_path.clone();
+
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring::default(),
+        std::future::pending::<()>(),
+    ));
+
+    // The session is up: heartbeats reach the Coordinator before the outage.
+    let init = coord
+        .ctx
+        .registry()
+        .lock()
+        .unwrap()
+        .get(&key)
+        .unwrap()
+        .last_seen;
+    let (c, k) = (Arc::clone(&coord.ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.last_seen > init)
+        },
+        "heartbeats flow before the outage",
+    )
+    .await;
+
+    // The Coordinator dies PERMANENTLY (no replacement comes up on the socket).
+    coord.shutdown();
+
+    // §15: the host does NOT stop — it survives headless while the child keeps running.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !handle.is_finished(),
+        "the host must survive a permanent Coordinator outage (§15) while the child runs"
+    );
+    assert!(
+        pid_alive(child_pid),
+        "the child keeps running through the outage"
+    );
+    assert!(
+        descriptor.exists() && attach.exists(),
+        "the runtime files are kept while the host serves the child"
+    );
+
+    // The child exits → the host finalizes locally + ends cleanly (§11.4, no Coordinator).
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child_pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("run_session ends promptly once the child exits")
+        .expect("run_session joins");
+    assert!(
+        matches!(outcome, SessionOutcome::HeadlessExited),
+        "{outcome:?}"
+    );
+    assert!(
+        !descriptor.exists() && !attach.exists(),
+        "finalize unlinked the runtime files (§11.4)"
+    );
+}
+
 /// A registry-polling `wait_until` specialized to one record.
 async fn watch_registry(
     ctx: &Arc<CoordContext>,

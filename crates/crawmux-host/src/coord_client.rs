@@ -393,6 +393,19 @@ impl CoordinatorConn {
         )))
     }
 
+    /// A SINGLE reconnect attempt (dial + handshake + re-`Register`) with **no** backoff loop —
+    /// for the §15 headless-survival retry timer, which polls this from its own `select!` tick so
+    /// the loop stays responsive to the child exiting (unlike the bounded [`Self::reconnect`] budget,
+    /// whose backoff sleeps would stall the arm). `Err(Transport)` = the Coordinator is still down
+    /// (retry next tick); `Err(Rejected/Protocol)` = terminal (the id was re-taken / a local
+    /// fault). Returns `Err(Protocol)` if called before the first successful `register`.
+    pub async fn reconnect_once(&mut self) -> Result<(), CoordinatorError> {
+        let registration = self.registration.clone().ok_or_else(|| {
+            CoordinatorError::Protocol("cannot reconnect before a successful register".into())
+        })?;
+        self.try_reconnect(&registration).await
+    }
+
     /// One reconnect attempt: dial + handshake + re-`Register`. On success the new framed
     /// connection replaces the dead one and any stale buffered pushes are dropped.
     async fn try_reconnect(&mut self, registration: &Registration) -> Result<(), CoordinatorError> {

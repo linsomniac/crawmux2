@@ -5,8 +5,10 @@
 //! over the [`CoordinatorConn`] (M4 line 80a): it heartbeats (§5.5), watches the child for
 //! exit (reporting `EXITED`, §9.1), and reacts to the Coordinator's control pushes —
 //! `ApplyMetadata` (adopt an operator edit, D17), `Terminate` (run the §4.5 teardown), and
-//! `FinalizeExited` (unlink + exit, §11.4). A Coordinator restart is ridden out with the
-//! reconnect-with-backoff built into the connection (§5.5), re-asserting the current status.
+//! `FinalizeExited` (unlink + exit, §11.4). A Coordinator restart is ridden out by reconnecting
+//! and re-asserting the current status (§5.5); a **permanent** outage does NOT stop a running
+//! instance — the loop enters **§15 headless survival** (keeps `run_instance`'s hub/producer +
+//! child serving, retries reconnect on a timer) and ends only when the child itself exits.
 //!
 //! It does **not** run the PtyIo loop (that is the M7 daemon's concurrent concern) — it owns
 //! the child and `wait()`-reaps it for the authoritative exit status, independent of PtyIo's
@@ -25,7 +27,6 @@ use crawmux_core::status::Status;
 use crawmux_core::wire::ExitReason;
 
 use crate::coord_client::{CoordinatorConn, HostControl, StatusReport};
-use crate::coordinator::CoordinatorError;
 use crate::status_engine::StatusEmission;
 use crate::supervisor::RunningSession;
 use crate::teardown::{self, ExitOutcome};
@@ -34,6 +35,11 @@ use crate::viewer_hub::Exit;
 /// How often the child-exit watcher polls `try_wait` (the future completes only when the
 /// child exits, so this is just the granularity of noticing a natural exit).
 const CHILD_POLL: Duration = Duration::from_millis(50);
+
+/// §15 headless-survival reconnect cadence — while serving a running child through a Coordinator
+/// outage, the host re-attempts a SINGLE reconnect (`reconnect_once`, not the bounded budget) this
+/// often. Matches the reconnect backoff ceiling (~5 s): prompt recovery without busy-polling.
+const HEADLESS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tunables for [`run_session`] (from §14 config, resolved by the caller).
 pub struct SessionConfig {
@@ -93,16 +99,14 @@ pub enum SessionOutcome {
     /// The host was asked to shut down (the `shutdown` future fired): it sent a clean
     /// `Deregister` (§5.5) and left.
     Shutdown,
-    /// The Coordinator connection was **permanently** lost — `reconnect` hit a terminal error
-    /// (the id was re-taken, or a deterministic protocol fault) or exhausted its retry budget.
-    /// Before returning this, `run_session` has already **clean-stopped** the instance via
-    /// `finalize_on_disconnect` — the §4.5 teardown + finalize (reap the child if still running,
-    /// unlink the runtime files) — rather than orphaning the child + leaking stale files with no
-    /// Coordinator left to reconcile them (§5.2). This is a deliberate divergence from §15 (a
-    /// Coordinator outage should NOT stop a running instance): full headless survival is deferred
-    /// (see the `finalize_on_disconnect` AIDEV-TODO + the M7 checklist item). The caller typically
-    /// logs and exits.
-    Disconnected(CoordinatorError),
+    /// The **child exited during a Coordinator outage** and the host finalized locally (§15/§11.4).
+    /// Per §15 a Coordinator going down does NOT stop a running instance — [`run_session`] enters
+    /// **headless survival** (keeps `run_instance`'s hub/producer + child serving and retries
+    /// registration on a timer) and only ends when the child itself exits. With no Coordinator to
+    /// deliver a `FinalizeExited`, an EXITED-lingering instance has nothing to linger for (a
+    /// disconnected viewer can no longer discover it), so the host finalizes (unlinks the runtime
+    /// files, §11.4) and exits **cleanly** (the child ran to completion). The caller exits `0`.
+    HeadlessExited,
 }
 
 /// What an applied [`HostControl`] means for the loop.
@@ -198,9 +202,11 @@ async fn apply_control(
     }
 }
 
-/// Re-establish a dropped Coordinator connection (§5.5) and **re-assert the current status**.
-/// Returns `None` to continue the loop, or `Some(Disconnected)` if the reconnect was terminal
-/// (the budget exhausted, or a terminal error).
+/// Try to re-establish a dropped Coordinator connection (§5.5) with the **bounded** reconnect
+/// budget and, on success, **re-assert the current status**. Returns `true` if reconnected,
+/// `false` if the budget was exhausted or the reconnect was terminal (id re-taken / a protocol
+/// fault) — the caller then enters §15 **headless survival** (a running child) or finalizes (an
+/// already-EXITED one).
 ///
 /// The re-`Register` defaults the fresh record to `Starting` (its wire message carries no
 /// status), so after a Coordinator restart the host MUST re-send its last status — for **any**
@@ -212,7 +218,7 @@ async fn handle_disconnect(
     conn: &mut CoordinatorConn,
     instance_id: &InstanceId,
     last_report: &Option<StatusReport>,
-) -> Option<SessionOutcome> {
+) -> bool {
     match conn.reconnect().await {
         Ok(()) => {
             if let Some(report) = last_report {
@@ -221,32 +227,10 @@ async fn handle_disconnect(
                     .status_update(instance_id.clone(), report.clone())
                     .await;
             }
-            None
+            true
         }
-        Err(e) => Some(SessionOutcome::Disconnected(e)),
+        Err(_) => false,
     }
-}
-
-/// Cleanly stop the session on a **permanent** Coordinator disconnect (the sole terminal
-/// [`handle_disconnect`] outcome). Spec §15 says a Coordinator going down must NOT stop a
-/// running instance — full headless survival (keep the hub + child serving, re-enter a capped
-/// reconnect cycle) is deferred (checklist §"host survives a Coordinator outage"; see the
-/// AIDEV-TODO). For now the host stops CLEANLY rather than the alternative defect of orphaning
-/// the child (PTY-master close → SIGHUP) and leaking the descriptor/sockets with no Coordinator
-/// left to reconcile them: [`finalize_session`] reaps the child if it is still running (§5.2) and
-/// unlinks the runtime files.
-///
-/// AIDEV-TODO(M7, §15 resilience): replace this clean-stop with headless survival — on a
-/// permanent disconnect keep `run_instance`'s hub/producer serving and retry registration on a
-/// timer (re-`Register` + re-assert on success), only exiting once the child itself exits. That
-/// also needs the §11.4 "EXITED-linger with no Coordinator" semantics pinned down.
-async fn finalize_on_disconnect(
-    outcome: SessionOutcome,
-    session: RunningSession,
-    exited: bool,
-) -> SessionOutcome {
-    finalize_session(session, exited).await;
-    outcome
 }
 
 /// Finalize an EXITED-lingering instance (§11.4): unlink the descriptor + sockets and let the
@@ -289,6 +273,47 @@ pub async fn run_session(
     let mut last_report: Option<StatusReport> = None;
     tokio::pin!(shutdown);
 
+    // §15 headless survival: `connected` tracks the Coordinator link. On a permanent disconnect of
+    // a RUNNING child we do NOT stop — we flip `connected = false`, keep `run_instance`'s
+    // hub/producer + child serving (they are separate tasks that run as long as `run_session` does
+    // not return), and retry a SINGLE reconnect every `HEADLESS_RETRY_INTERVAL`; on success we
+    // re-`Register` + re-assert the last status and resume. The host ends only when the child
+    // exits (§11.4: no Coordinator ⇒ no EXITED-linger ⇒ finalize + clean exit).
+    let mut connected = true;
+    let mut headless_retry = tokio::time::interval(HEADLESS_RETRY_INTERVAL);
+    headless_retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    // A connection op failed. Two cases:
+    //   • the child is still RUNNING (§15) → enter headless survival IMMEDIATELY (don't block on
+    //     the bounded reconnect budget, which would stall the child-watch for minutes); the retry
+    //     timer re-dials + re-Registers, its first tick immediate so a momentary blip recovers at
+    //     once. The host keeps serving until the child exits.
+    //   • the child already EXITED (lingering) → try the bounded reconnect to keep the linger alive
+    //     for a restarted Coordinator; on permanent failure there is nothing to linger for (§11.4)
+    //     → finalize + clean exit.
+    macro_rules! on_conn_lost {
+        () => {{
+            if exited {
+                if !handle_disconnect(&mut conn, &id, &last_report).await {
+                    finalize_session(session, true).await;
+                    return SessionOutcome::HeadlessExited;
+                }
+            } else {
+                if connected {
+                    tracing::warn!(
+                        instance = %id,
+                        "Coordinator unreachable; entering headless survival (§15) — the child keeps running"
+                    );
+                    // Fire the first reconnect attempt AT ONCE (a brief blip recovers immediately);
+                    // reset because the interval's schedule advanced while we were connected, so its
+                    // next tick could otherwise be up to a full period away (Skip drops missed ticks).
+                    headless_retry.reset_immediately();
+                }
+                connected = false;
+            }
+        }};
+    }
+
     // Drain any push buffered during the launch register (e.g. a bundled ApplyMetadata) before
     // entering the loop, where pushes arrive fresh off the wire.
     while let Some(control) = conn.take_pending() {
@@ -311,10 +336,12 @@ pub async fn run_session(
     loop {
         tokio::select! {
             // Host-initiated clean leave (§5.5): Deregister and go. Best-effort — if the
-            // connection is already gone we leave anyway.
+            // connection is already gone (headless) we just leave.
             () = &mut shutdown => {
-                let exit_code = last_exit.as_ref().and_then(|o| o.exit_code);
-                let _ = conn.deregister(id.clone(), exit_code, "host shutdown".into()).await;
+                if connected {
+                    let exit_code = last_exit.as_ref().and_then(|o| o.exit_code);
+                    let _ = conn.deregister(id.clone(), exit_code, "host shutdown".into()).await;
+                }
                 // A host leaving with its instance EXITED-lingering finalizes it (§5.5/§11.4) —
                 // the files have no other owner. A still-RUNNING instance's files are left to the
                 // M7 daemon (its child-on-shutdown policy decides).
@@ -323,17 +350,43 @@ pub async fn run_session(
                 }
                 return SessionOutcome::Shutdown;
             }
-            // Liveness heartbeat (§5.5) — continues while EXITED-lingering (§11.4).
-            _ = heartbeat.tick() => {
+            // Liveness heartbeat (§5.5) — connected only; continues while EXITED-lingering (§11.4).
+            _ = heartbeat.tick(), if connected => {
                 if conn.send_heartbeat(id.clone(), now_ms()).await.is_err() {
-                    if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
-                        return finalize_on_disconnect(out, session, exited).await;
+                    on_conn_lost!();
+                }
+            }
+            // §15 headless reconnect retry — a SINGLE fast attempt per tick, only while headless.
+            _ = headless_retry.tick(), if !connected => {
+                match conn.reconnect_once().await {
+                    Ok(()) => {
+                        // Re-`Register`ed as Starting → re-assert the true current status (§8.4,
+                        // for ANY state, not just EXITED — the engine is change-driven).
+                        if let Some(report) = &last_report {
+                            let _ = conn.status_update(id.clone(), report.clone()).await;
+                        }
+                        connected = true;
+                        tracing::info!(
+                            instance = %id,
+                            "reconnected to the Coordinator after a headless outage (§15)"
+                        );
+                    }
+                    Err(e) => {
+                        // Any error keeps us headless — INCLUDING a terminal `Rejected` (the id was
+                        // re-taken) or `Protocol`: §15 says a running instance ends only when the
+                        // CHILD exits, so we never finalize/stop it here (that would defeat headless
+                        // survival). A persistently-rejected id simply keeps failing until the child
+                        // exits — a near-unreachable case (the reservation model prevents id reuse).
+                        tracing::debug!(
+                            instance = %id, error = %e,
+                            "headless reconnect attempt failed; still serving the child"
+                        );
                     }
                 }
             }
-            // A status-driver emission (M6/M7): forward as a StatusUpdate. Gated
-            // once EXITED (the second defense behind the driver's swallow); the
-            // channel closing (driver ended) just disables the arm.
+            // A status-driver emission (M6/M7): retain it as `last_report` ALWAYS (so a reconnect
+            // re-asserts the latest), and forward it as a StatusUpdate when connected. Gated once
+            // EXITED; the channel closing (driver ended) just disables the arm.
             maybe_emission = async {
                 match wiring.emissions.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -346,35 +399,40 @@ pub async fn run_session(
                             "EXITED travels only via the reap report");
                         if e.status != Status::Exited {
                             let report = emission_report(e);
-                            // Retain BEFORE the send: a failed forward is then replayed on
+                            // Retain BEFORE the send: a failed/withheld forward is replayed on
                             // reconnect (it is `last_report`), never silently lost.
                             last_report = Some(report.clone());
-                            if conn.status_update(id.clone(), report).await.is_err() {
-                                if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
-                                    return finalize_on_disconnect(out, session, exited).await;
-                                }
+                            if connected && conn.status_update(id.clone(), report).await.is_err() {
+                                on_conn_lost!();
                             }
                         }
                     }
                     None => wiring.emissions = None, // driver gone; stop polling
                 }
             }
-            // The child exited on its own → report EXITED, then linger. Disabled once EXITED
-            // (the child is already reaped — `try_wait` would return the cached status).
+            // The child exited on its own → report EXITED, then linger (connected) or, with no
+            // Coordinator, finalize + clean exit (§11.4). Disabled once EXITED (child reaped).
             reaped = wait_for_exit(&mut session.child), if !exited => {
                 exited = true;
                 wiring.announce_exit(&reaped);
                 let report = exited_report(&reaped);
                 last_report = Some(report.clone());
                 last_exit = Some(reaped);
-                if conn.status_update(id.clone(), report).await.is_err() {
-                    if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
-                        return finalize_on_disconnect(out, session, exited).await;
+                if connected {
+                    if conn.status_update(id.clone(), report).await.is_err() {
+                        on_conn_lost!();
                     }
+                    // else stay in the loop → EXITED-linger until `FinalizeExited` (§11.4).
+                } else {
+                    // §15/§11.4: the child ran to completion during a Coordinator outage — with no
+                    // Coordinator to deliver a `FinalizeExited`, there is nothing to linger for →
+                    // finalize (unlink the runtime files) + clean exit.
+                    finalize_session(session, true).await;
+                    return SessionOutcome::HeadlessExited;
                 }
             }
-            // A Coordinator control push (or a dropped connection).
-            control = conn.next_control() => {
+            // A Coordinator control push (or a dropped connection) — connected only.
+            control = conn.next_control(), if connected => {
                 match control {
                     Ok(Some(c)) => match apply_control(c, &mut conn, &mut session, exited).await {
                         ControlFlow::Continue => {}
@@ -390,17 +448,9 @@ pub async fn run_session(
                             return SessionOutcome::Finalized;
                         }
                     },
-                    // A clean EOF — the Coordinator went away (restart). Reconnect.
-                    Ok(None) => {
-                        if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
-                            return finalize_on_disconnect(out, session, exited).await;
-                        }
-                    }
-                    // A transport/protocol error on the read. Reconnect (a terminal one ends).
-                    Err(_e) => {
-                        if let Some(out) = handle_disconnect(&mut conn, &id, &last_report).await {
-                            return finalize_on_disconnect(out, session, exited).await;
-                        }
+                    // A clean EOF or a transport/protocol error — the Coordinator went away.
+                    Ok(None) | Err(_) => {
+                        on_conn_lost!();
                     }
                 }
             }

@@ -570,11 +570,13 @@ fn daemon_main(
 
         let outcome = run_with_backend(conn, session, &config, size, spawned_at, shutdown).await;
         match outcome {
-            Ok(SessionOutcome::Finalized | SessionOutcome::Shutdown) => 0,
-            Ok(SessionOutcome::Disconnected(e)) => {
-                tracing::warn!(error = %e, "coordinator connection permanently lost");
-                1
-            }
+            // A clean end — including §15 headless survival (the child ran to completion through a
+            // Coordinator outage; the host kept serving it and finalized locally).
+            Ok(
+                SessionOutcome::Finalized
+                | SessionOutcome::Shutdown
+                | SessionOutcome::HeadlessExited,
+            ) => 0,
             Err(e) => {
                 tracing::error!(error = %e, "runtime assembly failed");
                 1
