@@ -227,6 +227,20 @@ impl Harness {
             .unwrap();
     }
 
+    /// Publish the current grid but with `bell` sourced from a REAL backend's
+    /// monotonic ring count — used to drive the hub off a genuine `feed_bytes`
+    /// BEL rather than a synthetic increment (ties the §9.3 source to the hub).
+    fn publish_bell_from_backend(&self, backend: &impl crawmux_vt::VtBackend) {
+        let cur = self.tx().borrow().clone();
+        self.tx()
+            .send(Arc::new(ScreenState {
+                snapshot: cur.snapshot.clone(),
+                bell: backend.bells(),
+                exited: cur.exited,
+            }))
+            .unwrap();
+    }
+
     /// Mark the program exited on the current grid (the grid becomes final).
     fn publish_exit(&self, code: Option<i32>) {
         let cur = self.tx().borrow().clone();
@@ -1258,6 +1272,31 @@ async fn a_bell_is_forwarded_to_the_viewer() {
     assert!(matches!(v.recv().await, HostToViewer::Bell));
     // A second bell rings again.
     h.publish_bell();
+    assert!(matches!(v.recv().await, HostToViewer::Bell));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_real_backend_bel_ring_reaches_the_viewer_as_a_bell_frame() {
+    // End to end for the §9.3 source: a genuine BEL byte fed to a real backend
+    // bumps its monotonic ring count, and publishing that count drives the hub to
+    // emit one HostToViewer::Bell — but an OSC-terminator BEL first must NOT.
+    use crawmux_vt::{Vt100Backend, VtBackend};
+    let h = Harness::default_start();
+    let mut v = attach_controller(&h).await;
+
+    let mut backend = Vt100Backend::new(SIZE.cols, SIZE.rows, 64);
+    // An OSC title terminated by BEL is not a ring: the count stays 0, no frame.
+    backend.feed_bytes(b"\x1b]0;title\x07");
+    h.publish_bell_from_backend(&backend);
+    assert_eq!(
+        v.recv_quiet().await,
+        None,
+        "an OSC-terminator BEL must not produce a Bell frame"
+    );
+    // A genuine BEL ring: count → 1, the hub emits one Bell.
+    backend.feed_bytes(b"\x07");
+    h.publish_bell_from_backend(&backend);
     assert!(matches!(v.recv().await, HostToViewer::Bell));
     h.stop().await;
 }

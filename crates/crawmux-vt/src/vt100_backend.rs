@@ -57,6 +57,10 @@ impl VtBackend for Vt100Backend {
         self.modes.flags()
     }
 
+    fn bells(&self) -> u64 {
+        self.modes.bells()
+    }
+
     fn snapshot(&mut self) -> ScreenSnapshot {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();

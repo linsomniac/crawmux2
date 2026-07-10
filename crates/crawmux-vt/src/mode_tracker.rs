@@ -8,17 +8,40 @@
 //! Mode flags are driven purely by explicit SET/RESET + `RIS`; alt-screen
 //! `DECSET 1049` intentionally does **not** scope modes (verified against the
 //! backend, [[impl-decisions]] ID8), so the tracker does not diverge from it.
+//!
+//! It also counts terminal **bells** (`BEL`, 0x07, §9.3) as the backend-neutral
+//! source for the host's `ScreenState::bell` counter: the same `vte` parse that
+//! drives modes routes a genuine bell ring to `Perform::execute`, but a `BEL` that
+//! terminates a **7-bit** OSC string (e.g. `ESC ] 0 ; title BEL`) to `osc_dispatch`
+//! and a `BEL` inside a 7-bit DCS passthrough to `put` — so counting `execute(0x07)`
+//! counts rings only, never a 7-bit string terminator. The counter is monotonic for
+//! the tracker's whole life and is **not** reset by `RIS` (a session-monotonic ring
+//! count, unlike the modes).
+//!
+//! **7-bit only (deliberate divergence).** `vte` recognizes only the ESC-introduced
+//! 7-bit forms, not the single-byte **8-bit C1** introducers (`0x9d` OSC, `0x90`
+//! DCS): a `0x9d ... BEL` or `0x90 ... BEL` stream is not seen as a string context,
+//! so its `BEL` is `execute`d and DOES count. This is unreachable with realistic
+//! UTF-8 child output (`0x9d`/`0x90` are UTF-8 continuation bytes, never a lone
+//! introducer), matches how the mode SET/RESET parse already behaves, and is pinned
+//! by a test. A `BEL` embedded mid-CSI (`ESC [ 3 BEL m`) is also `execute`d
+//! immediately (xterm-like) and counts — a CSI is not a string context.
 
 use vte::{Params, Parser, Perform};
 
 use crate::mode::{KeyboardProtocol, ModeFlags, MouseEncoding, MouseTracking};
 
-/// Parses program output and maintains the current [`ModeFlags`].
+/// Parses program output and maintains the current [`ModeFlags`] plus the
+/// session-monotonic bell count (§9.3).
 pub struct ModeTracker {
     parser: Parser,
     modes: Modes,
     /// Kitty keyboard-protocol push/pop stack (`CSI > flags u` / `CSI < n u`).
     kitty_stack: Vec<KeyboardProtocol>,
+    /// Count of genuine `BEL` rings (`execute(0x07)`) seen since construction.
+    /// Session-monotonic: deliberately OUTSIDE [`Modes`] so `RIS` (which resets the
+    /// modes) does NOT reset it — the host's bell counter must never go backwards.
+    bells: u64,
 }
 
 impl Default for ModeTracker {
@@ -28,13 +51,14 @@ impl Default for ModeTracker {
 }
 
 impl ModeTracker {
-    /// A fresh tracker in the reset state (all modes off / legacy).
+    /// A fresh tracker in the reset state (all modes off / legacy, zero bells).
     #[must_use]
     pub fn new() -> Self {
         Self {
             parser: Parser::new(),
             modes: Modes::default(),
             kitty_stack: Vec::new(),
+            bells: 0,
         }
     }
 
@@ -46,8 +70,13 @@ impl ModeTracker {
             parser,
             modes,
             kitty_stack,
+            bells,
         } = self;
-        let mut sink = Sink { modes, kitty_stack };
+        let mut sink = Sink {
+            modes,
+            kitty_stack,
+            bells,
+        };
         parser.advance(&mut sink, bytes);
     }
 
@@ -55,6 +84,14 @@ impl ModeTracker {
     #[must_use]
     pub fn flags(&self) -> ModeFlags {
         self.modes.to_flags()
+    }
+
+    /// The count of terminal bells (`BEL` rings, §9.3) seen so far — the
+    /// backend-neutral source for the host's `ScreenState::bell`. Monotonic;
+    /// never reset by `RIS` or resize.
+    #[must_use]
+    pub fn bells(&self) -> u64 {
+        self.bells
     }
 }
 
@@ -125,13 +162,27 @@ impl Modes {
     }
 }
 
-/// The transient vte sink: live mode state plus the kitty push/pop stack.
+/// The transient vte sink: live mode state, the kitty push/pop stack, and the
+/// session-monotonic bell counter.
 struct Sink<'a> {
     modes: &'a mut Modes,
     kitty_stack: &'a mut Vec<KeyboardProtocol>,
+    bells: &'a mut u64,
 }
 
 impl Perform for Sink<'_> {
+    /// C0/C1 control functions. `vte` routes a `BEL` (0x07) here for every ring,
+    /// including one in a non-string context (mid-CSI); only a `BEL` that
+    /// terminates a 7-bit OSC string or sits inside a 7-bit DCS passthrough goes
+    /// elsewhere. So `execute(0x07)` is exactly the "program rang the bell" event
+    /// (§9.3) — see the module docs for the full routing table and the 8-bit C1
+    /// divergence.
+    fn execute(&mut self, byte: u8) {
+        if byte == 0x07 {
+            *self.bells = self.bells.saturating_add(1);
+        }
+    }
+
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         // `ignore` = the CSI overflowed its intermediate/param buffer; its retained
         // params are partial, so don't mutate tracker state from it.
@@ -195,7 +246,9 @@ impl Perform for Sink<'_> {
             b'=' => self.modes.keypad_app = true,  // DECKPAM
             b'>' => self.modes.keypad_app = false, // DECKPNM
             b'c' => {
-                // RIS: reset every mode + the kitty push stack.
+                // RIS: reset every mode + the kitty push stack. The bell count is
+                // deliberately NOT reset — it is a session-monotonic ring tally
+                // (the host's `ScreenState::bell` must never go backwards, §9.3).
                 *self.modes = Modes::default();
                 self.kitty_stack.clear();
             }
@@ -344,5 +397,119 @@ mod tests {
         assert_eq!(f.mouse_tracking, MouseTracking::Normal);
         assert_eq!(f.mouse_encoding, MouseEncoding::Sgr);
         assert!(f.bracketed_paste);
+    }
+
+    // --- bell counting (§9.3): the backend-neutral BEL source -----------------
+
+    #[test]
+    fn a_bare_bel_counts_as_one_ring() {
+        let mut t = ModeTracker::new();
+        assert_eq!(t.bells(), 0);
+        t.feed(b"hi\x07bye");
+        assert_eq!(t.bells(), 1, "a BEL in the byte stream is one ring");
+    }
+
+    #[test]
+    fn multiple_bels_accumulate() {
+        let mut t = ModeTracker::new();
+        t.feed(b"\x07\x07");
+        t.feed(b"\x07");
+        assert_eq!(t.bells(), 3, "bells accumulate across feeds, monotonically");
+    }
+
+    #[test]
+    fn a_bel_split_across_feeds_still_counts_once() {
+        // The BEL byte itself is atomic, but pin that feeding it alone works.
+        let mut t = ModeTracker::new();
+        t.feed(b"a");
+        t.feed(b"\x07");
+        assert_eq!(t.bells(), 1);
+    }
+
+    #[test]
+    fn an_osc_title_terminated_by_bel_does_not_count() {
+        // ESC ] 0 ; title BEL — the trailing BEL is the OSC string terminator, NOT
+        // a ring: vte routes it to osc_dispatch, so execute(0x07) never fires.
+        let mut t = ModeTracker::new();
+        t.feed(b"\x1b]0;my title\x07");
+        assert_eq!(t.bells(), 0, "an OSC terminator BEL is not a bell ring");
+    }
+
+    #[test]
+    fn an_osc_terminator_bel_then_a_real_bel_counts_only_the_real_one() {
+        let mut t = ModeTracker::new();
+        t.feed(b"\x1b]0;t\x07\x07");
+        assert_eq!(t.bells(), 1, "only the second, standalone BEL is a ring");
+    }
+
+    #[test]
+    fn a_bel_inside_a_dcs_passthrough_does_not_count() {
+        // ESC P ... BEL ... ST — a BEL inside a DCS payload is passthrough data
+        // (routed to `put`), not a control ring.
+        let mut t = ModeTracker::new();
+        t.feed(b"\x1bPsomedata\x07more\x1b\\");
+        assert_eq!(
+            t.bells(),
+            0,
+            "a BEL in a DCS passthrough is payload, not a ring"
+        );
+    }
+
+    #[test]
+    fn ris_does_not_reset_the_bell_count() {
+        // RIS resets the modes (session state) but the bell count is a
+        // session-monotonic ring tally — it must NOT go backwards.
+        let mut t = ModeTracker::new();
+        t.feed(b"\x07\x1b[?1h");
+        assert_eq!(t.bells(), 1);
+        assert!(t.flags().cursor_keys_application);
+        t.feed(b"\x1bc"); // RIS
+        assert!(!t.flags().cursor_keys_application, "RIS reset the modes");
+        assert_eq!(t.bells(), 1, "RIS must NOT reset the monotonic bell count");
+        t.feed(b"\x07");
+        assert_eq!(t.bells(), 2, "counting resumes from where it was");
+    }
+
+    #[test]
+    fn a_bel_embedded_mid_csi_counts_as_a_ring() {
+        // ESC [ 3 BEL m — a C0 BEL embedded in a CSI is executed immediately (a
+        // CSI is not a string context), which xterm likewise rings. Pin that it
+        // counts AND the CSI still applies afterward (mouse-normal here).
+        let mut t = ModeTracker::new();
+        t.feed(b"\x1b[?1000\x07h"); // BEL mid private-mode-set CSI
+        assert_eq!(t.bells(), 1, "an embedded mid-CSI BEL is a ring");
+        assert_eq!(
+            t.flags().mouse_tracking,
+            MouseTracking::Normal,
+            "the CSI still dispatches after the embedded BEL"
+        );
+    }
+
+    #[test]
+    fn an_8bit_c1_osc_is_not_recognized_so_its_bel_counts_documented_divergence() {
+        // vte is 7-bit-only: the single-byte C1 OSC introducer (0x9d) is NOT a
+        // string context, so a trailing BEL is executed and DOES count — a
+        // deliberate, documented divergence from a C1-aware grid engine. This is
+        // unreachable with realistic UTF-8 output (0x9d is a continuation byte).
+        let mut t = ModeTracker::new();
+        t.feed(&[0x9d, b'0', b';', b't', b'i', b't', b'l', b'e', 0x07]);
+        assert_eq!(
+            t.bells(),
+            1,
+            "an 8-bit C1 OSC introducer is unrecognized, so its BEL counts"
+        );
+    }
+
+    #[test]
+    fn an_8bit_c1_dcs_is_not_recognized_so_its_bel_counts_documented_divergence() {
+        // Likewise the single-byte C1 DCS introducer (0x90): unrecognized, so a
+        // payload BEL is executed and counts (documented 7-bit divergence).
+        let mut t = ModeTracker::new();
+        t.feed(&[0x90, b'd', b'a', b't', b'a', 0x07, 0x1b, b'\\']);
+        assert_eq!(
+            t.bells(),
+            1,
+            "an 8-bit C1 DCS introducer is unrecognized, so its BEL counts"
+        );
     }
 }

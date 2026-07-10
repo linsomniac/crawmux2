@@ -51,6 +51,45 @@ fn render(s: &ScreenSnapshot) -> String {
     out
 }
 
+/// A bell-mixing stream (§9.3): one genuine ground BEL, an OSC title terminated
+/// by BEL (a string terminator, NOT a ring), and a BEL inside a DCS passthrough
+/// (payload, NOT a ring). Exactly ONE ring — the same across every backend.
+const BELL_STREAM: &[u8] = b"ding\x07\x1b]0;title\x07\x1bPdata\x07more\x1b\\";
+const EXPECTED_BELLS: u64 = 1;
+
+/// Feed [`BELL_STREAM`] and return the backend's monotonic ring count.
+fn bells_of<B: VtBackend>(mut b: B) -> u64 {
+    b.feed_bytes(BELL_STREAM);
+    b.bells()
+}
+
+#[test]
+fn bell_count_is_identical_across_backends() {
+    // Guards against a real backend silently dropping its `bells()` override (the
+    // trait default of 0 would otherwise pass unnoticed): every enabled backend
+    // must report the SAME explicit count for the same mixed stream, excluding the
+    // OSC-terminator and DCS-payload BELs.
+    assert_eq!(
+        bells_of(Vt100Backend::new(COLS, ROWS, 64)),
+        EXPECTED_BELLS,
+        "vt100 counts exactly the one genuine ring"
+    );
+    assert_eq!(
+        bells_of(AlacrittyBackend::new(COLS, ROWS, 64)),
+        EXPECTED_BELLS,
+        "alacritty counts exactly the one genuine ring"
+    );
+    #[cfg(feature = "ghostty-vt")]
+    {
+        use crawmux_vt::GhosttyBackend;
+        assert_eq!(
+            bells_of(GhosttyBackend::new(COLS, ROWS, 64).expect("ghostty backend")),
+            EXPECTED_BELLS,
+            "libghostty counts exactly the one genuine ring"
+        );
+    }
+}
+
 #[test]
 fn vt100_and_alacritty_reconstruct_identically() {
     let vt = run(Vt100Backend::new(COLS, ROWS, 64));

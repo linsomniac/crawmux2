@@ -16,12 +16,18 @@
 //! viewer never sees `Exited` without the exact screen it exited on (the
 //! atomicity the [`ScreenState`] doc requires).
 //!
-//! AIDEV-TODO(M7): the [`ScreenState::bell`] counter has **no source** yet —
-//! neither VT backend exposes bell events, so the producer carries the counter
-//! forward unchanged (always 0 today; the hub only reacts to *increases*, so
-//! this is a silent no-op, never a wrong notification). Wiring it needs a
-//! `VtBackend` extension (e.g. a monotonic `bells()` counter fed by the
-//! parser); revisit with the M7 DoD e2e if Bell coverage is wanted in v1.
+//! AIDEV-NOTE(M7): the [`ScreenState::bell`] counter's source is
+//! [`VtBackend::bells`] — a session-monotonic `BEL` (0x07) ring count kept by each
+//! backend's side [`ModeTracker`](crawmux_vt::ModeTracker). The producer reads it
+//! after every output batch and publishes it (see [`produce_screen`]); the hub
+//! surfaces one `Bell` per observed increase (§9.3). Non-counting guarantee: the
+//! tracker counts only `execute(0x07)` — vte routes a `BEL` that TERMINATES an OSC
+//! string (e.g. `ESC ] 0 ; title BEL`) to `osc_dispatch` and a `BEL` inside a DCS
+//! passthrough to `put`, so neither is miscounted as a ring. The count is `u64`,
+//! never reset on `RIS`/resize/reconnect (verified in the mode_tracker tests).
+//! `feed_bytes` → the `after(Output)` observer fires for EVERY output batch (not
+//! gated on a grid change, see [`crate::pty_io`]), so a batch carrying only a
+//! `BEL` still publishes and the increment reaches the watch.
 //!
 //! **§7.2(d) note (perf, deliberate):** `backend.snapshot()` runs on every
 //! output batch. Correctness-first; the line-119 scale gates measure it, and
@@ -45,7 +51,9 @@ use crate::viewer_hub::{Exit, HubCommand, HubControl, ScreenState};
 
 /// Build the producer's side of the screen watch: the initial state is a
 /// snapshot of the (freshly-constructed, correctly-sized) backend so the hub
-/// never observes a placeholder grid.
+/// never observes a placeholder grid. The initial `bell` is the backend's current
+/// ring count ([`VtBackend::bells`]) — `0` for a fresh backend, but read from it
+/// so the watch is always seeded from the authoritative source.
 pub fn screen_channel<B: VtBackend>(
     backend: &mut B,
 ) -> (
@@ -54,7 +62,7 @@ pub fn screen_channel<B: VtBackend>(
 ) {
     let initial = Arc::new(ScreenState {
         snapshot: Arc::new(backend.snapshot()),
-        bell: 0,
+        bell: backend.bells(),
         exited: None,
     });
     watch::channel(initial)
@@ -100,8 +108,10 @@ pub async fn produce_screen<B: VtBackend>(
     opts: EncodeOptions,
 ) -> io::Result<PtyOutcome<B>> {
     io.run(commands, resizes, opts, |backend, _moment| {
-        // The bell counter is carried forward (see the module AIDEV-TODO).
-        let bell = screen.borrow().bell;
+        // The bell counter is read straight from the backend's monotonic ring
+        // count (see the module AIDEV-NOTE): a BEL-only output batch still fires
+        // this observer, so the increment reaches the watch.
+        let bell = backend.bells();
         screen.send_replace(Arc::new(ScreenState {
             snapshot: Arc::new(backend.snapshot()),
             bell,
@@ -120,7 +130,11 @@ pub fn publish_final<B: VtBackend>(
     backend: &mut B,
     exit: Exit,
 ) {
-    let bell = screen.borrow().bell;
+    // Read the ring count from the (live) final backend, not the stale watch, so a
+    // BEL in the very last output batch is not lost (it is monotonic — always >=
+    // the last published value). The Err path in the daemon has no backend and
+    // reuses the watch's last `bell` instead (host_runtime.rs).
+    let bell = backend.bells();
     screen.send_replace(Arc::new(ScreenState {
         snapshot: Arc::new(backend.snapshot()),
         bell,
@@ -141,17 +155,21 @@ mod tests {
     use crawmux_core::grid::{Cell, Cursor, CursorShape, Rgb};
     use crawmux_core::input::{InputEvent, KeyCode, KeyKind, Modifiers};
     use crawmux_core::screen::{ScreenDelta, ScreenSnapshot};
-    use crawmux_vt::ModeFlags;
+    use crawmux_vt::{ModeFlags, ModeTracker};
 
     const RECV: Duration = Duration::from_secs(5);
 
     /// A minimal live backend: a grid that records how many bytes it has ever
-    /// been fed (as `seq`), so tests can watch snapshots change.
+    /// been fed (as `seq`), so tests can watch snapshots change. It embeds a real
+    /// [`ModeTracker`] fed the same bytes, so `bells()` reflects the genuine
+    /// §9.3 BEL-routing (OSC-terminator/DCS `BEL`s excluded) end to end through the
+    /// real `produce_screen` loop — exactly the bell source production uses.
     struct CountingBackend {
         fed: u64,
         cols: u16,
         rows: u16,
         flags: ModeFlags,
+        modes: ModeTracker,
     }
     impl CountingBackend {
         fn new(cols: u16, rows: u16, flags: ModeFlags) -> Self {
@@ -160,12 +178,14 @@ mod tests {
                 cols,
                 rows,
                 flags,
+                modes: ModeTracker::new(),
             }
         }
     }
     impl VtBackend for CountingBackend {
         fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
             self.fed += bytes.len() as u64;
+            self.modes.feed(bytes);
             Vec::new()
         }
         fn resize(&mut self, cols: u16, rows: u16) {
@@ -192,6 +212,9 @@ mod tests {
         }
         fn mode_flags(&self) -> ModeFlags {
             self.flags
+        }
+        fn bells(&self) -> u64 {
+            self.modes.bells()
         }
         fn diff(&mut self, _baseline: &ScreenSnapshot) -> ScreenDelta {
             unreachable!("the producer never diffs")
@@ -259,6 +282,92 @@ mod tests {
         let s = next_state(&mut rig).await;
         assert_eq!(s.snapshot.seq, 5, "the fed-bytes counter reached the watch");
         assert!(s.exited.is_none());
+        drop(rig.control);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bel_in_child_output_increments_the_bell_counter_in_the_watch() {
+        // A genuine BEL (0x07) in the child's output reaches the watch as a bell
+        // increment, through the real produce_screen → backend.bells() path.
+        let mut rig = rig(ModeFlags::default());
+        rig.child.write_all(b"ding\x07").await.unwrap();
+        let s = next_state(&mut rig).await;
+        assert_eq!(s.bell, 1, "the BEL ring reached the watch");
+        drop(rig.control);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_osc_title_terminated_by_bel_does_not_increment_the_bell_counter() {
+        // ESC ] 0 ; title BEL — the trailing BEL is the OSC string terminator, not
+        // a ring, so the bell counter stays 0 (vte routes it to osc_dispatch).
+        let mut rig = rig(ModeFlags::default());
+        rig.child.write_all(b"\x1b]0;my title\x07").await.unwrap();
+        let s = next_state(&mut rig).await;
+        assert_eq!(s.bell, 0, "an OSC-terminator BEL is not a bell ring");
+        drop(rig.control);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bel_inside_a_dcs_passthrough_does_not_increment_the_bell_counter() {
+        // ESC P ... BEL ... ST — a BEL inside a DCS payload is passthrough data
+        // (routed to `put`), never a ring, so the counter stays 0.
+        let mut rig = rig(ModeFlags::default());
+        rig.child
+            .write_all(b"\x1bPsomedata\x07more\x1b\\")
+            .await
+            .unwrap();
+        let s = next_state(&mut rig).await;
+        assert_eq!(
+            s.bell, 0,
+            "a BEL in a DCS passthrough is payload, not a ring"
+        );
+        drop(rig.control);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bells_across_batches_accumulate_monotonically_in_the_watch() {
+        let mut rig = rig(ModeFlags::default());
+        rig.child.write_all(b"\x07\x07").await.unwrap();
+        // The two BELs may arrive in one batch or two; drain until we observe 2.
+        let mut s = next_state(&mut rig).await;
+        while s.bell < 2 {
+            s = next_state(&mut rig).await;
+        }
+        assert_eq!(s.bell, 2, "two BELs accumulated");
+        // A third BEL in a later batch bumps the (monotonic) count to 3.
+        rig.child.write_all(b"\x07").await.unwrap();
+        let mut s = next_state(&mut rig).await;
+        while s.bell < 3 {
+            s = next_state(&mut rig).await;
+        }
+        assert_eq!(s.bell, 3, "the counter is monotonic across batches");
+        drop(rig.control);
+        drop(rig.child);
+        rig.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resize_does_not_reset_the_bell_counter() {
+        // The bell count is session-monotonic: a resize between two bells must not
+        // rewind it (guards against reading a fresh/placeholder count on resize).
+        let mut rig = rig(ModeFlags::default());
+        rig.child.write_all(b"\x07").await.unwrap();
+        let mut s = next_state(&mut rig).await;
+        while s.bell < 1 {
+            s = next_state(&mut rig).await;
+        }
+        rig.control.resize.send(Some((100, 40))).unwrap();
+        let s = next_state(&mut rig).await;
+        assert_eq!((s.snapshot.cols, s.snapshot.rows), (100, 40));
+        assert_eq!(s.bell, 1, "resize must not reset the bell counter");
         drop(rig.control);
         drop(rig.child);
         rig.task.await.unwrap().unwrap();

@@ -103,6 +103,10 @@ impl VtBackend for GhosttyBackend {
         self.modes.flags()
     }
 
+    fn bells(&self) -> u64 {
+        self.modes.bells()
+    }
+
     fn snapshot(&mut self) -> ScreenSnapshot {
         // Disjoint field borrows: render (mut) + term (shared). Cap the program-set
         // title to the wire bound (§7.3/§7.4) as it enters the snapshot — a program

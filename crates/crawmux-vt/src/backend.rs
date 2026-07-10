@@ -41,6 +41,15 @@ pub trait VtBackend {
     /// engine cannot surface a flag, the host's side mode-tracker supplies it.
     fn mode_flags(&self) -> ModeFlags;
 
+    /// The count of terminal bells (`BEL` rings, §9.3) observed so far —
+    /// session-monotonic, the source for the host's `ScreenState::bell`. Real
+    /// backends delegate to their side [`ModeTracker`](crate::ModeTracker) (a
+    /// backend-neutral `execute(0x07)` count that excludes OSC-terminator/DCS
+    /// `BEL`s); the default `0` is for test/stub backends that do not track it.
+    fn bells(&self) -> u64 {
+        0
+    }
+
     /// Produce a [`ScreenDelta`] from `baseline` (a viewer's last-acked snapshot)
     /// to the engine's current grid.
     ///

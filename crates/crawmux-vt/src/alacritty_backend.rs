@@ -128,6 +128,10 @@ impl VtBackend for AlacrittyBackend {
         self.modes.flags()
     }
 
+    fn bells(&self) -> u64 {
+        self.modes.bells()
+    }
+
     fn snapshot(&mut self) -> ScreenSnapshot {
         let grid = self.term.grid();
         let colors = self.term.colors();
