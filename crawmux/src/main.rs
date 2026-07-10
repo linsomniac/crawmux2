@@ -2,13 +2,17 @@
 //! `serve`/`run`/`attach`/`ui`/`ls`/`kill`/`hook-report`/`init`/`diag`
 //! (impl-guide §2/ID1; spec §11).
 //!
-//! This top level is a small hand-rolled multiplexer over `argv[1]` (a unified
-//! top-level `clap` parser is deferred polish). `run`, `serve`, and `init` use
-//! `clap`, each with its own `--help`; `attach`/`kill`/`ls`/`ui`/`diag` are
-//! lightweight hand-parsed. The `hook-report` fast path (§8.3/§9.4): Claude
-//! invokes `crawmux hook-report --source <mode>` on every status hook, so it is a
-//! real, bounded, always-exit-0 entry point dispatched here directly and never
-//! loads config (env-only, §13).
+//! This top level is a small hand-rolled multiplexer over `argv[1]`; every
+//! user-facing subcommand's option surface is then a `clap` `Parser`, so each of
+//! `run`/`serve`/`init`/`attach`/`kill`/`ls`/`ui`/`diag` carries its own real
+//! `--help` and shares clap's usage-error exit code (2). The multiplexer (not a
+//! unified top-level `clap` parser) is deliberate: it keeps the two load-bearing
+//! invariants trivial — the `hook-report` fast path (below) stays ahead of ALL
+//! clap machinery, and `run`/`serve` reach their fork on this single-threaded
+//! path before any runtime exists. The `hook-report` fast path (§8.3/§9.4):
+//! Claude invokes `crawmux hook-report --source <mode>` on every status hook, so
+//! it is a real, bounded, always-exit-0 entry point dispatched here directly and
+//! never loads config (env-only, §13).
 
 #[cfg(unix)]
 mod admin;
@@ -41,9 +45,9 @@ fn main() {
         Some("serve") => std::process::exit(admin::cmd_serve(&rest)),
         Some("init") => std::process::exit(admin::cmd_init(&rest)),
         Some("diag") => std::process::exit(cli::cmd_diag(&rest)),
-        // No/unknown subcommand → usage. (A unified top-level `clap` parser with
-        // `crawmux --help` per-subcommand help is deferred polish; the clap
-        // subcommands — run/serve/init — carry their own `--help`.)
+        // No/unknown subcommand → usage. Per-command help lives on each
+        // subcommand (`crawmux <cmd> --help`, all clap-backed); this top-level
+        // usage is the hand-rolled index.
         Some("--version" | "-V" | "version") => {
             println!("crawmux {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
@@ -63,7 +67,9 @@ fn main() {
     }
 }
 
-/// Top-level usage. The clap subcommands (`run`/`serve`/`init`) also take `--help`.
+/// Top-level usage. Every user-facing subcommand also takes its own `--help`;
+/// the internal `hook-report` is the exception (it is the always-exit-0 §18 fast
+/// path — it accepts any args and prints nothing).
 #[cfg(unix)]
 const USAGE: &str = "\
 crawmux — coordinate many terminal sessions
@@ -85,7 +91,8 @@ Options:
   -h, --help                 Show this help
   -V, --version              Show the crawmux version
 
-Options for each command are shown above; `crawmux run --help` (also serve, init) has full detail.
+Options for each command are shown above; every user-facing command takes `--help` for full detail
+(hook-report is internal: it accepts any args and always exits 0).
 ";
 
 /// `crawmux hook-report` — the §8.3/§9.4 status reporter. **Always returns 0**

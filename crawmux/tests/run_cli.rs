@@ -1419,3 +1419,79 @@ fn attach_and_ui_subcommands_are_wired() {
     }
     wait_until(|| !pid_alive(coord_pid), "the Coordinator exits on SIGTERM");
 }
+
+/// Run `crawmux <args>` with a cleared env — enough for the clap parse layer,
+/// which runs BEFORE any config load or socket work, so `--help`/unknown-flag
+/// exits never touch a Coordinator (no runtime dir needed).
+fn parse_only(args: &[&str]) -> std::process::Output {
+    Command::new(BIN)
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .expect("spawn crawmux")
+}
+
+#[test]
+fn every_subcommand_has_help_that_exits_zero_mentioning_its_flags() {
+    // M7 debt-A: `attach`/`kill`/`ls`/`ui`/`diag` are clap-backed like
+    // `run`/`serve`/`init`, so each carries a real `--help` (exit 0) whose usage
+    // names the command and its flags. `--help` is parsed before any config /
+    // Coordinator work, so no runtime is needed.
+    let cases: &[(&str, &[&str])] = &[
+        ("attach", &["--steal", "name|id"]),
+        ("kill", &["--grace", "--force", "name|id"]),
+        ("ls", &["--json", "--history"]),
+        ("ui", &["Usage"]),
+        ("diag", &["Usage"]),
+        ("run", &["--name"]),
+        ("serve", &["--replace"]),
+        ("init", &["--check"]),
+    ];
+    for (cmd, needles) in cases {
+        let out = parse_only(&[cmd, "--help"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "`crawmux {cmd} --help` must exit 0; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // clap prints help to stdout.
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            help.contains(&format!("crawmux {cmd}")),
+            "`{cmd} --help` names the command:\n{help}"
+        );
+        for needle in *needles {
+            assert!(
+                help.contains(needle),
+                "`{cmd} --help` mentions {needle:?}:\n{help}"
+            );
+        }
+        // `-h` is the short alias — also exit 0.
+        assert_eq!(
+            parse_only(&[cmd, "-h"]).status.code(),
+            Some(0),
+            "`crawmux {cmd} -h` must exit 0"
+        );
+    }
+}
+
+#[test]
+fn every_subcommand_rejects_an_unknown_flag_with_exit_two() {
+    // The flip side of `--help`: an unknown flag is a clap usage error (exit 2),
+    // parsed before any Coordinator work — so no runtime is needed and nothing is
+    // spawned. Covers the newly clap-backed read/act commands plus serve/init.
+    // (`run` is EXCLUDED on purpose: its `trailing_var_arg` command positional
+    // takes a leading `--flag` as the program to run, not a usage error — that
+    // docker-style behavior is pinned by run_cmd.rs's own parser tests.)
+    for cmd in ["attach", "kill", "ls", "ui", "diag", "serve", "init"] {
+        let out = parse_only(&[cmd, "--definitely-not-a-flag"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "`crawmux {cmd} --definitely-not-a-flag` must be a usage error (exit 2); stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

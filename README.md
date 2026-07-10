@@ -38,8 +38,8 @@ libghostty-vt backend, which needs Zig).
 
 ## Usage
 
-`crawmux` is a multi-call CLI. The common commands are below; `crawmux run --help` (also `serve`,
-`init`) shows detailed options.
+`crawmux` is a multi-call CLI. The common commands are below; each of these takes `--help`
+(e.g. `crawmux run --help`) for its detailed options.
 
 ```sh
 crawmux init                       # install the Claude status-hook bundle (once)

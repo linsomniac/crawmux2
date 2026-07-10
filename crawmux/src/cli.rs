@@ -8,12 +8,26 @@
 //! reserved (parsed trivially — the left side filters by host in single-host v1).
 //! If the Coordinator is unreachable the commands fail with an actionable error.
 //!
-//! The full clap surface + the complete `--grace`/`--name`/… flag set is line 118;
-//! this slice wires the FLOW with minimal hand-parsing (mirroring `run`).
+//! Each subcommand's option surface is a `clap` `Parser` (like `run`/`serve`/
+//! `init`), so `attach`/`kill`/`ls`/`ui`/`diag` all carry a real `--help` and
+//! share clap's usage-error exit code (2). The top-level `argv[1]` multiplexer
+//! (main.rs) dispatches here; the `hook-report` fast path stays ahead of all
+//! clap machinery (§18).
+//!
+//! The move to clap DELIBERATELY adopts clap-standard grammar in place of the
+//! old hand-parser quirks, so these commands now behave exactly like the
+//! already-clap `run`/`serve`/`init` and the wider ecosystem: a repeated flag is
+//! rejected (was idempotent/last-wins); the `--flag=value` form is accepted
+//! (was space-separated only); a bare `--` is the option terminator (was a usage
+//! error on the no-positional commands); and a non-UTF-8 arg is a usage error
+//! (was lossily mangled, then failed to resolve). Each of these is pinned by a
+//! unit test in this module so a silent drift is caught.
 
 #![cfg(unix)]
 
 use std::ffi::OsString;
+
+use clap::Parser;
 
 use crawmux_core::config::Config;
 use crawmux_core::sanitize::sanitize_to_printable;
@@ -35,6 +49,17 @@ fn load_config() -> Result<Config, i32> {
     Config::load(None).map_err(|e| {
         eprintln!("crawmux: config: {e}");
         1
+    })
+}
+
+/// Parse a subcommand's args via clap (synthetic `argv[0]` = the command name);
+/// on error clap has already printed usage/help, so return its exit code (2 for
+/// a usage error, 0 for `--help`/`--version`). Mirrors `admin::parse`.
+fn parse<T: Parser>(name: &'static str, rest: &[OsString]) -> Result<T, i32> {
+    let argv = std::iter::once(OsString::from(name)).chain(rest.iter().cloned());
+    T::try_parse_from(argv).map_err(|e| {
+        let _ = e.print();
+        e.exit_code()
     })
 }
 
@@ -228,46 +253,26 @@ async fn query_dashboard(config: &Config) -> Result<Vec<InstanceInfo>, String> {
     }
 }
 
-/// Parsed `attach` args. `--` terminates options so a `-`-leading name is
-/// selectable (`attach -- -weird-name`).
+/// `crawmux attach <name|id> [--steal]` (§11.2/§11.3). A `-`-leading name is
+/// selectable with the standard `--` option terminator (`attach -- -weird-name`).
+#[derive(Parser, Debug)]
+#[command(
+    name = "crawmux attach",
+    about = "Attach a controller viewer to a session"
+)]
 struct AttachArgs {
-    selector: String,
+    /// Steal control from the current controller (§11.2).
+    #[arg(long)]
     steal: bool,
+    /// The session to attach to (an id / unique id-prefix, or an exact name).
+    #[arg(value_name = "name|id")]
+    selector: String,
 }
 
-fn parse_attach_args(rest: &[OsString]) -> Result<AttachArgs, String> {
-    let mut selector: Option<String> = None;
-    let mut steal = false;
-    let mut positional_only = false;
-    for a in rest {
-        if !positional_only && a == "--" {
-            positional_only = true;
-        } else if !positional_only && a == "--steal" {
-            steal = true;
-        } else if !positional_only && a.to_string_lossy().starts_with('-') {
-            return Err(format!(
-                "unknown flag {a:?} (supported: --steal; use `-- <name>` for a name starting with -)"
-            ));
-        } else if selector.is_none() {
-            selector = Some(a.to_string_lossy().into_owned());
-        } else {
-            return Err(format!("unexpected extra argument {a:?}"));
-        }
-    }
-    match selector {
-        Some(selector) => Ok(AttachArgs { selector, steal }),
-        None => Err("missing <name|id> (usage: crawmux attach <name|id> [--steal])".into()),
-    }
-}
-
-/// `crawmux attach <name|id> [--steal]`.
 pub fn cmd_attach(rest: &[OsString]) -> i32 {
-    let AttachArgs { selector, steal } = match parse_attach_args(rest) {
+    let AttachArgs { selector, steal } = match parse::<AttachArgs>("crawmux attach", rest) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("crawmux attach: {e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
 
     let config = match load_config() {
@@ -304,70 +309,32 @@ pub fn cmd_attach(rest: &[OsString]) -> i32 {
     })
 }
 
-/// Parsed `kill` args. `--` terminates options (a `-`-leading name is
-/// selectable). `--grace <s>` overrides the §14 grace for this kill (seconds).
+/// `crawmux kill <name|id> [--grace <s>] [--force]` (§11.3). A `-`-leading name
+/// is selectable with the standard `--` option terminator. `--grace <s>`
+/// overrides the §14 grace for this kill (whole seconds).
+#[derive(Parser, Debug)]
+#[command(name = "crawmux kill", about = "Terminate a running session")]
 struct KillArgs {
-    selector: String,
+    /// Skip the graceful stop and SIGKILL the session's group immediately (§14).
+    #[arg(long)]
     force: bool,
-    /// A per-kill grace override in SECONDS (§11.3); `None` → the coord's config.
-    grace_secs: Option<u32>,
+    /// A per-kill grace override in whole SECONDS (§11.3); default: the coord's
+    /// configured grace.
+    #[arg(long, value_name = "s")]
+    grace: Option<u32>,
+    /// The session to terminate (an id / unique id-prefix, or an exact name).
+    #[arg(value_name = "name|id")]
+    selector: String,
 }
 
-fn parse_kill_args(rest: &[OsString]) -> Result<KillArgs, String> {
-    let mut selector: Option<String> = None;
-    let mut force = false;
-    let mut grace_secs: Option<u32> = None;
-    let mut positional_only = false;
-    let mut iter = rest.iter();
-    while let Some(a) = iter.next() {
-        if !positional_only && a == "--" {
-            positional_only = true;
-        } else if !positional_only && a == "--force" {
-            force = true;
-        } else if !positional_only && a == "--grace" {
-            let val = iter
-                .next()
-                .ok_or("--grace requires a value in seconds (e.g. --grace 10)")?;
-            let secs: u32 = val
-                .to_string_lossy()
-                .parse()
-                .map_err(|_| format!("--grace expects whole seconds, got {val:?}"))?;
-            grace_secs = Some(secs);
-        } else if !positional_only && a.to_string_lossy().starts_with('-') {
-            return Err(format!(
-                "unknown flag {a:?} (supported: --force, --grace <s>; use `-- <name>` for a name \
-                 starting with -)"
-            ));
-        } else if selector.is_none() {
-            selector = Some(a.to_string_lossy().into_owned());
-        } else {
-            return Err(format!("unexpected extra argument {a:?}"));
-        }
-    }
-    match selector {
-        Some(selector) => Ok(KillArgs {
-            selector,
-            force,
-            grace_secs,
-        }),
-        None => {
-            Err("missing <name|id> (usage: crawmux kill <name|id> [--grace <s>] [--force])".into())
-        }
-    }
-}
-
-/// `crawmux kill <name|id> [--grace <s>] [--force]`.
 pub fn cmd_kill(rest: &[OsString]) -> i32 {
     let KillArgs {
         selector,
         force,
-        grace_secs,
-    } = match parse_kill_args(rest) {
+        grace: grace_secs,
+    } = match parse::<KillArgs>("crawmux kill", rest) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("crawmux kill: {e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
 
     let config = match load_config() {
@@ -470,27 +437,28 @@ pub fn cmd_kill(rest: &[OsString]) -> i32 {
     })
 }
 
-/// `crawmux ls [--json] [--history <id>]`.
+/// `crawmux ls [--json] [--history <id>]` (§11.3). With no `--history`, lists all
+/// sessions; with it, one session's status-history.
+#[derive(Parser, Debug)]
+#[command(
+    name = "crawmux ls",
+    about = "List sessions / one session's status history"
+)]
+struct LsArgs {
+    /// Emit the raw rows / history events as pretty JSON instead of a table.
+    #[arg(long)]
+    json: bool,
+    /// Show the status history of one session (an id / unique id-prefix, or an
+    /// exact name) instead of the session list.
+    #[arg(long, value_name = "id")]
+    history: Option<String>,
+}
+
 pub fn cmd_ls(rest: &[OsString]) -> i32 {
-    let mut json = false;
-    let mut history: Option<String> = None;
-    let mut iter = rest.iter();
-    while let Some(a) = iter.next() {
-        if a == "--json" {
-            json = true;
-        } else if a == "--history" {
-            match iter.next() {
-                Some(id) => history = Some(id.to_string_lossy().into_owned()),
-                None => {
-                    eprintln!("crawmux ls: --history requires an <id>");
-                    return 2;
-                }
-            }
-        } else {
-            eprintln!("crawmux ls: unknown argument {a:?} (supported: --json, --history <id>)");
-            return 2;
-        }
-    }
+    let LsArgs { json, history } = match parse::<LsArgs>("crawmux ls", rest) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
 
     let config = match load_config() {
         Ok(c) => c,
@@ -615,12 +583,18 @@ async fn ls_history(config: &Config, selector: &str, json: bool) -> i32 {
     0
 }
 
+/// `crawmux ui` — the no-argument dashboard. An empty clap `Parser` gives it a
+/// real `--help` while rejecting any positional/flag as a usage error (exit 2).
+#[derive(Parser, Debug)]
+#[command(name = "crawmux ui", about = "Open the interactive dashboard")]
+struct UiArgs {}
+
 /// `crawmux ui` — the no-argument dashboard (attach on Enter, back on detach).
 pub fn cmd_ui(rest: &[OsString]) -> i32 {
-    if let Some(a) = rest.first() {
-        eprintln!("crawmux ui: takes no arguments (got {a:?})");
-        return 2;
-    }
+    let UiArgs {} = match parse::<UiArgs>("crawmux ui", rest) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
     let config = match load_config() {
         Ok(c) => c,
         Err(code) => return code,
@@ -638,13 +612,19 @@ pub fn cmd_ui(rest: &[OsString]) -> i32 {
     }
 }
 
+/// `crawmux diag` — the no-argument diagnostics dump. An empty clap `Parser`
+/// gives it a real `--help` while rejecting any positional/flag (exit 2).
+#[derive(Parser, Debug)]
+#[command(name = "crawmux diag", about = "Dump Coordinator diagnostics as JSON")]
+struct DiagArgs {}
+
 /// `crawmux diag` — dump the Coordinator's diagnostics as JSON (§16): the
 /// registry rows, active id reservations, and the lock marker.
 pub fn cmd_diag(rest: &[OsString]) -> i32 {
-    if let Some(a) = rest.first() {
-        eprintln!("crawmux diag: takes no arguments (got {a:?})");
-        return 2;
-    }
+    let DiagArgs {} = match parse::<DiagArgs>("crawmux diag", rest) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
     let config = match load_config() {
         Ok(c) => c,
         Err(code) => return code,
@@ -736,10 +716,6 @@ mod tests {
         let mut r = row(id, name);
         r.host_label = host_label.into();
         r
-    }
-
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
     }
 
     // Two valid 8-char Crockford ids (no I/L/O/U) sharing the prefix "ABC".
@@ -872,44 +848,226 @@ mod tests {
         assert_eq!(ok(resolve(&rows, "web:app")).instance_id.as_str(), ID3);
     }
 
+    /// Parse a subcommand's clap args the way `parse` does (synthetic argv[0]),
+    /// returning the typed args or the clap error (its `exit_code()` is 2 for a
+    /// usage error, 0 for `--help`/`--version`).
+    fn try_parse<T: Parser>(v: &[&str]) -> Result<T, clap::Error> {
+        let argv =
+            std::iter::once(OsString::from("crawmux sub")).chain(v.iter().map(OsString::from));
+        T::try_parse_from(argv)
+    }
+
+    /// Like [`try_parse`] but for RAW BYTE args, so a non-UTF-8 selector can be
+    /// exercised (clap requires valid Unicode for a `String` value → a usage
+    /// error, no lossy mangling).
+    fn try_parse_os<T: Parser>(v: &[&[u8]]) -> Result<T, clap::Error> {
+        use std::os::unix::ffi::OsStrExt;
+        let argv = std::iter::once(OsString::from("crawmux sub"))
+            .chain(v.iter().map(|b| std::ffi::OsStr::from_bytes(b).to_owned()));
+        T::try_parse_from(argv)
+    }
+
     #[test]
     fn attach_args_double_dash_allows_a_dash_leading_name() {
-        let a = parse_attach_args(&os(&["--", "-weird-name"])).unwrap();
+        // The standard clap `--` terminator makes a `-`-leading name selectable.
+        let a: AttachArgs = try_parse(&["--", "-weird-name"]).unwrap();
         assert_eq!(a.selector, "-weird-name");
+        assert!(!a.steal);
+        // After `--`, a token that LOOKS like a flag is the literal selector — so
+        // `attach -- --steal` selects the name "--steal", it does NOT set the flag.
+        let a: AttachArgs = try_parse(&["--", "--steal"]).unwrap();
+        assert_eq!(a.selector, "--steal");
         assert!(!a.steal);
     }
 
     #[test]
     fn attach_args_steal_before_or_after_the_selector() {
-        let a = parse_attach_args(&os(&["--steal", "web"])).unwrap();
+        let a: AttachArgs = try_parse(&["--steal", "web"]).unwrap();
         assert!(a.steal && a.selector == "web");
-        let a = parse_attach_args(&os(&["web", "--steal"])).unwrap();
+        let a: AttachArgs = try_parse(&["web", "--steal"]).unwrap();
         assert!(a.steal && a.selector == "web");
     }
 
     #[test]
-    fn attach_args_errors() {
-        assert!(parse_attach_args(&os(&[])).is_err()); // missing selector
-        assert!(parse_attach_args(&os(&["--bogus"])).is_err()); // unknown flag
-        assert!(parse_attach_args(&os(&["a", "b"])).is_err()); // extra arg
+    fn attach_args_errors_are_usage_errors() {
+        // Missing selector / unknown flag / extra positional are all clap usage
+        // errors (exit 2), and `--help` exits 0.
+        assert_eq!(try_parse::<AttachArgs>(&[]).unwrap_err().exit_code(), 2);
+        assert_eq!(
+            try_parse::<AttachArgs>(&["--bogus"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            try_parse::<AttachArgs>(&["a", "b"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            try_parse::<AttachArgs>(&["--help"])
+                .unwrap_err()
+                .exit_code(),
+            0
+        );
+    }
+
+    #[test]
+    fn attach_args_clap_standard_grammar_supersedes_the_old_quirks() {
+        // These are DELIBERATE clap-standard behaviors that differ from the old
+        // hand-parser; each is pinned so a regression is caught. (See the module
+        // doc: attach/kill/ls/ui/diag now match run/serve/init and the ecosystem.)
+        // (1) A repeated flag is a usage error (the old parser was idempotent).
+        assert_eq!(
+            try_parse::<AttachArgs>(&["--steal", "--steal", "web"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // (5) A non-UTF-8 selector is a usage error (the old parser lossily
+        // mangled it, then failed to resolve downstream).
+        assert_eq!(
+            try_parse_os::<AttachArgs>(&[b"\xff\xfe-name"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // (6) No `-V`/`--version` on the subcommand (the version lives on the
+        // top-level multiplexer only) — both are usage errors.
+        assert_eq!(try_parse::<AttachArgs>(&["-V"]).unwrap_err().exit_code(), 2);
+        assert_eq!(
+            try_parse::<AttachArgs>(&["--version"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
     }
 
     #[test]
     fn kill_args_force_grace_and_dash_name() {
-        let k = parse_kill_args(&os(&["--force", "web"])).unwrap();
-        assert!(k.force && k.selector == "web" && k.grace_secs.is_none());
+        let k: KillArgs = try_parse(&["--force", "web"]).unwrap();
+        assert!(k.force && k.selector == "web" && k.grace.is_none());
         // --grace <s> is parsed (seconds), in any position.
-        let k = parse_kill_args(&os(&["--grace", "5", "web"])).unwrap();
-        assert_eq!(k.grace_secs, Some(5));
+        let k: KillArgs = try_parse(&["--grace", "5", "web"]).unwrap();
+        assert_eq!(k.grace, Some(5));
         assert_eq!(k.selector, "web");
-        let k = parse_kill_args(&os(&["web", "--grace", "0", "--force"])).unwrap();
-        assert!(k.force && k.grace_secs == Some(0) && k.selector == "web");
-        // --grace with a missing / non-numeric value errors.
-        assert!(parse_kill_args(&os(&["--grace"])).is_err());
-        assert!(parse_kill_args(&os(&["--grace", "soon", "web"])).is_err());
+        let k: KillArgs = try_parse(&["web", "--grace", "0", "--force"]).unwrap();
+        assert!(k.force && k.grace == Some(0) && k.selector == "web");
+        // --grace with a missing / non-numeric value is a usage error (exit 2).
+        assert_eq!(
+            try_parse::<KillArgs>(&["--grace"]).unwrap_err().exit_code(),
+            2
+        );
+        assert_eq!(
+            try_parse::<KillArgs>(&["--grace", "soon", "web"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
         // `--` lets a dash-leading name through.
-        let k = parse_kill_args(&os(&["--", "-dashname"])).unwrap();
+        let k: KillArgs = try_parse(&["--", "-dashname"]).unwrap();
         assert!(!k.force && k.selector == "-dashname");
-        assert!(parse_kill_args(&os(&[])).is_err()); // missing selector
+        // Missing selector is a usage error.
+        assert_eq!(try_parse::<KillArgs>(&[]).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn kill_args_clap_standard_grammar_supersedes_the_old_quirks() {
+        // DELIBERATE clap-standard behaviors, pinned (see the module doc).
+        // (2) The `=`-form is accepted (the old space-separated hand-parser had
+        // no `--grace=5` form).
+        let k: KillArgs = try_parse(&["--grace=5", "web"]).unwrap();
+        assert_eq!(k.grace, Some(5));
+        assert_eq!(k.selector, "web");
+        // (1) Repeated flags are usage errors (old: last-wins / idempotent).
+        assert_eq!(
+            try_parse::<KillArgs>(&["--force", "--force", "web"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            try_parse::<KillArgs>(&["--grace", "1", "--grace", "2", "web"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // (5) A non-UTF-8 selector is a usage error (old: lossy mangling).
+        assert_eq!(
+            try_parse_os::<KillArgs>(&[b"\xff\xfe-name"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn ls_args_json_and_history() {
+        let l: LsArgs = try_parse(&["--json"]).unwrap();
+        assert!(l.json && l.history.is_none());
+        let l: LsArgs = try_parse(&["--history", "ABC123"]).unwrap();
+        assert_eq!(l.history.as_deref(), Some("ABC123"));
+        // (2) The `=`-form is accepted.
+        let l: LsArgs = try_parse(&["--history=ABC"]).unwrap();
+        assert_eq!(l.history.as_deref(), Some("ABC"));
+        // --history without a value, and an unexpected positional, are usage errors.
+        assert_eq!(
+            try_parse::<LsArgs>(&["--history"]).unwrap_err().exit_code(),
+            2
+        );
+        assert_eq!(try_parse::<LsArgs>(&["stray"]).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn ls_args_clap_standard_grammar_supersedes_the_old_quirks() {
+        // DELIBERATE clap-standard behaviors, pinned (see the module doc).
+        // (3) A bare `--` is accepted as the option terminator (old: exit 2); ls
+        // takes no positional, so it parses to the default (no history, no json).
+        let l: LsArgs = try_parse(&["--"]).unwrap();
+        assert!(!l.json && l.history.is_none());
+        // (1) A repeated `--json` is a usage error (old: idempotent).
+        assert_eq!(
+            try_parse::<LsArgs>(&["--json", "--json"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // (4) `--history --json` is a MISSING-VALUE usage error: clap will not
+        // swallow the following flag as the value (old: "--json" BECAME the
+        // history selector, silently losing the --json intent).
+        assert_eq!(
+            try_parse::<LsArgs>(&["--history", "--json"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn ui_and_diag_take_no_args() {
+        // The empty parsers accept nothing but still expose `--help` (exit 0).
+        assert!(try_parse::<UiArgs>(&[]).is_ok());
+        assert!(try_parse::<DiagArgs>(&[]).is_ok());
+        assert_eq!(try_parse::<UiArgs>(&["extra"]).unwrap_err().exit_code(), 2);
+        assert_eq!(
+            try_parse::<DiagArgs>(&["--nope"]).unwrap_err().exit_code(),
+            2
+        );
+        assert_eq!(try_parse::<UiArgs>(&["--help"]).unwrap_err().exit_code(), 0);
+        assert_eq!(
+            try_parse::<DiagArgs>(&["--help"]).unwrap_err().exit_code(),
+            0
+        );
+        // (3) A bare `--` is accepted as the option terminator (old: exit 2) — a
+        // no-positional command then parses to its empty args.
+        assert!(try_parse::<UiArgs>(&["--"]).is_ok());
+        assert!(try_parse::<DiagArgs>(&["--"]).is_ok());
+        // (6) No `-V`/`--version` on the subcommand (top-level only) — usage error.
+        assert_eq!(try_parse::<UiArgs>(&["-V"]).unwrap_err().exit_code(), 2);
+        assert_eq!(
+            try_parse::<UiArgs>(&["--version"]).unwrap_err().exit_code(),
+            2
+        );
     }
 }
