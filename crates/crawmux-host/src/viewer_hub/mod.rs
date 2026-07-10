@@ -461,6 +461,7 @@ async fn run_attached(
         &mut framed,
         codec,
         deadline,
+        shared.config.max_cells,
         &mut baseline,
         &mut seq,
         initial,
@@ -518,7 +519,7 @@ async fn run_attached(
                         // duplicate frame.
                         tracing::debug!(viewer_id = id, ?last_seen_seq, "ViewerHub: RequestSnapshot");
                         let current = snapshot_for_request(&screen_rx);
-                        if let Err(e) = send_snapshot(&mut framed, codec, deadline, &mut baseline, &mut seq, current).await {
+                        if let Err(e) = send_snapshot(&mut framed, codec, deadline, shared.config.max_cells, &mut baseline, &mut seq, current).await {
                             tracing::debug!(viewer_id = id, error = %e, "ViewerHub snapshot send failed; dropping");
                             break;
                         }
@@ -689,6 +690,7 @@ async fn run_attached(
                         codec,
                         deadline,
                         shared.dirty_fraction,
+                        shared.config.max_cells,
                         &mut baseline,
                         &mut seq,
                         &mut last_bell,
@@ -724,6 +726,7 @@ async fn deliver_state(
     codec: CodecId,
     deadline: Duration,
     dirty_fraction: f64,
+    max_cells: u32,
     baseline: &mut Arc<ScreenSnapshot>,
     seq: &mut u64,
     last_bell: &mut u64,
@@ -736,6 +739,7 @@ async fn deliver_state(
         codec,
         deadline,
         dirty_fraction,
+        max_cells,
         baseline,
         seq,
         state.snapshot.clone(),
@@ -979,10 +983,22 @@ async fn send_snapshot(
     framed: &mut HostFramed,
     codec: CodecId,
     deadline: Duration,
+    max_cells: u32,
     baseline: &mut Arc<ScreenSnapshot>,
     seq: &mut u64,
     current: Arc<ScreenSnapshot>,
 ) -> Result<(), SendError> {
+    // Defense-in-depth for the `max_cells`-derived frame budget (see the
+    // `derived_max_frame_bytes` AIDEV-NOTE in crawmux-core config.rs): every path that
+    // sizes the grid clamps to `max_cells` (startup `resolve_size`; the controller
+    // `Resize` via `Config::clamp_to_caps`), so a snapshot here can never exceed it. This
+    // debug-only assert catches a future clamp-bypass at the single snapshot-encode choke
+    // point before it makes the budget unsound. `max_cells` is the SAME cap the budget
+    // derives from (`shared.config.max_cells`). Overflow-safe: `usize` product, no wrap.
+    debug_assert!(
+        (current.cols as usize) * (current.rows as usize) <= max_cells as usize,
+        "snapshot cell count exceeds max_cells: the frame budget is unsound"
+    );
     let next = *seq + 1;
     let mut snap = (*current).clone();
     snap.seq = next;
@@ -997,18 +1013,20 @@ async fn send_snapshot(
 /// threshold (the resync path — a snapshot, never an unbounded/incomplete delta);
 /// otherwise a delta. A no-op delta is skipped (the baseline still advances). The baseline
 /// advances **only after** a successful write.
+#[allow(clippy::too_many_arguments)]
 async fn send_update(
     framed: &mut HostFramed,
     codec: CodecId,
     deadline: Duration,
     dirty_fraction: f64,
+    max_cells: u32,
     baseline: &mut Arc<ScreenSnapshot>,
     seq: &mut u64,
     current: Arc<ScreenSnapshot>,
 ) -> Result<(), SendError> {
     // A dimension change is communicated by a fresh snapshot, never a delta (§7.4).
     if (baseline.cols, baseline.rows) != (current.cols, current.rows) {
-        return send_snapshot(framed, codec, deadline, baseline, seq, current).await;
+        return send_snapshot(framed, codec, deadline, max_cells, baseline, seq, current).await;
     }
     let delta = full_diff(baseline.as_ref(), current.as_ref());
     if !delta_has_visible_change(&delta, baseline.as_ref()) {
@@ -1021,7 +1039,7 @@ async fn send_update(
     let total = u64::from(current.cols) * u64::from(current.rows);
     let changed = delta_changed_cells(&delta);
     if total > 0 && changed as f64 >= total as f64 * dirty_fraction {
-        return send_snapshot(framed, codec, deadline, baseline, seq, current).await;
+        return send_snapshot(framed, codec, deadline, max_cells, baseline, seq, current).await;
     }
     let next = *seq + 1;
     let mut d = delta;

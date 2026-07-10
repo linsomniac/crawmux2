@@ -460,11 +460,16 @@ impl Config {
     /// real memory driver. Defense-in-depth for the "a full snapshot always fits the
     /// budget" guarantee is the wire `max_frame_length` backstop (an over-cap frame is
     /// cleanly *rejected*, never silently truncated) — not a looser budget here.
-    /// AIDEV-TODO (M5 ViewerHub): the controller `Resize` handler MUST route through
-    /// [`Config::clamp_to_caps`] (clamp by `max_cols`/`max_rows` **and** `max_cells`) and
-    /// SHOULD `debug_assert!(cells <= max_cells)` before encoding a snapshot, or this
-    /// `max_cells`-derived budget is unsound. (`resolve_size` already clamps the startup
-    /// size; until the `Resize` handler exists the grid is only ever set once, at startup.)
+    /// AIDEV-NOTE (M5 ViewerHub — invariant now ENFORCED): every path that sizes the grid
+    /// routes through [`Config::clamp_to_caps`] (clamps by `max_cols`/`max_rows` **and**
+    /// `max_cells`), so `cells <= max_cells` always holds and this `max_cells`-derived budget
+    /// is sound. The two sites: startup `resolve_size` (crawmux-host `launch.rs`, the
+    /// startup half) and the controller `Resize` handler (crawmux-host `viewer_hub/mod.rs`,
+    /// clamps each requested resize via `clamp_to_caps` — pinned by
+    /// `a_controller_resize_is_clamped_and_forwarded_to_the_producer`). Defense-in-depth: the
+    /// single snapshot-encode choke point (`send_snapshot` in `viewer_hub/mod.rs`) carries a
+    /// `debug_assert!(cols * rows <= max_cells)` so a future clamp-bypass is caught in debug
+    /// before it can make this budget unsound.
     ///
     /// The `+ MAX_TITLE_BYTES` term is the program-set-title allowance: the host
     /// caps the title to [`MAX_TITLE_BYTES`](crate::screen::MAX_TITLE_BYTES) when
@@ -491,8 +496,8 @@ impl Config {
     ///
     /// This is the single enforcement point that makes the live grid provably
     /// `≤ max_cells` cells (the [`derived_max_frame_bytes`](Self::derived_max_frame_bytes)
-    /// budget depends on it): `resolve_size` applies it at startup and the M5 controller
-    /// `Resize` handler must apply it too (see the AIDEV-TODO above).
+    /// budget depends on it): `resolve_size` applies it at startup and the controller
+    /// `Resize` handler applies it per resize (see the AIDEV-NOTE above).
     ///
     /// **Total** — never panics on any input. The upper bounds are forced `>= 1`, so even
     /// a degenerate *unvalidated* config (a zero cap) returns a `1×1` grid rather than
