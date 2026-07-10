@@ -151,6 +151,37 @@ fn backend() -> Vt100Backend {
     Vt100Backend::new(80, 24, 64)
 }
 
+/// A backend whose every `feed_bytes` returns more than the PTY pump's
+/// `OUTBOUND_HARD_CAP` (16 MiB) so the FIRST byte of child output drives the pump
+/// to its outbound-overflow `Err` — the pathological "child not draining" case
+/// (§13) — while the child is still alive. Everything else delegates to a real
+/// [`Vt100Backend`] so the initial-seed `snapshot()` and the trait contract are
+/// genuine (only the response flood is synthetic).
+struct FloodBackend(Vt100Backend);
+impl crawmux_vt::VtBackend for FloodBackend {
+    fn feed_bytes(&mut self, _bytes: &[u8]) -> Vec<u8> {
+        vec![0u8; (16 << 20) + 1] // > OUTBOUND_HARD_CAP → the pump's overflow Err
+    }
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.0.resize(cols, rows);
+    }
+    fn snapshot(&mut self) -> crawmux_core::screen::ScreenSnapshot {
+        self.0.snapshot()
+    }
+    fn mode_flags(&self) -> crawmux_vt::ModeFlags {
+        self.0.mode_flags()
+    }
+    fn bells(&self) -> u64 {
+        self.0.bells()
+    }
+    fn diff(
+        &mut self,
+        baseline: &crawmux_core::screen::ScreenSnapshot,
+    ) -> crawmux_core::screen::ScreenDelta {
+        self.0.diff(baseline)
+    }
+}
+
 /// Write one real STATUS frame to the instance's status socket, exactly as the
 /// `hook-report` producer would (§9.4: connect → one frame → close).
 fn send_hook_frame(status_path: &Path, ev: &HookEvent) {
@@ -433,4 +464,88 @@ async fn shutdown_ends_the_runtime_cleanly() {
     unsafe {
         libc::kill(child_pid, libc::SIGKILL);
     }
+}
+
+fn pid_alive(pid: i32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
+#[tokio::test]
+async fn a_pump_failure_with_a_live_child_tears_the_session_down() {
+    // Debt D end to end: a REAL PTY pump overflow ([`FloodBackend`]) with the child STILL
+    // ALIVE must not freeze the session (stale grid, input-dead) until an operator Kills it.
+    // The finalizer fires the producer-failed signal, `run_session` runs the §4.5 teardown
+    // (SIGTERM the child's group → grace → SIGKILL → reap), reports EXITED, and lingers;
+    // Dismiss then unlinks the files and ends `run_instance`.
+    let rt = rt_or_skip!("pumpfail");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    // The child emits ONE byte (drives the flood backend to overflow on the first feed) then
+    // sleeps — so it is provably still alive when the pump errors. `sleep` reaps on SIGTERM.
+    let (conn, session) = launch_session(
+        rt.path(),
+        &sock,
+        host_id,
+        "sh",
+        &["-c", "printf x; sleep 60"],
+    )
+    .await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+    let child_pid = session.child.id() as i32;
+    let descriptor = session.descriptor_path.clone();
+    let attach = session.attach_path.clone();
+
+    let handle = tokio::spawn(run_instance(
+        conn,
+        session,
+        || Ok(FloodBackend(backend())),
+        fast_config(),
+        EncodeOptions::default(),
+        Instant::now(),
+        std::future::pending::<()>(),
+    ));
+
+    // The pump overflows on the child's first output byte → producer-failed → §4.5 teardown.
+    // Its observable effect: the child is reaped (SIGTERM within the grace) and EXITED lands.
+    wait_until(
+        || !pid_alive(child_pid),
+        "the producer-failed teardown reaps the still-live child",
+    )
+    .await;
+    let (c, k) = (Arc::clone(&ctx), key.clone());
+    wait_until(
+        move || {
+            c.registry()
+                .lock()
+                .unwrap()
+                .get(&k)
+                .is_some_and(|r| r.status == Status::Exited)
+        },
+        "the producer-failed teardown drives EXITED (not a frozen session)",
+    )
+    .await;
+    // The instance lingers (§11.4): its files are still present until Dismiss.
+    assert!(
+        descriptor.exists() && attach.exists(),
+        "the EXITED instance lingers with its files until finalize"
+    );
+
+    // Dismiss → FinalizeExited → the files are unlinked and `run_instance` returns.
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("run_instance ends after finalize")
+        .expect("joins")
+        .expect("assembles");
+    assert!(matches!(outcome, SessionOutcome::Finalized), "{outcome:?}");
+    assert!(
+        !descriptor.exists() && !attach.exists(),
+        "finalize unlinked the runtime files"
+    );
 }

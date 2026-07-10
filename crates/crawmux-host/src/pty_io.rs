@@ -47,7 +47,10 @@ const MAX_OUTBOUND: usize = 1 << 20; // 1 MiB
 /// emits device queries forever yet never reads the answers could otherwise grow
 /// `outbound` without bound. Past this ceiling the child is not draining and we
 /// refuse to buffer further — `run` errors out and the Supervisor tears the session
-/// down, rather than letting a child OOM the host (§13).
+/// down, rather than letting a child OOM the host (§13). That teardown is concrete:
+/// the daemon's pump finalizer fires a producer-failed signal into `run_session`,
+/// which runs the §4.5 group teardown (see `host_runtime`/`session`) — a still-live
+/// child is not left frozen.
 const OUTBOUND_HARD_CAP: usize = 16 << 20; // 16 MiB
 
 /// What [`PtyIo::run`] yields when the session ends (master EOF): the VT backend
@@ -162,6 +165,19 @@ impl<B: VtBackend> PtyIo<B> {
     // the select! is deliberately NOT `biased` so continuous program output cannot
     // starve viewer input (a user must be able to ^C through a runaway output
     // burst) — the same fairness keeps the out-of-band resize arm serviced too.
+    //
+    // AIDEV-NOTE: `run`'s Ok/Err taxonomy (what the M7 finalizer keys its teardown
+    // decision on — child-gone vs master-wedged):
+    //   * Ok (clean end, child already gone): EPIPE/ECONNRESET on a master WRITE (the
+    //     child closed its read end), and EIO or a 0-length READ (the slave is fully
+    //     closed) — these are child-gone signals; the final grid is returned and the
+    //     daemon reaps for the code.
+    //   * Err (pump wedged, child potentially STILL ALIVE → the finalizer signals a
+    //     §4.5 teardown): OUTBOUND_HARD_CAP overflow (child not draining), a
+    //     `WriteZero` (a nonempty master write returned 0 — the master is wedged, which
+    //     does NOT imply the child exited, so routing it to Ok would park the finalizer
+    //     with a live child and re-freeze the session), and any OTHER write/read error
+    //     that is not one of the child-gone kinds above.
     pub async fn run<C: Into<PtyCommand>>(
         mut self,
         mut commands: mpsc::Receiver<C>,

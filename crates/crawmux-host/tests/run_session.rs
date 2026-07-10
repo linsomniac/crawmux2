@@ -169,6 +169,7 @@ fn spec(rt: &Path, host_id: HostId, program: &str, args: &[&str]) -> LaunchSpec 
 fn fast_config() -> SessionConfig {
     SessionConfig {
         heartbeat: Duration::from_millis(100),
+        kill_grace: Duration::from_secs(5),
     }
 }
 
@@ -545,6 +546,7 @@ async fn a_natural_exit_announces_the_reap_on_the_exit_info_watch() {
         SessionWiring {
             emissions: None,
             exit_info: Some(exit_tx),
+            producer_failed: None,
         },
         std::future::pending::<()>(),
     ));
@@ -588,6 +590,7 @@ async fn an_operator_terminate_announces_the_reap_on_the_exit_info_watch() {
         SessionWiring {
             emissions: None,
             exit_info: Some(exit_tx),
+            producer_failed: None,
         },
         std::future::pending::<()>(),
     ));
@@ -641,6 +644,7 @@ async fn a_reconnect_reasserts_the_last_non_exited_status() {
         SessionWiring {
             emissions: Some(em_rx),
             exit_info: None,
+            producer_failed: None,
         },
         std::future::pending::<()>(),
     ));
@@ -782,6 +786,238 @@ async fn a_running_child_survives_a_permanent_coordinator_outage_and_exits_clean
         !descriptor.exists() && !attach.exists(),
         "finalize unlinked the runtime files (§11.4)"
     );
+}
+
+// --- Debt D: the producer-failed arm (§4.5 teardown for a pump Err with a live child) ---
+// These drive the arm at the `run_session` seam via a directly-injected
+// `producer_failed` oneshot (the daemon's finalizer fires the real one on a pump Err —
+// see `tests/host_runtime.rs` for the full end-to-end overflow trigger). Firing it while
+// the child is still alive must run the SAME §4.5 teardown a `Terminate` does.
+
+#[tokio::test]
+async fn a_producer_failed_signal_tears_the_session_down_like_a_terminate() {
+    let rt = rt_or_skip!("pfail");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    // A live child that ignores SIGTERM-less exit: a plain sleep reaps within the grace.
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+    let child_pid = session.child.id() as i32;
+    let descriptor = session.descriptor_path.clone();
+    let attach = session.attach_path.clone();
+
+    let (pfail_tx, pfail_rx) = tokio::sync::oneshot::channel::<()>();
+    let (exit_tx, mut exit_rx) = watch::channel(None::<Exit>);
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: None,
+            exit_info: Some(exit_tx),
+            producer_failed: Some(pfail_rx),
+        },
+        std::future::pending::<()>(),
+    ));
+
+    // The session is up (registered) before we simulate the pump failure.
+    watch_registry(
+        &ctx,
+        &key,
+        |r| r.status != Status::Exited,
+        "registered running",
+    )
+    .await;
+
+    // The daemon's finalizer fired the producer-failed signal (pump Err, child alive).
+    pfail_tx.send(()).expect("run_session is receiving");
+
+    // The §4.5 teardown runs: the child is reaped (SIGTERM within the grace) and EXITED is
+    // reported — exactly the operator-Terminate outcome, from an internal trigger.
+    wait_until(
+        || !pid_alive(child_pid),
+        "the producer-failed teardown reaps the child",
+    )
+    .await;
+    watch_registry(
+        &ctx,
+        &key,
+        |r| r.status == Status::Exited,
+        "producer-failed drives EXITED",
+    )
+    .await;
+    // The reap flipped the exit-info watch (what unparks the daemon's finalizer to publish
+    // the terminal grid + code, §6.2).
+    watch_becomes(
+        &mut exit_rx,
+        |v| v.is_some(),
+        "producer-failed reap announced on the exit watch",
+    )
+    .await;
+    assert!(
+        !handle.is_finished(),
+        "the session lingers after the producer-failed EXITED (§11.4)"
+    );
+    assert!(
+        descriptor.exists() && attach.exists(),
+        "files linger until finalize"
+    );
+
+    // Dismiss → the lingering instance finalizes and the session ends, unlinking the files.
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    let outcome = handle.await.expect("run_session joins");
+    assert!(matches!(outcome, SessionOutcome::Finalized), "{outcome:?}");
+    assert!(
+        !descriptor.exists() && !attach.exists(),
+        "finalize unlinked the files"
+    );
+}
+
+#[tokio::test]
+async fn a_producer_failed_signal_after_the_child_already_exited_is_a_no_op() {
+    // The interaction the finalizer's ordering must tolerate: the child ALREADY exited (its
+    // reap is done / in flight) when the producer-failed signal arrives. The arm is gated
+    // `!exited`, so the late signal must NOT double-teardown, panic, or change the outcome.
+    let rt = rt_or_skip!("pfail-late");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    // A child that exits 7 on its own → the natural-exit arm reaps it first.
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sh", &["-c", "exit 7"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+
+    let (pfail_tx, pfail_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: None,
+            exit_info: None,
+            producer_failed: Some(pfail_rx),
+        },
+        std::future::pending::<()>(),
+    ));
+
+    // Wait for the natural exit to be reported (the child is reaped; `exited` is set).
+    watch_registry(
+        &ctx,
+        &key,
+        |r| r.status == Status::Exited && r.exit_code == Some(7),
+        "the natural exit reaches EXITED first",
+    )
+    .await;
+
+    // NOW fire the producer-failed signal. The arm is disabled (`exited`), so this is inert:
+    // no panic, no re-teardown, and the instance stays lingering with its original code 7.
+    pfail_tx
+        .send(())
+        .expect("run_session still runs (lingering)");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !handle.is_finished(),
+        "a late producer-failed signal must not end the session"
+    );
+    assert_eq!(
+        ctx.registry().lock().unwrap().get(&key).unwrap().exit_code,
+        Some(7),
+        "the late signal did not overwrite the natural exit code"
+    );
+
+    // Finalize as usual — the outcome is unchanged by the ignored late signal.
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
+}
+
+#[tokio::test]
+async fn a_dropped_producer_failed_sender_never_triggers_a_teardown() {
+    // Pins the SELECT ARM's handling of the Ok/EOF path's outcome: when the `produce_screen`-Ok
+    // path drops the sender WITHOUT firing (host_runtime.rs), `run_session`'s recv resolves to a
+    // dropped-sender Err, which the arm must treat as "no failure" — disable itself and NOT tear
+    // the child down. Here we drop the injected sender directly (the arm's input), so this pins
+    // the arm's inert-on-dropped-sender behavior. It does NOT cover the finalizer's fire-on-Ok
+    // decision (this test never runs the finalizer) — that mutation (Ok path calling `send(())`)
+    // is caught by the host_runtime unit test `a_clean_pump_eof_drops_the_signal_without_firing`.
+    let rt = rt_or_skip!("pfail-drop");
+    let sock = rt.path().join("coord.sock");
+    let ctx = spawn_coord(&sock);
+    let host_id = HostId::generate();
+
+    let (conn, session) = launch_session(rt.path(), &sock, host_id, "sleep", &["60"]).await;
+    let key = (host_id, session.instance_id.clone());
+    let id = session.instance_id.clone();
+    let child_pid = session.child.id() as i32;
+
+    let (pfail_tx, pfail_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(run_session(
+        conn,
+        session,
+        fast_config(),
+        SessionWiring {
+            emissions: None,
+            exit_info: None,
+            producer_failed: Some(pfail_rx),
+        },
+        std::future::pending::<()>(),
+    ));
+
+    watch_registry(
+        &ctx,
+        &key,
+        |r| r.status != Status::Exited,
+        "registered running",
+    )
+    .await;
+
+    // The Ok/EOF path: the sender is DROPPED, never fired. The recv resolves Err → the arm is
+    // disabled, and the child keeps running (no teardown).
+    drop(pfail_tx);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        pid_alive(child_pid),
+        "a dropped (never-fired) signal must not reap the child"
+    );
+    assert_ne!(
+        ctx.registry().lock().unwrap().get(&key).unwrap().status,
+        Status::Exited,
+        "a dropped producer-failed sender must not drive EXITED",
+    );
+    assert!(
+        !handle.is_finished(),
+        "the session keeps running past a dropped signal"
+    );
+
+    // Tidy: really tear it down + finalize so the test leaves no stray process.
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(
+        host_conn,
+        CoordToHost::Terminate {
+            instance_id: id.clone(),
+            grace_ms: 0,
+            force: true
+        },
+    ));
+    wait_until(
+        || !pid_alive(child_pid),
+        "the tidy Terminate reaps the child",
+    )
+    .await;
+    let host_conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+    assert!(ctx.push_to_host(host_conn, CoordToHost::FinalizeExited { instance_id: id }));
+    assert!(matches!(
+        handle.await.expect("join"),
+        SessionOutcome::Finalized
+    ));
 }
 
 /// A registry-polling `wait_until` specialized to one record.

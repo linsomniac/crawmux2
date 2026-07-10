@@ -43,8 +43,12 @@
 //! lost with the pump, so the finalizer synthesizes the terminal state from the
 //! watch's LAST value instead — the AIDEV-NOTE(M7 15a-3) obligation in
 //! `producer.rs`, honored here. The pump error is logged the instant it happens
-//! (before the reap wait), so a failure with a still-live child is observable
-//! now rather than at the eventual exit.
+//! (before the reap wait). Crucially, a pump `Err` can leave the CHILD STILL ALIVE
+//! (a frozen, input-dead session), so the finalizer also **fires a producer-failed
+//! signal** into `run_session` (before parking on the reap): the loop treats it
+//! like a `Terminate` and runs the §4.5 teardown promptly, whose reap is what then
+//! unparks this finalizer to publish. The `Ok`/EOF path drops the signal without
+//! firing, so a normal child exit never triggers a teardown.
 //!
 //! **Ordering at startup.** The engine's `spawned_at`/posture is fixed before
 //! any task runs, and the hub is not started until the backend thread has
@@ -99,6 +103,21 @@ async fn shutdown_signal(mut rx: watch::Receiver<bool>) {
             break;
         }
     }
+}
+
+/// Fire the producer-failed signal iff the pump ended with an `Err` (§4.5): on `Err`
+/// (child potentially still alive — pty_io Ok/Err taxonomy) `send` tells `run_session`
+/// to run the teardown; on `Ok` (master EOF — the child already exited) the sender is
+/// DROPPED so `run_session`'s recv resolves to a dropped-sender `Err` and disables its
+/// arm without a teardown. Factored out so the fire-vs-drop decision is unit-pinnable
+/// (a normal EOF must NEVER be signalled as a failure).
+fn signal_producer_failed(tx: oneshot::Sender<()>, pump_errored: bool) {
+    if pump_errored {
+        // Best-effort: if run_session already returned (daemon teardown), its receiver
+        // is gone and this is a silent no-op.
+        let _ = tx.send(());
+    }
+    // Else: drop `tx` (return) — the Ok/EOF path never signals a teardown.
 }
 
 /// Errors assembling the runtime (before it serves).
@@ -179,6 +198,10 @@ where
     let (exit_tx, exit_rx) = watch::channel(None::<Exit>);
     let (done_tx, done_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<ScreenReader, RuntimeError>>();
+    // The producer-failed signal (§4.5): the pump finalizer fires this if `produce_screen`
+    // returns Err while the child is still alive, so `run_session` runs the teardown promptly
+    // instead of the session freezing (see the finalizer + `SessionWiring::producer_failed`).
+    let (producer_failed_tx, producer_failed_rx) = oneshot::channel::<()>();
 
     // --- the backend + PTY pump + the §6.2 finalizer, on a dedicated thread --
     let backend_thread = std::thread::Builder::new()
@@ -198,6 +221,7 @@ where
                     encode_opts,
                     instance_id,
                     ready_tx,
+                    producer_failed_tx,
                 });
             }
         })
@@ -265,10 +289,12 @@ where
         session,
         SessionConfig {
             heartbeat: config.heartbeat(),
+            kill_grace: config.kill_grace(),
         },
         SessionWiring {
             emissions: Some(emissions_rx),
             exit_info: Some(exit_tx),
+            producer_failed: Some(producer_failed_rx),
         },
         shutdown,
     )
@@ -294,6 +320,9 @@ struct BackendThread<F> {
     encode_opts: EncodeOptions,
     instance_id: InstanceId,
     ready_tx: oneshot::Sender<Result<ScreenReader, RuntimeError>>,
+    /// Fired by the finalizer if `produce_screen` returns Err with the child still
+    /// alive — wired into `run_session`'s producer-failed arm (§4.5 teardown).
+    producer_failed_tx: oneshot::Sender<()>,
 }
 
 /// The dedicated backend thread's body: build a current-thread runtime,
@@ -315,6 +344,7 @@ where
         encode_opts,
         instance_id,
         ready_tx,
+        producer_failed_tx,
     } = t;
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -360,14 +390,20 @@ where
             if let Err(e) = &result {
                 tracing::warn!(instance = %instance_id, error = %e, "PTY pump ended with an error");
             }
-            // AIDEV-TODO(M7): if the pump errored while the child is STILL ALIVE
-            // (pathological — >16 MiB undrained past the 1 MiB input gate, or a
-            // non-EPIPE master write error), the session is now frozen and
-            // input-dead: the hub serves the stale grid and this finalizer parks
-            // below on the reap wait until the operator Kills it. pty_io's own
-            // contract says "run errors → the Supervisor tears the session down";
-            // wire a producer-failed signal into run_session's select (treated
-            // like a Terminate) so the §4.5 teardown runs promptly instead.
+            // AIDEV-NOTE(M7): a pump `Err` means the child is potentially STILL ALIVE
+            // (the pty_io Ok/Err taxonomy AIDEV-NOTE has the full table; `Err` is
+            // pump-wedged, not child-gone). The pump is now dead, so without
+            // intervention the session would be frozen + input-dead (the hub serves the
+            // stale grid) and this finalizer would park below on the reap wait until an
+            // operator Kills it. So we FIRE the producer-failed signal NOW (before
+            // parking): `run_session`'s select treats it like a `Terminate` and runs the
+            // §4.5 teardown, whose reap flips the exit-info watch and unparks the loop
+            // below to publish the terminal ScreenState. Ordering is safe: we signal
+            // BEFORE parking, and the teardown we trigger is exactly what produces the
+            // reap we then park on. On the `Ok` path we do NOT fire (the drop disables
+            // run_session's arm), so normal EOF never triggers a teardown. This honors
+            // pty_io's "run errors -> Supervisor tears the session down" contract.
+            signal_producer_failed(producer_failed_tx, result.is_err());
             // Wait for the authoritative reap info, then publish the terminal
             // ScreenState exactly once (grid + code atomic, §6.2).
             let exit = loop {
@@ -401,4 +437,36 @@ where
             () = shutdown_signal(done_rx) => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signal_producer_failed;
+    use tokio::sync::oneshot;
+
+    // MUTATION PIN for the finalizer's fire-vs-drop decision (§4.5). The pump's Ok/EOF
+    // path (child already exited) must NEVER be signalled as a producer failure — only a
+    // pump `Err` (child potentially still alive) fires the teardown. The full end-to-end
+    // trigger lives in tests/host_runtime.rs; this pins the pure decision so a regression
+    // that fires on Ok (or drops on Err) is caught even where the pump only EOFs post-reap.
+
+    #[tokio::test]
+    async fn a_pump_error_fires_the_producer_failed_signal() {
+        let (tx, rx) = oneshot::channel::<()>();
+        signal_producer_failed(tx, true); // pump_errored = true
+        assert!(rx.await.is_ok(), "an Err pump must fire the signal");
+    }
+
+    #[tokio::test]
+    async fn a_clean_pump_eof_drops_the_signal_without_firing() {
+        let (tx, rx) = oneshot::channel::<()>();
+        signal_producer_failed(tx, false); // pump_errored = false → Ok/EOF path
+                                           // The sender was dropped WITHOUT sending: recv resolves to a dropped-sender Err,
+                                           // which run_session treats as "no failure" (disable the arm). Fire-on-Ok mutation
+                                           // would make this an Ok and fail the pin.
+        assert!(
+            rx.await.is_err(),
+            "a clean EOF must NOT fire — the sender is dropped"
+        );
+    }
 }
