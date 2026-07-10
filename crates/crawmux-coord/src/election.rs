@@ -410,6 +410,14 @@ fn read_validatable_marker(path: &Path) -> Result<OwnerMarker, ElectionError> {
     }
 }
 
+/// The flock-release wait budget for a graceful `--replace` drain (§5.4): the `kill_grace`
+/// PLUS the owner's §5.3 per-connection [`crate::serve::DRAIN_DEADLINE`], because the owner runs
+/// that drain before releasing the flock. Separated from [`take_over`] so the coupling is unit-
+/// testable without signalling a real process. `saturating_add` guards a pathological huge grace.
+fn drain_wait_budget(grace: Duration) -> Duration {
+    grace.saturating_add(crate::serve::DRAIN_DEADLINE)
+}
+
 /// Displace a live owner per the replace policy (§5.4). `force` adds the `SIGKILL`
 /// escalation after the graceful `SIGTERM` grace elapses.
 fn take_over(path: &Path, force: bool, grace: Duration) -> Result<CoordLock, ElectionError> {
@@ -423,9 +431,15 @@ fn take_over(path: &Path, force: bool, grace: Duration) -> Result<CoordLock, Ele
     };
 
     // Graceful drain: SIGTERM the owner (its existing handler drains + exits → releases
-    // the flock), then wait the grace for it to free.
+    // the flock), then wait for it to free.
+    //
+    // COUPLING (§5.4): the owner's SIGTERM shutdown now runs the §5.3 per-connection drain —
+    // up to [`crate::serve::DRAIN_DEADLINE`] — BEFORE it unlinks `coord.sock` and drops the
+    // flock. So the release we wait for is delayed by that drain; [`drain_wait_budget`] adds it
+    // to `grace` so a legitimately-draining owner is not misread as wedged (`DrainTimeout`).
+    let drain_budget = drain_wait_budget(grace);
     signal_pid(live_marker.pid, Signal::SIGTERM)?;
-    if let Some(lock) = wait_for_release(path, Instant::now() + grace)? {
+    if let Some(lock) = wait_for_release(path, Instant::now() + drain_budget)? {
         return Ok(lock);
     }
     if !force {
@@ -714,5 +728,26 @@ mod tests {
             Acquired::Lost(None) => {}
             other => panic!("a corrupt marker must read as Lost(None), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_graceful_replace_wait_budget_covers_the_owners_drain_deadline() {
+        // COUPLING (§5.4): a `--replace` successor must wait `kill_grace` + the owner's §5.3
+        // per-connection drain before declaring `DrainTimeout` — else a small operator-set
+        // `kill_grace` races the owner's legitimate drain. Pin that the budget always includes
+        // `DRAIN_DEADLINE`, even at a tiny 1s grace (the flake this coupling was found to cause).
+        let grace = Duration::from_secs(1);
+        let budget = drain_wait_budget(grace);
+        assert_eq!(
+            budget,
+            grace + crate::serve::DRAIN_DEADLINE,
+            "the budget must be grace plus the drain deadline"
+        );
+        assert!(
+            budget >= crate::serve::DRAIN_DEADLINE,
+            "even a sub-drain kill_grace must cover the owner's whole drain window"
+        );
+        // Saturating guard: a pathological near-MAX grace must not overflow/panic.
+        assert_eq!(drain_wait_budget(Duration::MAX), Duration::MAX);
     }
 }

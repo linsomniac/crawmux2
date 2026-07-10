@@ -18,6 +18,7 @@
 use futures::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::watch;
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -72,6 +73,13 @@ enum HostSessionEnd {
     /// The host violated the §9.1 connection contract (e.g. switched `host_id`
     /// mid-connection) — the connection is closed.
     Protocol(&'static str),
+    /// The **Coordinator** is shutting down (the accept-loop drain signalled this
+    /// connection to end — [`crate::serve`]), NOT the host going away. The distinction is
+    /// load-bearing: a Session Host keeps running headless across a Coordinator restart and
+    /// its instances are still ALIVE (§5.5/§15), so this end must NOT trigger host-gone
+    /// reconciliation ([`host_session_end_is_host_gone`] returns `false` for it) — otherwise
+    /// a graceful shutdown would falsely mass-mark every live instance EXITED.
+    CoordinatorShutdown,
 }
 
 /// The result of applying one `HostToCoord` message.
@@ -83,8 +91,16 @@ enum MsgOutcome {
 }
 
 /// Serve a `HOST_COORD` control connection (§5.2/§9.1). `codec` is the body codec
-/// negotiated at `Hello`.
-pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
+/// negotiated at `Hello`. `shutdown` is the accept-loop drain signal (§5.3): when it flips
+/// `true`, the session ends via `HostSessionEnd::CoordinatorShutdown` WITHOUT applying
+/// host-gone (the load-bearing invariant on `apply_host_gone` — a live host's instances must
+/// not be reconciled to EXITED on a Coordinator drain, §5.5/§15).
+pub async fn run_host(
+    mut framed: CoordFramed,
+    codec: CodecId,
+    ctx: &CoordContext,
+    shutdown: watch::Receiver<bool>,
+) {
     let conn = ctx.next_conn_id();
     // Register this connection's coordinator→host push channel (M4 line 77) under the same
     // `conn` recorded as the registration owner, so the ViewerHandler can deliver an operator
@@ -92,7 +108,7 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
     // Bounded ([`HOST_PUSH_CHANNEL_BOUND`]) so a wedged host cannot grow the queue unboundedly.
     let (htx, hrx) = mpsc::channel::<CoordToHost>(HOST_PUSH_CHANNEL_BOUND);
     ctx.register_host_sender(conn, htx);
-    let end = host_session(&mut framed, codec, conn, hrx, ctx).await;
+    let end = host_session(&mut framed, codec, conn, hrx, ctx, shutdown).await;
     // Drop the push sender first: no further operator pushes can be enqueued for this
     // connection once its session has ended.
     ctx.unregister_host_sender(conn);
@@ -124,6 +140,12 @@ pub async fn run_host(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContex
         HostSessionEnd::Protocol(reason) => {
             tracing::warn!(conn, reason, "HOST_COORD protocol violation; closing")
         }
+        HostSessionEnd::CoordinatorShutdown => {
+            tracing::debug!(
+                conn,
+                "HOST_COORD closed for Coordinator shutdown (host still alive)"
+            )
+        }
     }
 }
 
@@ -153,6 +175,11 @@ fn host_session_end_is_host_gone(end: &HostSessionEnd) -> bool {
     match end {
         HostSessionEnd::Eof => true,
         HostSessionEnd::Write(e) => is_peer_gone(e.kind()),
+        // A Coordinator-initiated drain close is explicitly NOT host-gone: the host keeps
+        // running headless and reconnects to the next Coordinator (§5.5/§15). Spelled out
+        // (not folded into the `_` arm) so the load-bearing invariant is visible at the site
+        // that decides it — see [`HostSessionEnd::CoordinatorShutdown`] and [`apply_host_gone`].
+        HostSessionEnd::CoordinatorShutdown => false,
         _ => false,
     }
 }
@@ -176,12 +203,20 @@ fn is_peer_gone(kind: std::io::ErrorKind) -> bool {
 /// then mirror each transition into the durable Store (best-effort — the in-memory Registry is
 /// canonical).
 ///
-/// AIDEV-NOTE: This fires only on a genuine per-connection host-gone end while the accept loop
-/// is live. On Coordinator shutdown the process `exit`s and **abandons** the connection tasks
-/// at their `.await` points, so this never runs for every host at once and cannot mass-mark
-/// live instances EXITED. When the graceful per-connection drain (the JoinSet AIDEV-TODO in
-/// [`crate::serve`]) lands, it MUST keep distinguishing a Coordinator-initiated close from a
-/// host crash so that invariant survives.
+/// AIDEV-NOTE: This fires only on a genuine per-connection host-gone end — an EOF, or a
+/// peer-gone write failure ([`host_session_end_is_host_gone`]). It must NEVER fire for every
+/// host at once on Coordinator shutdown, because a Session Host keeps running headless across a
+/// Coordinator restart and its instances are still ALIVE (§5.5/§15) — mass-marking them EXITED
+/// (and durably writing lingering rows) would be a false reconciliation.
+///
+/// The graceful per-connection drain (the JoinSet in [`crate::serve`]) preserves that invariant
+/// by making the Coordinator-initiated close **observable to the connection task**: the accept
+/// loop owns a `tokio::sync::watch<bool>` shutdown flag, each host session `select!`s on it, and
+/// when it flips [`host_session`] returns [`HostSessionEnd::CoordinatorShutdown`] — for which
+/// [`host_session_end_is_host_gone`] is `false`, so this function is not called. A host that
+/// GENUINELY crashes during the drain window still returns `Eof`/`Write` and is reconciled as
+/// before (harmless — we are exiting). So the distinction is: shutdown flag flipped → NOT
+/// host-gone; socket EOF / peer-gone write → host-gone.
 fn apply_host_gone(conn: ConnId, ctx: &CoordContext) {
     let now = ctx.now_ms();
     let count = {
@@ -244,6 +279,7 @@ async fn host_session(
     conn: ConnId,
     mut hrx: Receiver<CoordToHost>,
     ctx: &CoordContext,
+    mut shutdown: watch::Receiver<bool>,
 ) -> HostSessionEnd {
     // `host_id` is bound at the first ReserveId/Register and is the routing context for
     // this connection's subsequent (host_id-less) per-instance messages (§9.1).
@@ -251,6 +287,25 @@ async fn host_session(
 
     loop {
         tokio::select! {
+            biased;
+            // Coordinator drain (§5.3): the accept loop flipped the shutdown flag. End WITHOUT
+            // applying host-gone — the host keeps running headless (§5.5/§15). `biased` + first
+            // arm so a pending shutdown wins over an also-ready inbound/outbound arm and the
+            // drain resolves promptly. [`coord_shutdown_requested`] resolves on the flag already
+            // being `true` (a connection accepted mid-drain) OR the next flip to `true` OR the
+            // sender dropping (the accept loop returned) — all mean "Coordinator is going away".
+            () = coord_shutdown_requested(&mut shutdown) => {
+                // Because this arm is `biased`-first, it can win over an also-ready `hrx.recv()`
+                // — so an operator push (`Terminate`/`FinalizeExited`/`ApplyMetadata`) that was
+                // already enqueued AND ACK'd to a viewer (`Kill`/`Dismiss` reply `ack_ok`) could
+                // otherwise be dropped with the queue, never reaching the headless-surviving
+                // host. Flush the queue before ending so an acked command still lands. A wedged
+                // host is bounded per-frame ([`send_frame`]'s write) and overall by the outer
+                // JoinSet `DRAIN_DEADLINE` backstop ([`crate::serve`]); a send error just stops
+                // the flush (the host is gone — nothing to deliver to).
+                flush_host_pushes(framed, &mut hrx, codec).await;
+                return HostSessionEnd::CoordinatorShutdown;
+            }
             // Inbound: a host request frame (or EOF).
             item = framed.next() => {
                 let Some(item) = item else { return HostSessionEnd::Eof };
@@ -286,6 +341,47 @@ async fn host_session(
                     return end;
                 }
             }
+        }
+    }
+}
+
+/// Resolve once the Coordinator has asked this connection to drain (§5.3): the shutdown flag is
+/// already `true` (a connection accepted mid-drain), it flips to `true`, or the `watch::Sender`
+/// is dropped (the accept loop returned). Mirrors the host-runtime `shutdown_signal` idiom
+/// (`borrow_and_update` first so an already-set flag resolves immediately, without waiting for a
+/// further `changed()`). It never resolves while the flag stays `false` — so the [`host_session`]
+/// `select!` is driven solely by the inbound/outbound arms until the drain begins.
+async fn coord_shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            break; // sender dropped → the accept loop is gone → drain
+        }
+    }
+}
+
+/// On a Coordinator-drain close, flush the already-queued coordinator→host pushes to the host
+/// before the session ends — so an operator `Kill`/`Dismiss` that already replied `ack_ok`
+/// (having enqueued `Terminate`/`FinalizeExited`) still lands on the headless-surviving host
+/// (§5.5/§15). Drains `hrx` non-blockingly (`try_recv`) and writes each with the normal per-frame
+/// path ([`send_frame`], which bounds the write and skips an over-cap frame); a send error stops
+/// the flush (the host is already gone).
+///
+/// AIDEV-NOTE: this closes the common race (a push enqueued+acked BEFORE the drain flush) but not
+/// a residual one: a push enqueued AFTER the flush drains (the connection's sender is still
+/// registered until [`run_host`] calls `unregister_host_sender` after this returns) is still lost.
+/// That is acceptable and unchanged from prior semantics — an enqueue-ack has NEVER guaranteed
+/// delivery across a Coordinator shutdown (the old code abandoned the entire queue at the process
+/// `exit`). The recovery is the operator/successor path: the edit stands in the Registry (D17,
+/// re-pushed on the host's next `Register` to the successor Coordinator), and a `Kill`/`Dismiss`
+/// the host never received can be re-issued once it reconnects.
+async fn flush_host_pushes(
+    framed: &mut CoordFramed,
+    hrx: &mut Receiver<CoordToHost>,
+    codec: CodecId,
+) {
+    while let Ok(push) = hrx.try_recv() {
+        if send_frame(framed, &push, codec).await.is_err() {
+            break; // host gone mid-flush — nothing left to deliver to
         }
     }
 }
@@ -573,8 +669,13 @@ enum ViewerSessionEnd {
 /// [`run_host`] there is no per-connection ownership to release on end — and the viewer's
 /// dashboard subscription is released implicitly when its delta receiver drops (the next tick
 /// prunes the closed sender).
-pub async fn run_viewer(mut framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
-    let end = viewer_session(&mut framed, codec, ctx).await;
+pub async fn run_viewer(
+    mut framed: CoordFramed,
+    codec: CodecId,
+    ctx: &CoordContext,
+    shutdown: watch::Receiver<bool>,
+) {
+    let end = viewer_session(&mut framed, codec, ctx, shutdown).await;
     match end {
         ViewerSessionEnd::Eof => {
             tracing::debug!(
@@ -637,6 +738,7 @@ async fn viewer_session(
     framed: &mut CoordFramed,
     codec: CodecId,
     ctx: &CoordContext,
+    mut shutdown: watch::Receiver<bool>,
 ) -> ViewerSessionEnd {
     let mut deltas: Option<Receiver<CoordToViewer>> = None;
     // Every write to the viewer is bounded by this deadline (§7.4/§14): a viewer whose socket
@@ -651,6 +753,16 @@ async fn viewer_session(
         .max(std::time::Duration::from_secs(1));
     loop {
         tokio::select! {
+            biased;
+            // Coordinator drain (§5.3): the accept loop flipped the shutdown flag. A viewer has
+            // no host-gone hazard (operator edits are Coordinator-authority, not connection-
+            // owned — nothing to reconcile on close), so this simply ends the session like an
+            // EOF; the viewer reconnects to the next Coordinator with a fresh snapshot (§5.5/
+            // §15). `biased` + first arm so the drain resolves promptly even while a delta or
+            // frame is also ready.
+            () = coord_shutdown_requested(&mut shutdown) => {
+                return ViewerSessionEnd::Eof;
+            }
             // Inbound: a viewer request frame (or EOF). The future borrows only `framed`; the
             // `deltas` mutation happens in this body, after the delta future below is dropped.
             item = framed.next() => {
@@ -1321,6 +1433,18 @@ mod tests {
         Framed::new(stream, length_delimited(COORD_MAX_FRAME))
     }
 
+    /// Run the HostHandler on the **loop-live** path — a shutdown receiver whose flag never
+    /// flips (its sender is leaked for the call's lifetime, so `coord_shutdown_requested` never
+    /// resolves). This is the normal per-connection path every existing test exercises; the
+    /// Coordinator-drain path (flag → `true`) is proved in [`crate::serve`]'s drain tests.
+    async fn run_host_live(framed: CoordFramed, codec: CodecId, ctx: &CoordContext) {
+        let (tx, rx) = watch::channel(false);
+        // Keep the sender alive for the whole session so `changed()` never errors (which would
+        // itself signal shutdown); it drops when this future completes.
+        run_host(framed, codec, ctx, rx).await;
+        drop(tx);
+    }
+
     /// Send a `HostToCoord` as a postcard length-delimited frame (the client side).
     async fn send(framed: &mut CoordFramed, msg: &HostToCoord) {
         let bytes = encode_body(msg, CodecId::Postcard).unwrap();
@@ -1366,7 +1490,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
 
         // ReserveId -> IdResult ok.
@@ -1442,7 +1568,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
 
         let t0 = ctx.now_ms();
@@ -1546,7 +1674,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
         send(&mut c, &register_msg(host, "build")).await;
         assert!(matches!(
@@ -1578,7 +1708,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
         send(&mut c, &register_msg(host, "build")).await;
         assert!(matches!(
@@ -1619,7 +1751,9 @@ mod tests {
         let (client1, server1) = UnixStream::pair().unwrap();
         let ctx_a = Arc::clone(&ctx);
         let h1 =
-            tokio::spawn(async move { run_host(frame(server1), CodecId::Postcard, &ctx_a).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server1), CodecId::Postcard, &ctx_a).await },
+            );
         let mut c1 = frame(client1);
         send(
             &mut c1,
@@ -1638,7 +1772,9 @@ mod tests {
         let (client2, server2) = UnixStream::pair().unwrap();
         let ctx_b = Arc::clone(&ctx);
         let h2 =
-            tokio::spawn(async move { run_host(frame(server2), CodecId::Postcard, &ctx_b).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server2), CodecId::Postcard, &ctx_b).await },
+            );
         let mut c2 = frame(client2);
         send(
             &mut c2,
@@ -1690,7 +1826,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
 
         send(&mut c, &register_msg(host, "host-name")).await;
@@ -1743,7 +1881,9 @@ mod tests {
         let (client1, server1) = UnixStream::pair().unwrap();
         let ctx_a = Arc::clone(&ctx);
         let h1 =
-            tokio::spawn(async move { run_host(frame(server1), CodecId::Postcard, &ctx_a).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server1), CodecId::Postcard, &ctx_a).await },
+            );
         let mut c1 = frame(client1);
         send(&mut c1, &register_msg(host, "owned")).await;
         assert!(matches!(
@@ -1757,7 +1897,9 @@ mod tests {
         let (client2, server2) = UnixStream::pair().unwrap();
         let ctx_b = Arc::clone(&ctx);
         let h2 =
-            tokio::spawn(async move { run_host(frame(server2), CodecId::Postcard, &ctx_b).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server2), CodecId::Postcard, &ctx_b).await },
+            );
         let mut c2 = frame(client2);
         send(
             &mut c2,
@@ -1803,7 +1945,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handler =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
 
         send(
@@ -1881,7 +2025,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handle =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
         send(&mut c, &register_msg(host, "build")).await;
         assert!(matches!(
@@ -1916,6 +2062,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_coordinator_drain_flushes_an_already_queued_push_to_the_host_before_ending() {
+        // Review finding (Codex): a viewer Kill/Dismiss enqueues a Terminate/FinalizeExited via
+        // push_to_host AND replies ack_ok to the operator; if the Coordinator then drains, the
+        // biased shutdown arm can win over the ready hrx.recv() and drop the queue — so the acked
+        // command never reaches the headless-surviving host (§5.5/§15). The drain must FLUSH the
+        // queue first: the queued frame ARRIVES on the host socket before the connection closes.
+        let ctx = Arc::new(CoordContext::new(Config::default()));
+        let host = HostId::generate();
+        let key: InstanceKey = (host, iid());
+        let (client, server) = UnixStream::pair().unwrap();
+        // A controllable drain signal (unlike `run_host_live`, whose flag never flips).
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx2 = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            run_host(frame(server), CodecId::Postcard, &ctx2, shutdown_rx).await
+        });
+        let mut c = frame(client);
+        send(&mut c, &register_msg(host, "build")).await;
+        assert!(matches!(
+            recv(&mut c).await,
+            CoordToHost::Ack { ok: true, .. }
+        ));
+        let conn = ctx.registry().lock().unwrap().owner_conn(&key).unwrap();
+
+        // An operator Kill enqueues a Terminate via the PRODUCTION push path (as apply_kill does),
+        // then the Coordinator drains. The client does not read yet, so the frame sits queued.
+        assert!(ctx.push_to_host(
+            conn,
+            CoordToHost::Terminate {
+                instance_id: iid(),
+                grace_ms: 5000,
+                force: false,
+            },
+        ));
+        shutdown_tx.send(true).unwrap();
+
+        // The flush delivers the queued Terminate BEFORE the session closes: the client reads the
+        // Terminate frame, then observes EOF.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), c.next())
+            .await
+            .expect("the queued push must be flushed within the drain, not dropped")
+            .expect("a frame, not EOF (the flush sends the queued Terminate first)")
+            .expect("a readable frame");
+        let msg: CoordToHost = decode_body(&frame, CodecId::Postcard).unwrap();
+        assert!(
+            matches!(
+                msg,
+                CoordToHost::Terminate {
+                    grace_ms: 5000,
+                    force: false,
+                    ..
+                }
+            ),
+            "the drained session flushed the already-queued Terminate to the host"
+        );
+        // After the flush the session ends (EOF).
+        assert!(
+            c.next().await.is_none(),
+            "the session closes after the flush"
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn an_over_cap_apply_metadata_is_skipped_and_keeps_the_host_connection_alive() {
         // Confirm-round regression (Codex): a combined ApplyMetadata{name+description} from very
         // large operator edits can exceed the 4 MiB frame cap even though each field was accepted
@@ -1929,7 +2139,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(&ctx);
         let handle =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
         send(&mut c, &register_msg(host, "build")).await;
         assert!(matches!(
@@ -2025,12 +2237,17 @@ mod tests {
         }
     }
 
-    /// Spawn a ViewerHandler against `ctx`; returns the viewer client + its join handle.
+    /// Spawn a ViewerHandler against `ctx` on the loop-live path (a shutdown receiver whose
+    /// flag never flips — its sender is held for the task's lifetime); returns the viewer
+    /// client + its join handle.
     fn spawn_viewer(ctx: &Arc<CoordContext>) -> (CoordFramed, tokio::task::JoinHandle<()>) {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(ctx);
-        let handle =
-            tokio::spawn(async move { run_viewer(frame(server), CodecId::Postcard, &ctx2).await });
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _tx = tx; // keep the sender alive so `changed()` never errors (a false shutdown)
+            run_viewer(frame(server), CodecId::Postcard, &ctx2, rx).await
+        });
         (frame(client), handle)
     }
 
@@ -2043,7 +2260,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let ctx2 = Arc::clone(ctx);
         let handle =
-            tokio::spawn(async move { run_host(frame(server), CodecId::Postcard, &ctx2).await });
+            tokio::spawn(
+                async move { run_host_live(frame(server), CodecId::Postcard, &ctx2).await },
+            );
         let mut c = frame(client);
         send(&mut c, &register_msg(host, "build")).await;
         assert!(matches!(
@@ -2703,7 +2922,7 @@ mod tests {
         let (hc, hs) = UnixStream::pair().unwrap();
         let ctxh = Arc::clone(&ctx);
         let hhandle =
-            tokio::spawn(async move { run_host(frame(hs), CodecId::Postcard, &ctxh).await });
+            tokio::spawn(async move { run_host_live(frame(hs), CodecId::Postcard, &ctxh).await });
         let mut h = frame(hc);
 
         send(
